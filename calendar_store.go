@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/damirmur/swisseph_build/pkg/astro"
@@ -197,6 +198,82 @@ func fileSizeKB(path string) float64 {
 		return float64(st.Size()) / 1024
 	}
 	return 0
+}
+
+// Фоновое достраивание года после месячного fallback.
+//
+// Месяц для года вне хранилища считается на месте (~130 мс), но каждый
+// следующий месяц того же года — снова расчёт. Год целиком стоит ~2,6 с CPU
+// один раз и 190 КБ на диске, после чего все месяцы отдаются из файла за ~11 мс.
+// Поэтому после первого же fallback-месяца год достраивается в фоне.
+//
+// Ограничения, чтобы фон не съел живой трафик:
+//   - один год строится не более одного раза одновременно (карта warming);
+//   - старт отложен на warmCalendarDelay, чтобы пик запросов прошёл раньше;
+//   - слот тяжёлого расчёта берётся без ожидания (tryAcquire), при занятости —
+//     несколько повторов, затем сдаёмся до следующего запроса.
+var (
+	calendarWarmMu sync.Mutex
+	calendarWarm   = map[int]bool{}
+	// Один фоновый год за раз: даже два слота гейта не должны занимать
+	// фоновые расчёты, иначе живые period/natal-period получат 503.
+	calendarWarmOne = make(chan struct{}, 1)
+)
+
+const (
+	warmCalendarDelay   = 3 * time.Second
+	warmCalendarTries   = 5
+	warmCalendarRetry   = 2 * time.Second
+	warmCalendarTimeout = 3 * time.Minute
+)
+
+// warmCalendarYearInBackground ставит год в очередь на фоновый расчёт.
+// Повторные вызовы для того же года игнорируются.
+func warmCalendarYearInBackground(year int) {
+	calendarWarmMu.Lock()
+	if calendarWarm[year] {
+		calendarWarmMu.Unlock()
+		return
+	}
+	calendarWarm[year] = true
+	calendarWarmMu.Unlock()
+
+	go func() {
+		defer func() {
+			calendarWarmMu.Lock()
+			delete(calendarWarm, year)
+			calendarWarmMu.Unlock()
+		}()
+
+		time.Sleep(warmCalendarDelay)
+		if _, err := loadCalendarYear(year); err == nil {
+			return // успели посчитать (например, параллельный запрос)
+		}
+		// Другой год уже строится — не занимаем очередь, повторим на следующем
+		// запросе к этому году.
+		select {
+		case calendarWarmOne <- struct{}{}:
+		default:
+			return
+		}
+		defer func() { <-calendarWarmOne }()
+		// Таймаут: зависший расчёт не должен навсегда занять семафор и слот
+		// гейта — иначе фоновое достраивание выключится до перезапуска.
+		ctx, cancel := context.WithTimeout(context.Background(), warmCalendarTimeout)
+		defer cancel()
+		for attempt := 0; attempt < warmCalendarTries; attempt++ {
+			err := ensureCalendarYear(ctx, year)
+			if err == nil {
+				return
+			}
+			if !errors.Is(err, errCalendarBusy) {
+				log.Printf("calendar store: фон %d: %v", year, err)
+				return
+			}
+			time.Sleep(warmCalendarRetry)
+		}
+		log.Printf("calendar store: фон %d: расчётник занят, отложено", year)
+	}()
 }
 
 // startCalendarStore — фон: при старте и раз в сутки держим текущий и

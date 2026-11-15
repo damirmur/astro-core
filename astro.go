@@ -151,7 +151,7 @@ var cache = NewMemoryCache()
 // в кэше до истечения TTL.
 var cacheParams = map[string]map[string]bool{
 	"natal":        setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "planets", "aspects"),
-	"synastry":     setOf("city1", "date1", "time1", "city2", "date2", "time2", "hsys", "houses", "max_orb", "planets", "aspects"),
+	"synastry":     setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "planets", "aspects"),
 	"period":       setOf("start", "end", "step", "city", "houses", "max_orb", "planets", "aspects"),
 	"natal-period": setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "planets", "aspects"),
 	"returns":      setOf("city", "date", "time", "hsys", "lat", "lon", "ref_date", "ref_time", "ref_city", "ref_lat", "ref_lon"),
@@ -1447,6 +1447,12 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeCalendarResponse(w, cacheKey, res.Events, gd, tStart, ascSign)
+
+	// Год не в хранилище: достраиваем его в фоне, чтобы следующие месяцы
+	// отдавались из файла (11 мс вместо 130 мс). Ошибки не влияют на ответ.
+	if !window {
+		warmCalendarYearInBackground(year)
+	}
 }
 
 // writeCalendarResponse собирает компактный ответ, кладёт его в кэш и отдаёт.

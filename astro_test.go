@@ -335,3 +335,57 @@ func TestPeriodBounds(t *testing.T) {
 		})
 	}
 }
+
+// Ключ кэша синастрии обязан учитывать координаты: иначе карты с одинаковыми
+// датой/минутой, но разными городами, 24 часа получают дома первого запроса.
+func TestCacheKeySynastryIncludesCoordinates(t *testing.T) {
+	base := func(lat, lon string) url.Values {
+		return url.Values{
+			"date1": {"1990-05-15"}, "time1": {"11:30"},
+			"date2": {"1988-03-02"}, "time2": {"07:45"},
+			"hsys": {"P"}, "lat": {lat}, "lon": {lon},
+		}
+	}
+	moscow := generateCacheKey("synastry", base("55.75", "37.61"))
+	equator := generateCacheKey("synastry", base("0", "0"))
+	if moscow == equator {
+		t.Fatal("ключ синастрии не зависит от lat/lon — вернётся чужая карта домов")
+	}
+	// Мусорные параметры (utm, случайный &x=) на ключ влиять не должны.
+	noisy := base("55.75", "37.61")
+	noisy.Set("utm_source", "vk")
+	noisy.Set("x", "12345")
+	if got := generateCacheKey("synastry", noisy); got != moscow {
+		t.Errorf("посторонние параметры меняют ключ: %s != %s", got, moscow)
+	}
+	// Повторный тот же набор — тот же ключ.
+	if again := generateCacheKey("synastry", base("55.75", "37.61")); again != moscow {
+		t.Error("ключ нестабилен для одинаковых параметров")
+	}
+}
+
+// Фоновое достраивание года не должно запускаться дважды для одного года.
+func TestWarmCalendarYearDedup(t *testing.T) {
+	calendarWarmMu.Lock()
+	prev := calendarWarm
+	calendarWarm = map[int]bool{}
+	calendarWarmMu.Unlock()
+	defer func() {
+		calendarWarmMu.Lock()
+		calendarWarm = prev
+		calendarWarmMu.Unlock()
+	}()
+
+	// Эмулируем уже идущий расчёт, не поднимая горутину с задержкой.
+	calendarWarmMu.Lock()
+	calendarWarm[2031] = true
+	calendarWarmMu.Unlock()
+
+	warmCalendarYearInBackground(2031)
+	calendarWarmMu.Lock()
+	still := calendarWarm[2031]
+	calendarWarmMu.Unlock()
+	if !still {
+		t.Fatal("повторный вызов сбросил отметку о фоновом расчёте")
+	}
+}
