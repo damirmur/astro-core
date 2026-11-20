@@ -11,6 +11,13 @@ export CGO_CFLAGS="${CGO_CFLAGS:--I/home/dmyr/app/src/swisseph_build/include}"
 export CGO_LDFLAGS="${CGO_LDFLAGS:--L/home/dmyr/app/src/swisseph_build/lib -lswe -lm}"
 
 name=$(basename "$PWD")
+# Артефакты проверки — на диске, а не в /tmp: там tmpfs с квотой ~375 МБ,
+# и линковка тестов падала с «mapping output file failed: disk quota exceeded».
+OUT="${A3D_TEST_OUT:-$HOME/.cache/a3d-test/$name}"
+# GOTMPDIR — рабочий каталог линковки Go; по умолчанию тоже /tmp, поэтому уводим
+# его на диск: иначе ручной запуск ./scripts/test.sh снова упирается в квоту tmpfs.
+export GOTMPDIR="${GOTMPDIR:-$OUT/go-tmp}"
+mkdir -p "$OUT" "$GOTMPDIR"
 rc=0
 fail() { printf 'ПРОВАЛ: %s\n' "$1"; rc=1; }
 
@@ -22,8 +29,8 @@ else
   printf '%s: ok gofmt\n' "$name"
 fi
 
-if go vet ./... 2>&1 | tee /tmp/"$name"-vet.log | grep -q .; then
-  fail "go vet (см. /tmp/$name-vet.log)"
+if go vet ./... 2>&1 | tee "$OUT"/vet.log | grep -q .; then
+  fail "go vet (см. $OUT/vet.log)"
 else
   printf '%s: ok go vet\n' "$name"
 fi
@@ -32,16 +39,16 @@ if [ "${1:-}" = "-short" ]; then
   exit "$rc"
 fi
 
-if go build -o /tmp/"$name"-test-build/ ./... 2>/tmp/"$name"-build.log; then
+if go build -o "$OUT"/build/ ./... 2>"$OUT"/build.log; then
   printf '%s: ok сборка\n' "$name"
 else
-  cat /tmp/"$name"-build.log
+  cat "$OUT"/build.log
   fail "сборка"
 fi
 
-if go test ./... -count=1 -coverprofile=/tmp/"$name"-cover.out 2>&1 | tail -20; then
-  if [ -f /tmp/"$name"-cover.out ]; then
-    printf '%s: покрытие %s\n' "$name" "$(go tool cover -func=/tmp/"$name"-cover.out 2>/dev/null | tail -1)"
+if go test ./... -count=1 -coverprofile="$OUT"/cover.out 2>&1 | tail -20; then
+  if [ -f "$OUT"/cover.out ]; then
+    printf '%s: покрытие %s\n' "$name" "$(go tool cover -func="$OUT"/cover.out 2>/dev/null | tail -1)"
   fi
 else
   fail "go test"
