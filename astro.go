@@ -152,7 +152,7 @@ var cache = NewMemoryCache()
 var cacheParams = map[string]map[string]bool{
 	"natal":        setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "planets", "aspects"),
 	"synastry":     setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "planets", "aspects"),
-	"period":       setOf("start", "end", "step", "city", "houses", "max_orb", "planets", "aspects"),
+	"period":       setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "planets", "aspects"),
 	"natal-period": setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "planets", "aspects"),
 	"returns":      setOf("city", "date", "time", "hsys", "lat", "lon", "ref_date", "ref_time", "ref_city", "ref_lat", "ref_lon"),
 	"calendar":     setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "planets", "aspects"),
@@ -722,6 +722,45 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 	w.Write(jsonBytes)
 }
 
+// Режимы периода в терминах фронтенда. Исторические значения 260/268 — это
+// UI-токены, а не «сырые» флаги SE: 260 содержит бит MOSEPH, но сервер всегда
+// считает по SWIEPH, иначе топо/гелио разойдутся с wasm.
+const (
+	periodFlagTopo    = 260 // SEFLG_SPEED | SEFLG_MOSEPH (историческое значение UI)
+	periodFlagHelio   = 268 // + SEFLG_HELCTR
+	periodFlagAllowed = astro.FlagSwissEph | astro.FlagMoshier | astro.FlagHeliocentric | astro.FlagSpeed
+)
+
+// parsePeriodFlag разбирает query-параметр flag и проверяет маску допустимых
+// битов. Возвращает канонический режим 260/268, чтобы кэш не плодил записи
+// для эквивалентных наборов битов.
+func parsePeriodFlag(q url.Values) (int, error) {
+	raw := strings.TrimSpace(q.Get("flag"))
+	if raw == "" {
+		return periodFlagTopo, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("Неверный параметр 'flag' (ожидается число): %q", raw)
+	}
+	if v < 0 || v&^periodFlagAllowed != 0 {
+		return 0, fmt.Errorf("Параметр 'flag' содержит недопустимые биты: %d (допустимо 260 — топо, 268 — гелио)", v)
+	}
+	if v&astro.FlagHeliocentric != 0 {
+		return periodFlagHelio, nil
+	}
+	return periodFlagTopo, nil
+}
+
+// periodCalcFlags переводит режим UI в эффективные флаги Swiss Ephemeris.
+func periodCalcFlags(mode int) int {
+	flags := astro.FlagSwissEph | astro.FlagSpeed
+	if mode == periodFlagHelio {
+		flags |= astro.FlagHeliocentric
+	}
+	return flags
+}
+
 // 3. Обработчик /api/v1/period
 func handlePeriod(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -734,6 +773,14 @@ func handlePeriod(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Parameters 'start' and 'end' (YYYY-MM-DD HH:MM) are required")
 		return
 	}
+
+	periodFlag, flagErr := parsePeriodFlag(q)
+	if flagErr != nil {
+		writeJSONError(w, http.StatusBadRequest, flagErr.Error())
+		return
+	}
+	// Канонизируем до ключа кэша: flag=258 и flag=260 — один и тот же топо-режим.
+	q.Set("flag", strconv.Itoa(periodFlag))
 
 	cacheKey := generateCacheKey("period", q)
 	if cachedData, found := cache.Get(cacheKey); found {
@@ -817,7 +864,7 @@ func handlePeriod(w http.ResponseWriter, r *http.Request) {
 	calc := astro.NewCalculator(ephePath)
 	defer calc.Close()
 
-	res, err := calc.ComputePeriod(r.Context(), tStart, tEnd, stepHours)
+	res, err := calc.ComputePeriod(r.Context(), tStart, tEnd, stepHours, periodCalcFlags(periodFlag))
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Calculation error: %v", err))
 		return
@@ -835,6 +882,16 @@ func handlePeriod(w http.ResponseWriter, r *http.Request) {
 
 	filter := parseFilterConfig(q)
 	res.ApplyFilter(filter)
+	// В гелио-режиме Солнце/узлы/Лилит не считаются. Если фильтр оставил
+	// только их, пустой график выглядел бы как сбой — отвечаем понятной 400.
+	if len(res.Slices) == 0 || len(res.Slices[0].Planets) == 0 {
+		msg := "После фильтра 'planets' не осталось рассчитываемых тел"
+		if periodFlag == periodFlagHelio {
+			msg += ": в гелиоцентрической системе Солнце, узлы и Лилит не рассчитываются"
+		}
+		writeJSONError(w, http.StatusBadRequest, msg)
+		return
+	}
 
 	// Формируем самоописываемый ответ
 	geo := astro.GeoInfo{

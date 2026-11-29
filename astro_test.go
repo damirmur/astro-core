@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/damirmur/swisseph_build/pkg/astro"
 )
 
 func TestWriteJSONError(t *testing.T) {
@@ -220,6 +222,8 @@ func TestValidationHandlers(t *testing.T) {
 		{"calendar: год вне диапазона", handleCalendar, "/api/v1/calendar?lat=55.75&lon=37.61&year=99999"},
 		{"period: мусорные даты", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=xxx&end=yyy"},
 		{"period: конец раньше начала", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-05%2000:00&end=2026-01-01%2000:00"},
+		{"period: недопустимые биты flag", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-01-02%2000:00&flag=512"},
+		{"period: flag не число", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-01-02%2000:00&flag=gelio"},
 		{"natal: дата мимо календаря", handleNatal, "/api/v1/natal?lat=55.75&lon=37.61&date=1990-13-45&time=14:30"},
 		{"natal: нет даты", handleNatal, "/api/v1/natal?lat=55.75&lon=37.61"},
 		{"synastry: нет дат", handleSynastry, "/api/v1/synastry?lat=55.75&lon=37.61"},
@@ -255,6 +259,70 @@ func TestHealthz(t *testing.T) {
 	}
 	if out["status"] != "healthy" {
 		t.Errorf("status=%q", out["status"])
+	}
+}
+
+func TestParsePeriodFlag(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    int
+		wantErr bool
+	}{
+		{"", periodFlagTopo, false},
+		{"260", periodFlagTopo, false},
+		{"268", periodFlagHelio, false},
+		// Эквивалентные наборы битов канонизируются в два режима.
+		{"258", periodFlagTopo, false},
+		{"266", periodFlagHelio, false},
+		{"0", periodFlagTopo, false},
+		{"8", periodFlagHelio, false},
+		{"512", 0, true}, // SEFLG_NOGDEFL не разрешён
+		{"-1", 0, true},
+		{"999", 0, true},
+		{"abc", 0, true},
+	}
+	for _, c := range cases {
+		q := url.Values{}
+		if c.in != "" {
+			q.Set("flag", c.in)
+		}
+		got, err := parsePeriodFlag(q)
+		if (err != nil) != c.wantErr {
+			t.Errorf("flag=%q: ошибка %v, ожидалась %v", c.in, err, c.wantErr)
+			continue
+		}
+		if !c.wantErr && got != c.want {
+			t.Errorf("flag=%q: режим %d, ожидался %d", c.in, got, c.want)
+		}
+	}
+}
+
+func TestPeriodFlagsByMode(t *testing.T) {
+	topo := periodCalcFlags(periodFlagTopo)
+	if topo&astro.FlagHeliocentric != 0 {
+		t.Fatal("топо-режим не должен включать SEFLG_HELCTR")
+	}
+	if topo&astro.FlagSwissEph == 0 || topo&astro.FlagSpeed == 0 {
+		t.Fatalf("топо-режим должен считать SWIEPH|SPEED, получено %d", topo)
+	}
+	helio := periodCalcFlags(periodFlagHelio)
+	if helio&astro.FlagHeliocentric == 0 {
+		t.Fatal("гелио-режим должен включать SEFLG_HELCTR")
+	}
+}
+
+// 260/268 обязаны давать разные ключи кэша: иначе 24 часа отдаётся чужой режим.
+func TestCacheKeyPeriodIncludesFlag(t *testing.T) {
+	base := url.Values{
+		"start": {"2026-01-01 00:00"}, "end": {"2026-01-05 00:00"},
+		"step": {"24"}, "flag": {"260"},
+	}
+	helio := url.Values{
+		"start": {"2026-01-01 00:00"}, "end": {"2026-01-05 00:00"},
+		"step": {"24"}, "flag": {"268"},
+	}
+	if generateCacheKey("period", base) == generateCacheKey("period", helio) {
+		t.Fatal("flag должен менять ключ кэша периода")
 	}
 }
 
