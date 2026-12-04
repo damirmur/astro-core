@@ -29,6 +29,7 @@ func main() {
 	mux.HandleFunc("/api/v1/natal", corsMiddleware(handleNatal))
 	mux.HandleFunc("/api/v1/synastry", corsMiddleware(handleSynastry))
 	mux.HandleFunc("/api/v1/period", corsMiddleware(handlePeriod))
+	mux.HandleFunc("/api/v1/period-series", corsMiddleware(handlePeriodSeries))
 	mux.HandleFunc("/api/v1/natal-period", corsMiddleware(handleNatalPeriod))
 	mux.HandleFunc("/api/v1/returns", corsMiddleware(handleReturns))
 	mux.HandleFunc("/api/v1/calendar", corsMiddleware(handleCalendar))

@@ -9,7 +9,7 @@
 
 | Путь | Файл |
 |---|---|
-| `GET /api/v1/natal`, `synastry`, `period`, `natal-period`, `returns`, `calendar` | `astro.go` |
+| `GET /api/v1/natal`, `synastry`, `period`, `period-series`, `natal-period`, `returns`, `calendar` | `astro.go` |
 | `GET /api/v1/geo?city=` → `{ok, city, timezone, lat, lon}` | `geo.go` |
 | `GET /api/daily` (отдаёт `html/data/daily.json`) | `daily_file.go` |
 | `GET /api/translate` (прокси Google Translate с кэшем) | `main.go` |

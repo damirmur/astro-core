@@ -221,6 +221,7 @@ func TestValidationHandlers(t *testing.T) {
 		{"calendar: месяц не число", handleCalendar, "/api/v1/calendar?lat=55.75&lon=37.61&year=2026&month=2026-11"},
 		{"calendar: год вне диапазона", handleCalendar, "/api/v1/calendar?lat=55.75&lon=37.61&year=99999"},
 		{"period: мусорные даты", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=xxx&end=yyy"},
+		{"period-series: мусорные даты", handlePeriodSeries, "/api/v1/period-series?lat=55.75&lon=37.61&start=xxx&end=yyy"},
 		{"period: конец раньше начала", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-05%2000:00&end=2026-01-01%2000:00"},
 		{"period: недопустимые биты flag", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-01-02%2000:00&flag=512"},
 		{"period: flag не число", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-01-02%2000:00&flag=gelio"},
@@ -401,6 +402,26 @@ func TestPeriodBounds(t *testing.T) {
 				t.Fatal("ожидалась ошибка")
 			}
 		})
+	}
+}
+
+// toPeriodSeriesData склеивает долготы и скорости в пары [lon, speed] и не
+// теряет тела, у которых скорости короче (обрезанный ответ).
+func TestToPeriodSeriesData(t *testing.T) {
+	in := astro.PeriodData{
+		Date:    []string{"2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"},
+		Planets: map[string][]float64{"0": {10, 11}, "1": {20, 21}},
+		Speed:   map[string][]float64{"0": {1}, "1": {2, 3}},
+	}
+	out := toPeriodSeriesData(in)
+	if len(out.Dates) != 2 || out.Dates[1] != in.Date[1] {
+		t.Fatalf("даты потерялись: %+v", out.Dates)
+	}
+	if got := out.Series["0"]; len(got) != 2 || got[0] != [2]float64{10, 1} || got[1] != [2]float64{11, 0} {
+		t.Fatalf("серия Солнца: %+v", got)
+	}
+	if got := out.Series["1"]; got[1] != [2]float64{21, 3} {
+		t.Fatalf("серия Луны: %+v", got)
 	}
 }
 

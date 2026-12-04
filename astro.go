@@ -763,6 +763,17 @@ func periodCalcFlags(mode int) int {
 
 // 3. Обработчик /api/v1/period
 func handlePeriod(w http.ResponseWriter, r *http.Request) {
+	handlePeriodData(w, r, "period", false)
+}
+
+// Обработчик /api/v1/period-series — те же срезы, но в форме графика:
+// dates + series {id: [[longitude, speed], ...]}. Клиенту (period-series)
+// не нужно склеивать planets/speed на своей стороне.
+func handlePeriodSeries(w http.ResponseWriter, r *http.Request) {
+	handlePeriodData(w, r, "period-series", true)
+}
+
+func handlePeriodData(w http.ResponseWriter, r *http.Request, kind string, asSeries bool) {
 	q := r.URL.Query()
 	start := q.Get("start")
 	end := q.Get("end")
@@ -782,7 +793,7 @@ func handlePeriod(w http.ResponseWriter, r *http.Request) {
 	// Канонизируем до ключа кэша: flag=258 и flag=260 — один и тот же топо-режим.
 	q.Set("flag", strconv.Itoa(periodFlag))
 
-	cacheKey := generateCacheKey("period", q)
+	cacheKey := generateCacheKey(kind, q)
 	if cachedData, found := cache.Get(cacheKey); found {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Cache", "HIT")
@@ -901,7 +912,16 @@ func handlePeriod(w http.ResponseWriter, r *http.Request) {
 		Timezone:  gd.Timezone,
 		UTCOffset: gd.UTCOffset,
 	}
-	envelope := astro.NewEnvelope(astro.PeriodSchema, astro.NewPeriodMeta(), geo, astro.ToPeriodData(res))
+	period := astro.ToPeriodData(res)
+	schema := astro.PeriodSchema
+	meta := astro.NewPeriodMeta()
+	var payload any = period
+	if asSeries {
+		schema = periodSeriesSchema
+		meta = periodSeriesMeta()
+		payload = toPeriodSeriesData(period)
+	}
+	envelope := astro.NewEnvelope(schema, meta, geo, payload)
 
 	jsonBytes, _ := json.Marshal(envelope)
 	cache.Set(cacheKey, jsonBytes, CacheDuration)
@@ -910,6 +930,62 @@ func handlePeriod(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Cache", "MISS")
 	w.WriteHeader(http.StatusOK)
 	w.Write(jsonBytes)
+}
+
+// periodSeriesSchema — огибающая /api/v1/period-series.
+const periodSeriesSchema = "astro3d.period_series/v1"
+
+// periodSeriesData — данные периода в форме графика: по каждому телу пары
+// [долгота, суточная скорость] на те же срезы dates, что и в /api/v1/period.
+type periodSeriesData struct {
+	Dates  []string                `json:"dates"`
+	Series map[string][][2]float64 `json:"series"`
+}
+
+func toPeriodSeriesData(p astro.PeriodData) periodSeriesData {
+	out := periodSeriesData{
+		Dates:  append([]string(nil), p.Date...),
+		Series: make(map[string][][2]float64, len(p.Planets)),
+	}
+	for id, lons := range p.Planets {
+		speeds := p.Speed[id]
+		rows := make([][2]float64, len(lons))
+		for i, lon := range lons {
+			var speed float64
+			if i < len(speeds) {
+				speed = speeds[i]
+			}
+			rows[i] = [2]float64{lon, speed}
+		}
+		out.Series[id] = rows
+	}
+	return out
+}
+
+// periodSeriesMeta — meta для /api/v1/period-series: те же словари планет,
+// но поля dates/series вместо date/planets/speed.
+func periodSeriesMeta() astro.Meta {
+	return astro.NewAstroMeta(map[string]astro.MetaField{
+		"dates": {
+			Type:        "array",
+			Format:      "date-time",
+			Title:       "Метки времени срезов",
+			Description: "Массив строк ISO-8601, по одной на каждый срез периода (в часовом поясе city)",
+		},
+		"series": {
+			Type:        "object",
+			Title:       "Долготы и скорости по срезам",
+			Description: "Объект {id: [[longitude, speed], ...]}, где ключ — код планеты, значение — пары [долгота, суточная скорость] по срезам dates",
+			Ref:         "planets",
+		},
+	}, map[string]string{
+		"start":   "Начало периода (YYYY-MM-DD HH:MM) в часовом поясе city",
+		"end":     "Конец периода (YYYY-MM-DD HH:MM) в часовом поясе city",
+		"step":    "Шаг срезов в часах (по умолчанию 24)",
+		"city":    "Город: локальное время и координаты",
+		"flag":    "Биты расчёта (260 — топо, 268 — гелио)",
+		"planets": "Список кодов планет через запятую",
+	})
 }
 
 // 3.5 Обработчик /api/v1/natal-period — натальная карта + транзиты за период
