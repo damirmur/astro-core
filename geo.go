@@ -2,15 +2,13 @@ package main
 
 // geo.go — GET /api/v1/geo?city= : часовой пояс и координаты города.
 // Нужен site-cloud для digest-рассылок (местное время подписки).
-// Геокодер — interactive.GetGeoData (CGO), поэтому живёт здесь, а не в site.
+// Геокодер — CGO (swisseph_build), поэтому живёт здесь, а не в site.
 
 import (
 	"encoding/json"
 	"log"
 	"net/http"
 	"strings"
-
-	"github.com/damirmur/swisseph_build/pkg/interactive"
 )
 
 // GET /api/v1/geo?city=<город> → {ok, city, timezone, lat, lon}.
@@ -38,7 +36,9 @@ func handleGeo(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Не указан город (query city)")
 		return
 	}
-	gd, err := interactive.GetGeoData(&interactive.UserInput{City: city})
+	// Через resolveGeoAndTime, а не GetGeoData напрямую: он умеет «город +
+	// регион» («Большой Камень Приморский край» → «Большой Камень»).
+	gd, _, err := resolveGeoAndTime(city, "2000-01-01", "12:00")
 	if err != nil || gd == nil {
 		log.Printf("astro: geo %q не распознан: %v", city, err)
 		writeJSONError(w, http.StatusNotFound, "Город не распознан")

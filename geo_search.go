@@ -230,7 +230,7 @@ func geoNominatimReverse(lat, lon float64) (geoCandidate, error) {
 		"lon":             {strconv.FormatFloat(lon, 'f', 6, 64)},
 		"format":          {"jsonv2"},
 		"addressdetails":  {"1"},
-		"zoom":            {"10"},
+		"zoom":            {"14"},
 		"accept-language": {"ru"},
 	}.Encode()
 	var raw struct {
