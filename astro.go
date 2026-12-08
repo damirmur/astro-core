@@ -338,6 +338,108 @@ type CalendarAPIResponse struct {
 	Data    []astro.CompactEvent `json:"data"`
 }
 
+// geoCityVariants — варианты запроса к геокодеру для строки «город + регион».
+// Локальный индекс GeoNames хранит только название пункта, поэтому
+// «Большой Камень Приморский край» точным именем не находится. Для запросов
+// с областью/краем/районом сначала пробуем короткие варианты («Большой
+// Камень»), потом полную строку: иначе геокодер уходит в сеть на 10 секунд.
+// Обычные названия («Москва», «Нижний Новгород») идут полной строкой первой.
+func geoCityVariants(city string) []string {
+	city = strings.TrimSpace(city)
+	if city == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	add := func(dst *[]string, s string) {
+		s = strings.TrimSpace(strings.Trim(s, ",;"))
+		if s == "" {
+			return
+		}
+		key := strings.ToLower(s)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		*dst = append(*dst, s)
+	}
+
+	// fallback — короткие варианты: часть до запятой, затем «город» без
+	// региона, затем срезаем хвостовые слова (не больше трёх).
+	var fallback []string
+	if i := strings.IndexAny(city, ",;"); i > 0 {
+		add(&fallback, city[:i])
+	}
+	if stripped, ok := geoStripRegion(city); ok {
+		add(&fallback, stripped)
+	}
+	parts := strings.Fields(city)
+	for n := 2; n < len(parts) && len(parts)-n <= 3; n++ {
+		add(&fallback, strings.Join(parts[:n], " "))
+	}
+	hasRegion := strings.ContainsAny(city, ",;")
+	if !hasRegion {
+		_, hasRegion = geoStripRegion(city)
+	}
+
+	var out []string
+	if hasRegion {
+		out = append(out, fallback...)
+		add(&out, city)
+		if len(out) == 0 {
+			add(&out, city)
+		}
+		return out
+	}
+	add(&out, city)
+	for _, v := range fallback {
+		add(&out, v)
+	}
+	return out
+}
+
+// geoStripRegion отрезает хвост «<регион> <область/край/…>». Если перед
+// региональным словом стоит прилагательное («Приморский край», «Воронежской
+// области»), срезаем и его: иначе остаётся «Большой Камень Приморский» —
+// такого пункта в индексе нет. Город из одного слова не трогаем.
+func geoStripRegion(city string) (string, bool) {
+	parts := strings.Fields(strings.TrimSpace(city))
+	if len(parts) < 2 {
+		return "", false
+	}
+	regionNouns := map[string]bool{
+		"область": true, "области": true, "обл.": true, "обл": true,
+		"край": true, "края": true, "крае": true,
+		"республика": true, "республики": true, "респ.": true, "респ": true,
+		"район": true, "района": true, "р-н": true,
+		"округ": true, "округа": true, "ао": true,
+	}
+	last := strings.ToLower(parts[len(parts)-1])
+	if !regionNouns[last] {
+		return "", false
+	}
+	n := len(parts) - 1
+	if n > 1 && geoRegionAdjective(parts[n-1]) {
+		n--
+	}
+	if n < 1 {
+		return "", false
+	}
+	return strings.Join(parts[:n], " "), true
+}
+
+// geoRegionAdjective — грубая проверка прилагательного региона по окончанию.
+// Точная морфология здесь не нужна: список слов перед «область/край» короткий
+// и почти всегда заканчивается на -ий/-ый/-ой/-ая/-яя.
+func geoRegionAdjective(s string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	for _, suf := range []string{"ий", "ый", "ой", "ая", "яя", "ое", "ее", "ская", "цкая", "ской", "цкой"} {
+		if strings.HasSuffix(s, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 // Функция для получения геоданных и автоматического перевода локального времени в UTC
 func resolveGeoAndTime(city string, dateStr string, timeStr string) (*interactive.GeoData, time.Time, error) {
 	// Если город не передан, то считаем по дефолту UTC+0 и координаты Москвы
@@ -355,13 +457,25 @@ func resolveGeoAndTime(city string, dateStr string, timeStr string) (*interactiv
 		}, t, nil
 	}
 
-	// Получаем геоданные
-	gd, err := interactive.GetGeoData(&interactive.UserInput{
-		City: city,
-		Date: dateStr,
-		Time: timeStr,
-	})
-	if err != nil {
+	// Получаем геоданные: «город + регион» пробуем в нескольких вариантах,
+	// чтобы локальный индекс находил пункт без сети. Ошибку отдаём последнюю —
+	// по ней видно, что именно не нашлось.
+	var gd *interactive.GeoData
+	var err error
+	for _, variant := range geoCityVariants(city) {
+		gd, err = interactive.GetGeoData(&interactive.UserInput{
+			City: variant,
+			Date: dateStr,
+			Time: timeStr,
+		})
+		if err == nil && gd != nil {
+			break
+		}
+	}
+	if err != nil || gd == nil {
+		if err == nil {
+			err = fmt.Errorf("населенный пункт %q не найден", city)
+		}
 		return nil, time.Time{}, err
 	}
 
