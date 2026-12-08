@@ -20,7 +20,20 @@ func handleGeo(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "Метод не поддерживается")
 		return
 	}
-	city := strings.TrimSpace(r.URL.Query().Get("city"))
+	q := r.URL.Query()
+	// Поиск с регионом/страной и обратный геокодер живут на том же точном
+	// location = /api/v1/geo: отдельные пути /api/v1/geo/search и
+	// /api/v1/geo/reverse перехватил бы regex шлюза llm-1c (нужен root на
+	// nginx). Различаем по параметрам: q= — поиск, lat/lon — reverse.
+	if strings.TrimSpace(q.Get("q")) != "" {
+		handleGeoSearch(w, r)
+		return
+	}
+	if strings.TrimSpace(q.Get("lat")) != "" || strings.TrimSpace(q.Get("lon")) != "" {
+		handleGeoReverse(w, r)
+		return
+	}
+	city := strings.TrimSpace(q.Get("city"))
 	if city == "" {
 		writeJSONError(w, http.StatusBadRequest, "Не указан город (query city)")
 		return
