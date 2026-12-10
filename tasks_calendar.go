@@ -735,20 +735,12 @@ func runCalendarOnce() {
 
 // ─── Прямой вызов LLM для ежедневного прогноза (llm_direct.go) ───────────────
 
-// resolveChatModels — явный список (DAILY_LLM_MODELS > params.llm_models)
-// либо автопоиск *free* через GET /models — только как явный фолбэк, когда
-// списка нет ни в env, ни в задаче.
+// resolveChatModels — модели из админки (daily.llm.models через site-cloud),
+// затем фолбэк DAILY_LLM_MODELS, params.llm_models и явный автопоиск *free*
+// через GET /models, когда списка нет нигде.
 func resolveChatModels(p map[string]any) []string {
-	if env := strings.TrimSpace(os.Getenv("DAILY_LLM_MODELS")); env != "" {
-		var out []string
-		for _, s := range strings.Split(env, ",") {
-			if s = strings.TrimSpace(s); s != "" {
-				out = append(out, s)
-			}
-		}
-		if len(out) > 0 {
-			return out
-		}
+	if _, models := dailyLLMConfig(); len(models) > 0 {
+		return models
 	}
 	if v, ok := p["llm_models"].([]any); ok {
 		var out []string
@@ -761,7 +753,10 @@ func resolveChatModels(p map[string]any) []string {
 			return out
 		}
 	}
-	return discoverFreeModels()
+	if free := discoverFreeModels(); len(free) > 0 {
+		return free
+	}
+	return []string{dailyLLMFallbackModel}
 }
 
 // discoverFreeModels — живые *free* chat-модели поставщика (muse-spark/embeddings мимо).
@@ -770,7 +765,8 @@ func discoverFreeModels() []string {
 	if key == "" {
 		return nil
 	}
-	req, err := http.NewRequest(http.MethodGet, llmURL(dailyBaseURL(), "/models"), nil)
+	baseURL, _ := dailyLLMConfig()
+	req, err := http.NewRequest(http.MethodGet, llmURL(baseURL, "/models"), nil)
 	if err != nil {
 		return nil
 	}
@@ -814,6 +810,7 @@ func chatCompleteLLM(model, prompt string, maxTokens int, temp float64) (string,
 	if key == "" {
 		return "", fmt.Errorf("не задан DAILY_LLM_API_KEY")
 	}
+	baseURL, _ := dailyLLMConfig()
 	body, _ := json.Marshal(map[string]any{
 		"model":       model,
 		"messages":    []map[string]string{{"role": "user", "content": prompt}},
@@ -821,7 +818,7 @@ func chatCompleteLLM(model, prompt string, maxTokens int, temp float64) (string,
 		"temperature": temp,
 		"stream":      false,
 	})
-	req, err := http.NewRequest(http.MethodPost, llmURL(dailyBaseURL(), "/chat/completions"), bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, llmURL(baseURL, "/chat/completions"), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -858,7 +855,7 @@ func interpretWithPrompt(p map[string]any, prompt string) (string, string, error
 	temp := dailyFloat(p, "temperature", 0.7)
 	cands := resolveChatModels(p)
 	if len(cands) == 0 {
-		return "", "", fmt.Errorf("нет доступных моделей: задайте DAILY_LLM_MODELS или params.llm_models")
+		return "", "", fmt.Errorf("нет доступных моделей: задайте daily.llm.models (админка), DAILY_LLM_MODELS или params.llm_models")
 	}
 	var lastErr error
 	for _, model := range cands {
