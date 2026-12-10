@@ -733,25 +733,11 @@ func runCalendarOnce() {
 	}
 }
 
-// ─── LLM через шлюз llm-1c (в монолите — прямые пулы keyPool) ─────────────────
+// ─── Прямой вызов LLM для ежедневного прогноза (llm_direct.go) ───────────────
 
-// llmBaseURL — шлюз llm-1c (ASTRO_BASE_URL нет: это LLM_GATEWAY_URL).
-func llmBaseURL() string {
-	if u := strings.TrimSpace(os.Getenv("LLM_GATEWAY_URL")); u != "" {
-		return strings.TrimRight(u, "/")
-	}
-	return "http://127.0.0.1:8086"
-}
-
-func llmKey() string {
-	if v := strings.TrimSpace(os.Getenv("LLM_PROXY_KEY")); v != "" {
-		return v
-	}
-	return strings.TrimSpace(os.Getenv("NOTIFY_KEY"))
-}
-
-// resolveChatModels — явный список (DAILY_LLM_MODELS > params.llm_models,
-// формат "provider/model") либо автопоиск *free* через GET /v1/models шлюза.
+// resolveChatModels — явный список (DAILY_LLM_MODELS > params.llm_models)
+// либо автопоиск *free* через GET /models — только как явный фолбэк, когда
+// списка нет ни в env, ни в задаче.
 func resolveChatModels(p map[string]any) []string {
 	if env := strings.TrimSpace(os.Getenv("DAILY_LLM_MODELS")); env != "" {
 		var out []string
@@ -778,13 +764,13 @@ func resolveChatModels(p map[string]any) []string {
 	return discoverFreeModels()
 }
 
-// discoverFreeModels — живые *free* chat-модели шлюза (muse-spark/embeddings мимо).
+// discoverFreeModels — живые *free* chat-модели поставщика (muse-spark/embeddings мимо).
 func discoverFreeModels() []string {
-	key := llmKey()
+	key := dailyKey()
 	if key == "" {
 		return nil
 	}
-	req, err := http.NewRequest(http.MethodGet, llmBaseURL()+"/v1/models", nil)
+	req, err := http.NewRequest(http.MethodGet, llmURL(dailyBaseURL(), "/models"), nil)
 	if err != nil {
 		return nil
 	}
@@ -822,11 +808,11 @@ func discoverFreeModels() []string {
 	return out
 }
 
-// chatCompleteLLM — POST /v1/chat/completions шлюза (без стрима).
+// chatCompleteLLM — POST chat/completions напрямую у поставщика (без стрима).
 func chatCompleteLLM(model, prompt string, maxTokens int, temp float64) (string, error) {
-	key := llmKey()
+	key := dailyKey()
 	if key == "" {
-		return "", fmt.Errorf("не задан LLM_PROXY_KEY")
+		return "", fmt.Errorf("не задан DAILY_LLM_API_KEY")
 	}
 	body, _ := json.Marshal(map[string]any{
 		"model":       model,
@@ -835,7 +821,7 @@ func chatCompleteLLM(model, prompt string, maxTokens int, temp float64) (string,
 		"temperature": temp,
 		"stream":      false,
 	})
-	req, err := http.NewRequest(http.MethodPost, llmBaseURL()+"/v1/chat/completions", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, llmURL(dailyBaseURL(), "/chat/completions"), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -868,21 +854,11 @@ func chatCompleteLLM(model, prompt string, maxTokens int, temp float64) (string,
 }
 
 func interpretWithPrompt(p map[string]any, prompt string) (string, string, error) {
-	providers := []string{"zen", "routerai"}
-	if v, ok := p["llm_providers"].([]any); ok && len(v) > 0 {
-		providers = providers[:0]
-		for _, x := range v {
-			if s, ok := x.(string); ok && s != "" {
-				providers = append(providers, s)
-			}
-		}
-	}
-	_ = providers // провайдеры используются шлюзом; здесь — для логов ниже
 	maxTokens := dailyInt(p, "max_tokens", 1500)
 	temp := dailyFloat(p, "temperature", 0.7)
 	cands := resolveChatModels(p)
 	if len(cands) == 0 {
-		return "", "", fmt.Errorf("нет доступных моделей (провайдеры %v)", providers)
+		return "", "", fmt.Errorf("нет доступных моделей: задайте DAILY_LLM_MODELS или params.llm_models")
 	}
 	var lastErr error
 	for _, model := range cands {
