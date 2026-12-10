@@ -32,8 +32,9 @@ go build -o astro-core .
 Запуск: `ASTRO_PORT=127.0.0.1:8084 EPHE_PATH=/path/to/ephe ./astro-core`.
 
 Переменные окружения: `ASTRO_PORT`, `EPHE_PATH`, `GEO_INDEX_PATH`,
-`DAILY_LLM_API_URL` (с версией API, например `https://routerai.ru/api/v1`),
-`DAILY_LLM_API_KEY`, `DAILY_LLM_MODELS`, `NOTIFY_KEY`.
+`DAILY_LLM_API_KEY`, `NOTIFY_KEY`, `SITE_CLOUD_URL` (по умолчанию
+`http://127.0.0.1:8085`); модели и URL прогноза — в `bl_site_defaults`
+(`daily.llm.*`), env `DAILY_LLM_MODELS`/`DAILY_LLM_API_URL` — фолбэк.
 Без `EPHE_PATH` Swiss Ephemeris молча уходит в Moshier — расчёт работает, но
 времена событий «плывут».
 

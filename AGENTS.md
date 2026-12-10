@@ -36,8 +36,10 @@ CGO: `CGO_CFLAGS=-I/home/dmyr/app/src/swisseph_build/include`,
 `ASTRO_PORT`, `EPHE_PATH` (сейчас `/home/dmyr/app/data/ephe`),
 `GEO_INDEX_PATH` (`/home/dmyr/app/data/geo/cities.idx`), `CALENDAR_STORE_DIR`
 (по умолчанию `html/data/calendar`), `DAILY_LLM_API_URL`/`DAILY_LLM_API_KEY`/
-`DAILY_LLM_MODELS` (прямой вызов поставщика для ежедневного прогноза), `NOTIFY_KEY`.
-`DAILY_LLM_API_URL` обязан включать версию API (`/api/v1`): путь дописывается как есть.
+`DAILY_LLM_API_KEY` (ключ поставщика), `NOTIFY_KEY`, `SITE_CLOUD_URL`
+(по умолчанию `http://127.0.0.1:8085`). Модели и URL ежедневного прогноза —
+`daily.llm.*` в `bl_site_defaults`: их отдаёт site-cloud по loopback
+`/internal/llm-settings`, env `DAILY_LLM_MODELS`/`DAILY_LLM_API_URL` — только фолбэк.
 
 **Без `EPHE_PATH`** Swiss Ephemeris молча уходит в Moshier: расчёты работают, но времена
 событий «плывут» на секунды-минуты и падают эталоны `astro3d-e2e`. В логе при старте
@@ -49,8 +51,9 @@ CGO: `CGO_CFLAGS=-I/home/dmyr/app/src/swisseph_build/include`,
 (читается из `/home/dmyr/app/astro3d.ru`), окно `[вчера, +3 дня]` по Москве, пишет
 `/home/dmyr/app/astro3d.ru/html/data/daily.json`; стейт — `output_data/tasks_state.json`.
 Ручной прогон — `RUN_TASKS_ONCE=1`. ИИ — прямой HTTP к поставщику
-(`DAILY_LLM_API_URL`/`DAILY_LLM_API_KEY`), модели из `DAILY_LLM_MODELS`
-(дальше `params.llm_models` → явный фолбэк-автопоиск `*free*`).
+(`DAILY_LLM_API_KEY`), модели — `daily.llm.models` из админки (через loopback
+site-cloud), дальше env `DAILY_LLM_MODELS` → `params.llm_models` → явный
+фолбэк-автопоиск `*free*`.
 
 ## Календарь и годовое хранилище
 
