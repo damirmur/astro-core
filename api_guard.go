@@ -31,6 +31,10 @@ func apiGuard(next http.HandlerFunc) http.HandlerFunc {
 			writeJSONError(w, http.StatusForbidden, "Расчёты доступны только на сайте astro3d.ru в браузере")
 			return
 		}
+		// nginx не должен кэшировать расчёты: у /api/daily общий proxy_cache
+		// (ключ без заголовков), и тёплый ответ браузера отдавался бы чужим
+		// запросам мимо этой проверки. X-Accel-Expires: 0 отключает кэш.
+		w.Header().Set("X-Accel-Expires", "0")
 		next(w, r)
 	}
 }
