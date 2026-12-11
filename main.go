@@ -25,6 +25,11 @@ func main() {
 		}
 	}
 	log.Printf("astro: эфемериды %s", GetEphePath())
+	if calcTokenSecret() == "" {
+		log.Println("astro: API_TOKEN_SECRET не задан — расчёты пускаются по браузерному контексту")
+	} else {
+		log.Println("astro: расчётный API требует подписанный токен")
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", handleHealth)
