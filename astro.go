@@ -183,22 +183,6 @@ func generateCacheKey(prefix string, params url.Values) string {
 	return fmt.Sprintf("%x", hash)
 }
 
-// Middleware для CORS
-func corsMiddleware(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-
-		if r.Method == "OPTIONS" {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-
-		next(w, r)
-	}
-}
-
 // GetExecutableDir возвращает абсолютный путь к папке, где лежит исполняемый файл
 func GetExecutableDir() string {
 	exePath, err := os.Executable()

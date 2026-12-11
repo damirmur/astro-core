@@ -1,5 +1,7 @@
-// Сервис astro-core (:8084) — чистый CGO-расчётник без авторизации.
+// Сервис astro-core (:8084) — чистый CGO-расчётник.
 // Код расчётов — astro.go (вырезка main.go:1-1277 монолита 1:1), daily — daily_file.go.
+// Наружу расчёты открыты только сайту в браузере (api_guard.go); внутренние
+// сервисы и контур тестов ходят по loopback.
 package main
 
 import (
@@ -26,16 +28,16 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", handleHealth)
-	mux.HandleFunc("/api/v1/natal", corsMiddleware(handleNatal))
-	mux.HandleFunc("/api/v1/synastry", corsMiddleware(handleSynastry))
-	mux.HandleFunc("/api/v1/period", corsMiddleware(handlePeriod))
-	mux.HandleFunc("/api/v1/period-series", corsMiddleware(handlePeriodSeries))
-	mux.HandleFunc("/api/v1/natal-period", corsMiddleware(handleNatalPeriod))
-	mux.HandleFunc("/api/v1/returns", corsMiddleware(handleReturns))
-	mux.HandleFunc("/api/v1/calendar", corsMiddleware(handleCalendar))
-	mux.HandleFunc("/api/daily", corsMiddleware(handleDailyFile))
-	mux.HandleFunc("/api/translate", corsMiddleware(handleTranslate))
-	mux.HandleFunc("/api/v1/geo", corsMiddleware(handleGeo))
+	mux.HandleFunc("/api/v1/natal", apiGuard(handleNatal))
+	mux.HandleFunc("/api/v1/synastry", apiGuard(handleSynastry))
+	mux.HandleFunc("/api/v1/period", apiGuard(handlePeriod))
+	mux.HandleFunc("/api/v1/period-series", apiGuard(handlePeriodSeries))
+	mux.HandleFunc("/api/v1/natal-period", apiGuard(handleNatalPeriod))
+	mux.HandleFunc("/api/v1/returns", apiGuard(handleReturns))
+	mux.HandleFunc("/api/v1/calendar", apiGuard(handleCalendar))
+	mux.HandleFunc("/api/daily", apiGuard(handleDailyFile))
+	mux.HandleFunc("/api/translate", apiGuard(handleTranslate))
+	mux.HandleFunc("/api/v1/geo", apiGuard(handleGeo))
 
 	// Фоновый daily_calendar из tasks.json (пишет html/data/daily.json).
 	go startTaskRunner()
