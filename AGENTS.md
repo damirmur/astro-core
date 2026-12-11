@@ -15,6 +15,12 @@
 | `GET /api/translate` (прокси Google Translate с кэшем) | `main.go` |
 | `GET /healthz` | `main.go` |
 
+**Доступ.** Все расчётные ручки закрыты `apiGuard` (`api_guard.go`): пускает
+внутренние loopback-вызовы без `X-Real-IP` (site-cloud, ИИ-чат, раннер, тесты) и
+браузер со страницы сайта (`Sec-Fetch-Site: same-origin` либо `Origin`/`Referer`
+на `*.astro3d.ru`); остальным — `403`. Публичного API для сторонних расчётов нет:
+новые маршруты расчётов подключайте через `apiGuard`, а не напрямую.
+
 ## Сборка, проверка, деплой
 
 ```bash

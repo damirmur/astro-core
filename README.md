@@ -10,11 +10,17 @@ loopback, наружу отдаёт nginx.
 
 | Путь | Что отдаёт |
 |---|---|
-| `GET /api/v1/natal`, `synastry`, `period`, `natal-period`, `returns`, `calendar` | расчёты карт и периодов |
+| `GET /api/v1/natal`, `synastry`, `period`, `period-series`, `natal-period`, `returns`, `calendar` | расчёты карт и периодов |
 | `GET /api/v1/geo?city=` | `{ok, city, timezone, lat, lon}` |
 | `GET /api/daily` | готовый текст дня (`daily.json`) |
 | `GET /api/translate` | прокси перевода с кэшем |
 | `GET /healthz` | проверка живости |
+
+**Доступ только с сайта.** Расчётные ручки (кроме `/healthz`) закрыты `apiGuard`
+в `api_guard.go`: внутренние вызовы по loopback (без `X-Real-IP`) и браузер со
+страницы сайта (`Sec-Fetch-Site: same-origin` или `Origin`/`Referer` на
+`*.astro3d.ru`) проходят, остальным — `403`. Публичного API для сторонних
+расчётов нет.
 
 ## Сборка
 
