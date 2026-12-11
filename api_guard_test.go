@@ -152,4 +152,8 @@ func TestAPIGuardAllowsBrowser(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("код %d, ожидался 200", w.Code)
 	}
+	// Иначе nginx закэширует ответ и отдаст его чужим запросам мимо гварда.
+	if got := w.Header().Get("X-Accel-Expires"); got != "0" {
+		t.Fatalf("X-Accel-Expires=%q, ожидалось 0", got)
+	}
 }
