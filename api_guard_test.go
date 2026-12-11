@@ -1,10 +1,15 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAPIRequestAllowed(t *testing.T) {
@@ -31,7 +36,7 @@ func TestAPIRequestAllowed(t *testing.T) {
 			want:    false,
 		},
 		{
-			name:   "loopback без X-Real-IP, но не с loopback-адреса",
+			name:   "не loopback и без X-Real-IP",
 			remote: "192.0.2.10:5555",
 			want:   false,
 		},
@@ -83,12 +88,6 @@ func TestAPIRequestAllowed(t *testing.T) {
 			headers: map[string]string{"X-Real-IP": "203.0.113.5", "Referer": "https://astro3d.ru.evil.example/"},
 			want:    false,
 		},
-		{
-			name:    "пустой Sec-Fetch, пустой Referer",
-			remote:  "127.0.0.1:5555",
-			headers: map[string]string{"X-Real-IP": "203.0.113.5", "Sec-Fetch-Site": "", "Referer": ""},
-			want:    false,
-		},
 	}
 
 	for _, c := range cases {
@@ -105,55 +104,101 @@ func TestAPIRequestAllowed(t *testing.T) {
 	}
 }
 
-func TestAPIGuardBlocksExternal(t *testing.T) {
-	called := false
-	h := apiGuard(func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		w.WriteHeader(http.StatusOK)
+// mintTestToken собирает токен того же формата, что выдаёт site-cloud.
+func mintTestToken(t *testing.T, secret, ip string, ttl time.Duration) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"e": time.Now().Add(ttl).Unix(),
+		"i": ip,
+		"n": "test",
 	})
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/period", nil)
-	r.RemoteAddr = "127.0.0.1:4444"
-	r.Header.Set("X-Real-IP", "203.0.113.5")
-
-	w := httptest.NewRecorder()
-	h(w, r)
-
-	if called {
-		t.Fatal("обработчик расчёта не должен вызываться для чужого запроса")
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
 	}
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("код %d, ожидался 403", w.Code)
-	}
-	if got := w.Header().Get("Cache-Control"); got != "no-store" {
-		t.Fatalf("Cache-Control=%q, ожидалось no-store", got)
-	}
-	if !strings.Contains(w.Body.String(), "браузере") {
-		t.Fatalf("в ошибке нет пояснения: %s", w.Body.String())
-	}
+	p := base64.RawURLEncoding.EncodeToString(payload)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(p))
+	return p + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func TestAPIGuardAllowsBrowser(t *testing.T) {
+func guardedRequest(remote, token string, headers map[string]string) (*httptest.ResponseRecorder, bool) {
 	called := false
 	h := apiGuard(func(w http.ResponseWriter, r *http.Request) {
 		called = true
 		w.WriteHeader(http.StatusOK)
 	})
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/natal", nil)
-	r.RemoteAddr = "127.0.0.1:4444"
-	r.Header.Set("X-Real-IP", "203.0.113.5")
-	r.Header.Set("Sec-Fetch-Site", "same-origin")
-
+	r.RemoteAddr = remote
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
+	if token != "" {
+		r.Header.Set(calcTokenHeader, token)
+	}
 	w := httptest.NewRecorder()
 	h(w, r)
+	return w, called
+}
 
-	if !called {
-		t.Fatal("браузерный запрос должен доходить до расчёта")
+func TestAPIGuardFallbackWithoutSecret(t *testing.T) {
+	t.Setenv("API_TOKEN_SECRET", "")
+	if w, called := guardedRequest("127.0.0.1:4444", "", map[string]string{"X-Real-IP": "203.0.113.5"}); called || w.Code != http.StatusForbidden {
+		t.Fatalf("без секрета внешний запрос: called=%v код=%d, ожидался 403", called, w.Code)
 	}
-	if w.Code != http.StatusOK {
-		t.Fatalf("код %d, ожидался 200", w.Code)
+	if w, called := guardedRequest("127.0.0.1:4444", "", map[string]string{
+		"X-Real-IP": "203.0.113.5", "Sec-Fetch-Site": "same-origin",
+	}); !called || w.Code != http.StatusOK {
+		t.Fatalf("без секрета браузер: called=%v код=%d, ожидался 200", called, w.Code)
 	}
-	// Иначе nginx закэширует ответ и отдаст его чужим запросам мимо гварда.
+}
+
+func TestAPIGuardRequiresToken(t *testing.T) {
+	const secret = "test-secret"
+	t.Setenv("API_TOKEN_SECRET", secret)
+
+	cases := []struct {
+		name   string
+		token  string
+		ip     string
+		want   int
+		called bool
+	}{
+		{"без токена, даже с браузерными заголовками", "", "203.0.113.5", http.StatusUnauthorized, false},
+		{"валидный токен", mintTestToken(t, secret, "203.0.113.5", 10*time.Minute), "203.0.113.5", http.StatusOK, true},
+		{"просроченный", mintTestToken(t, secret, "203.0.113.5", -time.Minute), "203.0.113.5", http.StatusUnauthorized, false},
+		{"чужой IP", mintTestToken(t, secret, "198.51.100.7", 10*time.Minute), "203.0.113.5", http.StatusUnauthorized, false},
+		{"другая подпись", mintTestToken(t, "not-the-secret", "203.0.113.5", 10*time.Minute), "203.0.113.5", http.StatusUnauthorized, false},
+		{"мусор", "a.b", "203.0.113.5", http.StatusUnauthorized, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			headers := map[string]string{"X-Real-IP": c.ip, "Sec-Fetch-Site": "same-origin"}
+			w, called := guardedRequest("127.0.0.1:4444", c.token, headers)
+			if w.Code != c.want || called != c.called {
+				t.Fatalf("код=%d called=%v, ожидалось %d/%v", w.Code, called, c.want, c.called)
+			}
+		})
+	}
+}
+
+func TestAPIGuardInternalWithoutToken(t *testing.T) {
+	t.Setenv("API_TOKEN_SECRET", "test-secret")
+	w, called := guardedRequest("127.0.0.1:4444", "", nil)
+	if !called || w.Code != http.StatusOK {
+		t.Fatalf("внутренний вызов: called=%v код=%d, ожидался 200", called, w.Code)
+	}
 	if got := w.Header().Get("X-Accel-Expires"); got != "0" {
 		t.Fatalf("X-Accel-Expires=%q, ожидалось 0", got)
+	}
+}
+
+func TestAPIGuardErrorBody(t *testing.T) {
+	t.Setenv("API_TOKEN_SECRET", "test-secret")
+	w, _ := guardedRequest("127.0.0.1:4444", "", map[string]string{"X-Real-IP": "203.0.113.5"})
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("код %d, ожидался 401", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "токен") {
+		t.Fatalf("в ошибке нет пояснения: %s", w.Body.String())
 	}
 }

@@ -5,11 +5,13 @@
 // проставляет X-Real-IP. Отсюда правило:
 //   - запрос без X-Real-IP с loopback — внутренний (site-cloud, ИИ-чат,
 //     контур тестов, локальный nginx нагрузочного стенда) и разрешён;
-//   - браузер на странице сайта присылает Sec-Fetch-Site: same-origin;
-//   - старые браузеры и webview без Sec-Fetch-* проверяем по Origin/Referer.
+//   - браузер на странице сайта получает короткоживущий подписанный токен
+//     на /api/defaults?calc_token=1 и присылает его в X-Astro-Token;
+//   - без секрета API_TOKEN_SECRET (dev/тесты) остаётся прежняя проверка
+//     браузерного контекста по Sec-Fetch-Site/Origin/Referer.
 //
-// Всё остальное — 403. Заголовки может подделать curl, и это осознанный
-// компромисс: цель — убрать публичный API, а не построить DRM.
+// Заголовки может подделать curl, и это осознанный компромисс: токен с
+// привязкой к IP и сроком жизни поднимает порог, но не заменяет авторизацию.
 package main
 
 import (
@@ -23,11 +25,20 @@ import (
 // apiGuard оборачивает обработчик расчётной ручки и отсекает чужие запросы.
 func apiGuard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !apiRequestAllowed(r) {
-			log.Printf("api-guard: отказ %s %s remote=%s x-real-ip=%q sec-fetch-site=%q referer=%q",
+		secret := calcTokenSecret()
+		allowed := internalAPIRequest(r) ||
+			(secret != "" && apiTokenValid(r, secret)) ||
+			(secret == "" && apiRequestAllowed(r))
+		if !allowed {
+			log.Printf("api-guard: отказ %s %s remote=%s x-real-ip=%q sec-fetch-site=%q referer=%q token=%v",
 				r.Method, r.URL.Path, r.RemoteAddr,
-				r.Header.Get("X-Real-IP"), r.Header.Get("Sec-Fetch-Site"), r.Header.Get("Referer"))
+				r.Header.Get("X-Real-IP"), r.Header.Get("Sec-Fetch-Site"), r.Header.Get("Referer"),
+				r.Header.Get(calcTokenHeader) != "")
 			w.Header().Set("Cache-Control", "no-store")
+			if secret != "" {
+				writeJSONError(w, http.StatusUnauthorized, "Нужен токен сайта: обновите страницу astro3d.ru")
+				return
+			}
 			writeJSONError(w, http.StatusForbidden, "Расчёты доступны только на сайте astro3d.ru в браузере")
 			return
 		}
@@ -39,14 +50,19 @@ func apiGuard(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// apiRequestAllowed — внутренний вызов сервисов либо браузер на самом сайте.
+// internalAPIRequest — прямой вызов сервисов по loopback (не через nginx).
+func internalAPIRequest(r *http.Request) bool {
+	if strings.TrimSpace(r.Header.Get("X-Real-IP")) != "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	return err == nil && isLoopbackHost(host)
+}
+
+// apiRequestAllowed — режим без токена: внутренний вызов либо браузер на сайте.
 func apiRequestAllowed(r *http.Request) bool {
-	// nginx проставляет X-Real-IP клиента; внутренние сервисы и стенды ходят
-	// прямо на loopback и заголовка не ставят.
-	if strings.TrimSpace(r.Header.Get("X-Real-IP")) == "" {
-		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && isLoopbackHost(host) {
-			return true
-		}
+	if internalAPIRequest(r) {
+		return true
 	}
 	// Современные браузеры: запрос со страницы того же origin. same-site
 	// (другой поддомен) намеренно не пускаем — сайт живёт целиком на одном.
