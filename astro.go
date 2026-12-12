@@ -150,10 +150,10 @@ var cache = NewMemoryCache()
 // же расчёт с уникальным мусором в query каждый раз промахивается и оседает
 // в кэше до истечения TTL.
 var cacheParams = map[string]map[string]bool{
-	"natal":        setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "planets", "aspects"),
-	"synastry":     setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "planets", "aspects"),
+	"natal":        setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "planets", "aspects", "house_points"),
+	"synastry":     setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "planets", "aspects", "house_points"),
 	"period":       setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "planets", "aspects"),
-	"natal-period": setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "planets", "aspects"),
+	"natal-period": setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "planets", "aspects", "house_points"),
 	"returns":      setOf("city", "date", "time", "hsys", "lat", "lon", "ref_date", "ref_time", "ref_city", "ref_lat", "ref_lon"),
 	"calendar":     setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "planets", "aspects"),
 	"translate":    setOf("q", "tl", "sl"),
@@ -601,6 +601,15 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, hErr.Error())
 		return
 	}
+	var housePoints []int
+	if !housesNone {
+		var hpErr error
+		housePoints, hpErr = parseHousePoints(q)
+		if hpErr != nil {
+			writeJSONError(w, http.StatusBadRequest, hpErr.Error())
+			return
+		}
+	}
 
 	// Кэширование
 	cacheKey := generateCacheKey("natal", q)
@@ -650,7 +659,7 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 	calc := astro.NewCalculator(ephePath)
 	defer calc.Close()
 
-	res, err := calc.ComputeNatal(r.Context(), utcTime, gd.Latitude, gd.Longitude, hsys)
+	res, err := calc.ComputeNatal(r.Context(), utcTime, gd.Latitude, gd.Longitude, hsys, housePoints...)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Calculation error: %v", err))
 		return
@@ -658,6 +667,7 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 
 	// Применяем фильтрацию
 	filter := parseFilterConfig(q)
+	filter.HousePoints = housePointSet(housePoints)
 	res.ApplyFilter(filter)
 
 	// Формируем самоописываемый ответ
@@ -728,6 +738,15 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, hErr.Error())
 		return
 	}
+	var housePoints []int
+	if !housesNone {
+		var hpErr error
+		housePoints, hpErr = parseHousePoints(q)
+		if hpErr != nil {
+			writeJSONError(w, http.StatusBadRequest, hpErr.Error())
+			return
+		}
+	}
 
 	cacheKey := generateCacheKey("synastry", q)
 	if cachedData, found := cache.Get(cacheKey); found {
@@ -783,13 +802,14 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 	calc := astro.NewCalculator(ephePath)
 	defer calc.Close()
 
-	res, err := calc.ComputeSynastry(r.Context(), utcTime1, utcTime2, gd1.Latitude, gd1.Longitude, hsys)
+	res, err := calc.ComputeSynastry(r.Context(), utcTime1, utcTime2, gd1.Latitude, gd1.Longitude, hsys, housePoints...)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Calculation error: %v", err))
 		return
 	}
 
 	filter := parseFilterConfig(q)
+	filter.HousePoints = housePointSet(housePoints)
 	res.ApplyFilter(filter)
 
 	// Формируем самоописываемый ответ
@@ -1117,6 +1137,15 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Parameter 'date' (YYYY-MM-DD) is required")
 		return
 	}
+	var housePoints []int
+	if !housesNone {
+		var hpErr error
+		housePoints, hpErr = parseHousePoints(q)
+		if hpErr != nil {
+			writeJSONError(w, http.StatusBadRequest, hpErr.Error())
+			return
+		}
+	}
 
 	cacheKey := generateCacheKey("natal-period", q)
 	if cachedData, found := cache.Get(cacheKey); found {
@@ -1227,7 +1256,7 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 	defer calc.Close()
 
 	res, err := calc.ComputeNatalPeriod(r.Context(), utcTime, gd.Latitude, gd.Longitude, hsys,
-		startUTC, endUTC, step, transitIDs, maxOrb, angles, loc)
+		startUTC, endUTC, step, transitIDs, maxOrb, angles, housePoints, loc)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Calculation error: %v", err))
 		return
@@ -1517,6 +1546,47 @@ func parseAngleList(s string) []float64 {
 		if v, e := strconv.ParseFloat(part, 64); e == nil {
 			out = append(out, v)
 		}
+	}
+	return out
+}
+
+// parseHousePoints разбирает параметр house_points=1,10 — номера начал домов,
+// к куспидам которых считать аспекты. Пустая строка — пусто. Мусор и значения
+// вне 1..12 — ошибка 400, чтобы опечатка не превращалась в тихое «без домов».
+func parseHousePoints(q url.Values) ([]int, error) {
+	raw := strings.TrimSpace(q.Get("house_points"))
+	if raw == "" {
+		return nil, nil
+	}
+	seen := make(map[int]bool, 12)
+	out := make([]int, 0, 12)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 1 || n > 12 {
+			return nil, fmt.Errorf("parameter 'house_points' accepts numbers 1..12 (got %q)", part)
+		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out, nil
+}
+
+// housePointSet — множество выбранных начал домов для FilterConfig.
+func housePointSet(points []int) map[int]bool {
+	if len(points) == 0 {
+		return nil
+	}
+	out := make(map[int]bool, len(points))
+	for _, h := range points {
+		out[h] = true
 	}
 	return out
 }
