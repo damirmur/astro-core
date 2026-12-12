@@ -76,6 +76,47 @@ func TestParseHousesMode(t *testing.T) {
 	}
 }
 
+func TestParseHousePoints(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    []int
+		wantErr bool
+	}{
+		{"", nil, false},
+		{"1,10", []int{1, 10}, false},
+		{" 10 , 1 ", []int{1, 10}, false},
+		{"1,1,10", []int{1, 10}, false},
+		{"0", nil, true},
+		{"13", nil, true},
+		{"Asc", nil, true},
+		{"1,13", nil, true},
+	}
+	for _, c := range cases {
+		q := url.Values{}
+		if c.in != "" {
+			q.Set("house_points", c.in)
+		}
+		got, err := parseHousePoints(q)
+		if (err != nil) != c.wantErr {
+			t.Errorf("house_points=%q: ошибка %v, ожидалась %v", c.in, err, c.wantErr)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		if len(got) != len(c.want) {
+			t.Errorf("house_points=%q: %v, ожидалось %v", c.in, got, c.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Errorf("house_points=%q: %v, ожидалось %v", c.in, got, c.want)
+				break
+			}
+		}
+	}
+}
+
 func TestParseIDList(t *testing.T) {
 	cases := []struct {
 		in   string
@@ -227,8 +268,11 @@ func TestValidationHandlers(t *testing.T) {
 		{"period: flag не число", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-01-02%2000:00&flag=gelio"},
 		{"natal: дата мимо календаря", handleNatal, "/api/v1/natal?lat=55.75&lon=37.61&date=1990-13-45&time=14:30"},
 		{"natal: нет даты", handleNatal, "/api/v1/natal?lat=55.75&lon=37.61"},
+		{"natal: мусорные начала домов", handleNatal, "/api/v1/natal?lat=55.75&lon=37.61&date=1990-05-15&time=14:30&house_points=Asc"},
+		{"natal: начало дома вне 1..12", handleNatal, "/api/v1/natal?lat=55.75&lon=37.61&date=1990-05-15&time=14:30&house_points=13"},
 		{"synastry: нет дат", handleSynastry, "/api/v1/synastry?lat=55.75&lon=37.61"},
 		{"synastry: дата2 мимо календаря", handleSynastry, "/api/v1/synastry?lat=55.75&lon=37.61&date1=1990-05-15&date2=1990-13-99"},
+		{"synastry: мусорные начала домов", handleSynastry, "/api/v1/synastry?lat=55.75&lon=37.61&date1=1990-05-15&date2=1992-01-01&house_points=0"},
 		{"natal-period: нет даты", handleNatalPeriod, "/api/v1/natal-period?lat=55.75&lon=37.61"},
 	}
 	for _, c := range cases {
@@ -450,6 +494,12 @@ func TestCacheKeySynastryIncludesCoordinates(t *testing.T) {
 	// Повторный тот же набор — тот же ключ.
 	if again := generateCacheKey("synastry", base("55.75", "37.61")); again != moscow {
 		t.Error("ключ нестабилен для одинаковых параметров")
+	}
+	// Начала домов меняют тело ответа — обязаны менять и ключ.
+	withHouses := base("55.75", "37.61")
+	withHouses.Set("house_points", "1,10")
+	if got := generateCacheKey("synastry", withHouses); got == moscow {
+		t.Error("house_points не попал в ключ кэша — вернётся ответ без аспектов к домам")
 	}
 }
 
