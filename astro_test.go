@@ -577,3 +577,26 @@ func TestNatalPlaceLabel(t *testing.T) {
 		t.Fatalf("geo.city = %q, ожидался Берлин", out.Geo.City)
 	}
 }
+
+// place — подпись места и для натально-транзитного периода (релокация).
+func TestNatalPeriodPlaceLabel(t *testing.T) {
+	u := "/api/v1/natal-period?lat=52.52&lon=13.4&date=1990-05-15&time=10:30&start=2026-01-01&end=2026-01-02&step=24&place=" + url.QueryEscape("Берлин")
+	w := httptest.NewRecorder()
+	handleNatalPeriod(w, httptest.NewRequest(http.MethodGet, u, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("код %d: %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Geo struct {
+			Natal struct {
+				City string `json:"city"`
+			} `json:"natal"`
+		} `json:"geo"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("тело не JSON: %v", err)
+	}
+	if out.Geo.Natal.City != "Берлин" {
+		t.Fatalf("geo.natal.city = %q, ожидался Берлин", out.Geo.Natal.City)
+	}
+}
