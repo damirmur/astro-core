@@ -80,6 +80,11 @@ func handleDailyFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// ?offset=… — ленивая генерация дня пояса (см. daily_zone_api.go).
+	if strings.TrimSpace(r.URL.Query().Get("offset")) != "" {
+		handleDailyZone(w, r)
+		return
+	}
 	data, err := os.ReadFile(dailyOutPath())
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
