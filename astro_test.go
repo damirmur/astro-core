@@ -528,3 +528,31 @@ func TestWarmCalendarYearDedup(t *testing.T) {
 		t.Fatal("повторный вызов сбросил отметку о фоновом расчёте")
 	}
 }
+
+// place — только подпись места для координатного режима: ограничиваем длину,
+// пустое значение даёт прежний «Coordinates Mode».
+func TestRequestPlace(t *testing.T) {
+	q := url.Values{}
+	if got := requestPlace(q, "Coordinates Mode"); got != "Coordinates Mode" {
+		t.Fatalf("пустой place: %q", got)
+	}
+	q.Set("place", "  Берлин  ")
+	if got := requestPlace(q, "Coordinates Mode"); got != "Берлин" {
+		t.Fatalf("place не обрезан: %q", got)
+	}
+	q.Set("place", strings.Repeat("я", 200))
+	if got := []rune(requestPlace(q, "Coordinates Mode")); len(got) != 80 {
+		t.Fatalf("длина place = %d, ожидалась 80", len(got))
+	}
+}
+
+// Подпись места не должна менять ключ кэша: иначе одна и та же карта с
+// разными названиями города занимает несколько записей.
+func TestCacheKeyIgnoresPlace(t *testing.T) {
+	base := url.Values{"date": {"1990-05-15"}, "time": {"11:30"}, "lat": {"52.52"}, "lon": {"13.4"}}
+	berlin := generateCacheKey("natal", base)
+	base.Set("place", "Берлин")
+	if got := generateCacheKey("natal", base); got != berlin {
+		t.Fatal("place попал в ключ кэша")
+	}
+}

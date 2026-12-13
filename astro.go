@@ -167,6 +167,23 @@ func setOf(keys ...string) map[string]bool {
 	return m
 }
 
+// requestPlace — подпись места для координатного режима (релокация). Время
+// в этом режиме по-прежнему трактуется как UTC, а lat/lon задают дома; place
+// нужен только чтобы geo.city не был «Coordinates Mode» и ИИ-промпты не
+// теряли город проживания. В ключ кэша не входит (cacheParams).
+func requestPlace(q url.Values, fallback string) string {
+	p := strings.TrimSpace(q.Get("place"))
+	if p == "" {
+		return fallback
+	}
+	// Подпись приходит из браузера: ограничиваем длину, чтобы не раздувать
+	// ответ и не давать километровые строки в промптах.
+	if r := []rune(p); len(r) > 80 {
+		p = string(r[:80])
+	}
+	return p
+}
+
 // Вспомогательная функция для генерации ключа кэша
 func generateCacheKey(prefix string, params url.Values) string {
 	filtered := url.Values{}
@@ -639,7 +656,7 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		gd = &interactive.GeoData{
-			City:      "Coordinates Mode",
+			City:      requestPlace(q, "Coordinates Mode"),
 			Latitude:  latF,
 			Longitude: lonF,
 			Timezone:  "UTC",
@@ -778,7 +795,7 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		gd1 = &interactive.GeoData{
-			City:      "Coordinates Mode",
+			City:      requestPlace(q, "Coordinates Mode"),
 			Latitude:  latF,
 			Longitude: lonF,
 			Timezone:  "UTC",
@@ -1171,7 +1188,7 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		gd = &interactive.GeoData{
-			City:      "Coordinates Mode",
+			City:      requestPlace(q, "Coordinates Mode"),
 			Latitude:  latF,
 			Longitude: lonF,
 			Timezone:  "UTC",
@@ -1353,7 +1370,7 @@ func handleReturns(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		gd = &interactive.GeoData{
-			City:      "Coordinates Mode",
+			City:      requestPlace(q, "Coordinates Mode"),
 			Latitude:  latF,
 			Longitude: lonF,
 			Timezone:  "UTC",
@@ -1385,7 +1402,7 @@ func handleReturns(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rgd = &interactive.GeoData{
-			City:      "Coordinates Mode",
+			City:      requestPlace(q, "Coordinates Mode"),
 			Latitude:  latF,
 			Longitude: lonF,
 			Timezone:  "UTC",
