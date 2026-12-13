@@ -59,7 +59,14 @@ CGO: `CGO_CFLAGS=-I/home/dmyr/app/src/swisseph_build/include`,
 `tasks_calendar.go`, раннер `startTaskRunner`: задача `daily_calendar` из `tasks.json`
 (читается из `/home/dmyr/app/astro3d.ru`), окно `[вчера, +3 дня]` по Москве, пишет
 `/home/dmyr/app/astro3d.ru/html/data/daily.json`; стейт — `output_data/tasks_state.json`.
-Ручной прогон — `RUN_TASKS_ONCE=1`. ИИ — прямой HTTP к поставщику
+При `timezones=whole` дополнительно пишет `html/data/daily/utc_*.json` для целых
+поясов −11…+12 (Москва +3 остаётся в `daily.json`), календарь считается один раз
+в UTC и сдвигается в пояс зоны. `context_prev` добавляет в промпт Луну без курса,
+начавшуюся раньше, последний лунный день (если сегодня своего lunD ещё нет) и вечерние
+станции/смены знака прошлого дня. ИИ-вызовы идут пулом
+(`llm_concurrency`, по умолчанию 4), файл зоны сохраняется сразу после её группы.
+При пустом `content` и `finish_reason=length` — повтор с удвоенным `max_tokens`
+до 12000. Ручной прогон — `RUN_TASKS_ONCE=1`. ИИ — прямой HTTP к поставщику
 (`DAILY_LLM_API_KEY`), модели — `daily.llm.models` из админки (через loopback
 site-cloud), дальше env `DAILY_LLM_MODELS` → `params.llm_models` → явный
 фолбэк-автопоиск `*free*`.

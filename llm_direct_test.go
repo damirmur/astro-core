@@ -138,3 +138,52 @@ func TestChatCompleteLLMDirect(t *testing.T) {
 		t.Fatalf("path=%q auth=%q", gotPath, gotAuth)
 	}
 }
+
+// TestInterpretRetriesOnLength — reasoning-модель съела max_tokens, пришёл
+// пустой content с finish_reason=length: должен быть повтор с удвоенным
+// лимитом, а не «день без текста».
+func TestInterpretRetriesOnLength(t *testing.T) {
+	withClosedSiteCloud(t)
+	calls := 0
+	var limits []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var req struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		limits = append(limits, req.MaxTokens)
+		w.Header().Set("Content-Type", "application/json")
+		if calls == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{
+					"message":       map[string]any{"content": ""},
+					"finish_reason": "length",
+				}},
+				"usage": map[string]any{"completion_tokens_details": map[string]any{"reasoning_tokens": 2500}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"message":       map[string]any{"content": "готовый текст"},
+				"finish_reason": "stop",
+			}},
+		})
+	}))
+	defer srv.Close()
+	t.Setenv("SITE_CLOUD_URL", "http://127.0.0.1:1")
+	t.Setenv("DAILY_LLM_API_URL", srv.URL+"/api/v1")
+	t.Setenv("DAILY_LLM_API_KEY", "key-1")
+	t.Setenv("DAILY_LLM_MODELS", "some/model")
+	resetDailySettingsCache()
+	t.Cleanup(resetDailySettingsCache)
+
+	text, model, err := interpretWithPrompt(map[string]any{"max_tokens": 2500}, "промпт")
+	if err != nil || text != "готовый текст" || model != "some/model" {
+		t.Fatalf("text=%q model=%q err=%v", text, model, err)
+	}
+	if calls != 2 || len(limits) != 2 || limits[0] != 2500 || limits[1] != 5000 {
+		t.Fatalf("повтор не сработал: calls=%d limits=%v", calls, limits)
+	}
+}

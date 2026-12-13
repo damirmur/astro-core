@@ -188,13 +188,13 @@ func TestDailyPromptsAndLegend(t *testing.T) {
 	events := []astro.CompactEvent{
 		{Date: "2026-11-05T10:00", Type: "exA", Planets: []string{"1", "0"}, Aspect: "60"},
 	}
-	prompt := dailyPrompt(nil, "2026-11-05", events)
+	prompt := dailyPrompt(nil, "2026-11-05", events, nil, testMSK(t))
 	for _, want := range []string{"2026-11-05", "Планеты (p)", "exA", "Типы событий"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("промпт без %q:\n%s", want, prompt)
 		}
 	}
-	if !strings.Contains(dailyPromptEn(nil, "2026-11-05", events), "Conjunction") {
+	if !strings.Contains(dailyPromptEn(nil, "2026-11-05", events, nil, testMSK(t)), "Conjunction") {
 		t.Error("EN-легенда без Conjunction")
 	}
 
@@ -204,7 +204,7 @@ func TestDailyPromptsAndLegend(t *testing.T) {
 	if err := os.WriteFile("prompts/daily.txt", []byte("Дата {{DATE}}; {{LEGEND}}; {{EVENTS}}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := dailyPrompt(nil, "2026-11-05", events)
+	got := dailyPrompt(nil, "2026-11-05", events, nil, testMSK(t))
 	if !strings.HasPrefix(got, "Дата 2026-11-05;") || !strings.Contains(got, "exA") {
 		t.Errorf("свой промпт: %q", got)
 	}

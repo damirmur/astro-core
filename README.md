@@ -12,7 +12,7 @@ loopback, наружу отдаёт nginx.
 |---|---|
 | `GET /api/v1/natal`, `synastry`, `period`, `period-series`, `natal-period`, `returns`, `calendar` | расчёты карт и периодов |
 | `GET /api/v1/geo?city=` | `{ok, city, timezone, lat, lon}` |
-| `GET /api/daily` | готовый текст дня (`daily.json`) |
+| `GET /api/daily` | готовый текст дня (`daily.json`); мультизонные файлы — статика `html/data/daily/utc_*.json` |
 | `GET /api/translate` | прокси перевода с кэшем |
 | `GET /healthz` | проверка живости |
 
