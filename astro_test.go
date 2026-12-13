@@ -556,3 +556,24 @@ func TestCacheKeyIgnoresPlace(t *testing.T) {
 		t.Fatal("place попал в ключ кэша")
 	}
 }
+
+// place — подпись города в geo для координатного режима (релокация).
+func TestNatalPlaceLabel(t *testing.T) {
+	u := "/api/v1/natal?lat=52.52&lon=13.4&date=1990-05-15&time=10:30&place=" + url.QueryEscape("Берлин")
+	w := httptest.NewRecorder()
+	handleNatal(w, httptest.NewRequest(http.MethodGet, u, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("код %d: %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Geo struct {
+			City string `json:"city"`
+		} `json:"geo"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("тело не JSON: %v", err)
+	}
+	if out.Geo.City != "Берлин" {
+		t.Fatalf("geo.city = %q, ожидался Берлин", out.Geo.City)
+	}
+}
