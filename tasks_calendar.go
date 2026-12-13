@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/damirmur/swisseph_build/pkg/astro"
@@ -34,6 +35,16 @@ const (
 	dailyLLMTimeout   = 180 * time.Second
 	dailyCalcTimeout  = 5 * time.Minute
 	tasksRunnerEnvRun = "RUN_TASKS_ONCE"
+
+	// Целые часовые пояса для мультизонного прогноза: -11…+12 покрывает
+	// населённые зоны и всю Россию. +3 — Москва, её пишет daily.json,
+	// отдельный файл для неё не нужен.
+	dailyZoneMinOffset = -11
+	dailyZoneMaxOffset = 12
+	dailyZoneMoscow    = 3
+	dailyZoneDirName   = "daily"
+	// Потолок повтора при пустом ответе reasoning-модели (finish_reason=length).
+	dailyLLMMaxTokensCap = 12000
 )
 
 // dailyTransit — точный аспект дня в машиночитаемом виде. events хранит все
@@ -48,11 +59,12 @@ type dailyTransit struct {
 }
 
 type dailyDay struct {
-	Date             string               `json:"date"` // YYYY-MM-DD по Москве
+	Date             string               `json:"date"` // YYYY-MM-DD по местному поясу дня
 	TZ               string               `json:"tz,omitempty"`
-	UTCOffset        float64              `json:"utc_offset,omitempty"`
+	UTCOffset        float64              `json:"utc_offset"`
 	Events           []astro.CompactEvent `json:"events"`
 	Transits         []dailyTransit       `json:"transits,omitempty"`
+	Context          []astro.CompactEvent `json:"context,omitempty"` // события прошлого дня, влияющие на утро
 	Text             string               `json:"text,omitempty"`    // готовый текст дня (RU, как на главной)
 	TextEN           string               `json:"text_en,omitempty"` // то же по-английски
 	Interpretation   string               `json:"interpretation,omitempty"`
@@ -62,10 +74,13 @@ type dailyDay struct {
 }
 
 type dailyFile struct {
-	UpdatedAt string     `json:"updated_at"`
-	City      string     `json:"city"`
-	TZ        string     `json:"tz"`
-	Days      []dailyDay `json:"days"`
+	UpdatedAt    string     `json:"updated_at"`
+	City         string     `json:"city"`
+	TZ           string     `json:"tz"`
+	UTCOffset    float64    `json:"utc_offset"`
+	TimezoneStep int        `json:"timezone_step,omitempty"` // 1 — включены мультизонные файлы
+	Zones        []int      `json:"zones,omitempty"`         // смещения, для которых есть файлы
+	Days         []dailyDay `json:"days"`
 }
 
 func loadTaskState() map[string]string {
@@ -152,142 +167,587 @@ func dailyFloat(p map[string]any, key string, def float64) float64 {
 	return def
 }
 
-// processDailyCalendar — окно [вчера, +3] по Москве: prune лишнего, добор
-// недостающих дней (календарь одним вызовом на всё окно), интерпретация ИИ.
-func processDailyCalendar(t fileTask, now time.Time) {
-	p := t.Params
-	city := dailyStr(p, "city", dailyDefaultCity)
-	outPath := dailyStr(p, "out_file", dailyDefaultOut)
-	past := dailyInt(p, "past_days", dailyPastDays)
-	future := dailyInt(p, "future_days", dailyFutureDays)
+func dailyBool(p map[string]any, key string, def bool) bool {
+	if p == nil {
+		return def
+	}
+	if v, ok := p[key].(bool); ok {
+		return v
+	}
+	return def
+}
+
+// dailyWindowDays — окно дат [today-past, today+future] в поясе loc.
+func dailyWindowDays(now time.Time, loc *time.Location, past, future int) []string {
 	if past < 0 {
 		past = dailyPastDays
 	}
 	if future < 0 {
 		future = dailyFutureDays
 	}
+	out := make([]string, 0, past+future+1)
+	for d := -past; d <= future; d++ {
+		out = append(out, now.In(loc).AddDate(0, 0, d).Format("2006-01-02"))
+	}
+	return out
+}
+
+// dailyLoadAndPrune — читает файл и оставляет только даты окна. Возвращает
+// копии дней в map: указатели на элементы слайса нельзя держать, пока в
+// слайс добавляются новые дни (append может переаллоцировать память).
+func dailyLoadAndPrune(path, city string, want []string) (*dailyFile, map[string]dailyDay) {
+	df := loadDailyFile(path, city)
+	wantSet := make(map[string]bool, len(want))
+	for _, d := range want {
+		wantSet[d] = true
+	}
+	have := make(map[string]dailyDay, len(want))
+	for _, d := range df.Days {
+		if wantSet[d.Date] {
+			have[d.Date] = d
+		}
+	}
+	df.Days = nil
+	return df, have
+}
+
+// dailyBuildDays — собирает дни в порядке окна (стабильный JSON и сортировка).
+func dailyBuildDays(df *dailyFile, have map[string]dailyDay, want []string) {
+	df.Days = df.Days[:0]
+	for _, d := range want {
+		if dd, ok := have[d]; ok {
+			df.Days = append(df.Days, dd)
+		}
+	}
+}
+
+// dailyMissingDays — дни, которым нужен добор: нет дня, событий, текста или
+// интерпретации хотя бы на одном языке.
+func dailyMissingDays(have map[string]dailyDay, want []string) []string {
+	var out []string
+	for _, d := range want {
+		dd, ok := have[d]
+		if !ok || strings.TrimSpace(dd.Interpretation) == "" || strings.TrimSpace(dd.InterpretationEN) == "" || strings.TrimSpace(dd.Text) == "" || len(dd.Events) == 0 {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// dailyComputeCalendar — календарь одним вызовом на окно want в поясе loc.
+// Начало расширено на 72 часа: длинная Луна без курса может начаться за
+// двое суток до дня и всё ещё действовать утром.
+func dailyComputeCalendar(want []string, loc *time.Location) ([]astro.CompactEvent, map[string][]astro.CompactEvent, error) {
+	lo, err := time.ParseInLocation("2006-01-02 15:04", want[0]+" 00:00", loc)
+	if err != nil {
+		return nil, nil, err
+	}
+	hi, err := time.ParseInLocation("2006-01-02 15:04", want[len(want)-1]+" 23:59", loc)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dailyCalcTimeout)
+	defer cancel()
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	res, err := calc.ComputeCalendar(ctx, lo.Add(-72*time.Hour).UTC(), hi.Add(24*time.Hour).UTC(), loc)
+	if err != nil {
+		return nil, nil, err
+	}
+	all := astro.ToCompactEvents(res.Events)
+	return all, groupEventsByDay(all, loc), nil
+}
+
+// implementDailyDay — заполняет детерминированные поля дня (события, текст,
+// транзиты, контекст). ИИ сюда не входит.
+func implementDailyDay(dd *dailyDay, date string, events, all []astro.CompactEvent, loc *time.Location, withContext bool) {
+	dd.Date = date
+	dd.Events = events
+	dd.TZ = loc.String()
+	dd.UTCOffset = dailyUTCOffset(date, loc)
+	dd.Transits = dailyTransits(events, loc)
+	if withContext {
+		dd.Context = dailyContextFor(date, all, loc)
+	} else {
+		dd.Context = nil
+	}
+	dd.Text = dailyTextWithContext(date, events, dd.Context, loc, false)
+	dd.TextEN = dailyTextWithContext(date, events, dd.Context, loc, true)
+}
+
+// processDailyCalendar — московский daily.json: окно [вчера, +3], prune,
+// добор недостающих дней и ИИ-интерпретации. Мультизонные файлы пишет
+// processDailyZones (когда в params включено timezones=whole).
+func processDailyCalendar(t fileTask, now time.Time) {
+	p := t.Params
+	city := dailyStr(p, "city", dailyDefaultCity)
+	outPath := dailyStr(p, "out_file", dailyDefaultOut)
+	past := dailyInt(p, "past_days", dailyPastDays)
+	future := dailyInt(p, "future_days", dailyFutureDays)
 
 	msk, err := time.LoadLocation(dailyDefaultTZ)
 	if err != nil {
 		msk = time.FixedZone("MSK", 3*3600)
 	}
-	todayMSK := now.In(msk).Format("2006-01-02")
-	var want []string
-	for d := -past; d <= future; d++ {
-		day := now.In(msk).AddDate(0, 0, d).Format("2006-01-02")
-		want = append(want, day)
-	}
-	wantSet := map[string]bool{}
-	for _, d := range want {
-		wantSet[d] = true
-	}
+	want := dailyWindowDays(now, msk, past, future)
+	df, have := dailyLoadAndPrune(outPath, city, want)
+	missing := dailyMissingDays(have, want)
+	withContext := dailyBool(p, "context_prev", true)
+	zonesEnabled := dailyStr(p, "timezones", "") == "whole"
 
-	df := loadDailyFile(outPath, city)
-	// Prune: удаляем дни вне окна.
-	kept := df.Days[:0]
-	for _, d := range df.Days {
-		if wantSet[d.Date] {
-			kept = append(kept, d)
-		}
+	needAI := make(map[string]bool, len(missing))
+	for _, d := range missing {
+		needAI[d] = true
 	}
-	df.Days = kept
-	have := map[string]*dailyDay{}
-	for i := range df.Days {
-		have[df.Days[i].Date] = &df.Days[i]
-	}
-	var missing []string
+	// Дни, где не хватает только нового поля context, обновляем без ИИ:
+	// это старые daily.json, сгенерированные до появления carry-over.
+	var work []string
 	for _, d := range want {
-		// Нет дня, пустые события, нет готового текста/интерпретации хотя бы
-		// на одном языке — такие дни добираем. Текст дня детерминирован:
-		// он появился позже, поэтому старые daily.json тоже попадают сюда
-		// и молча доливают text/transits без вызова ИИ.
-		if dd, ok := have[d]; !ok || strings.TrimSpace(dd.Interpretation) == "" || strings.TrimSpace(dd.InterpretationEN) == "" || strings.TrimSpace(dd.Text) == "" || len(dd.Events) == 0 {
-			missing = append(missing, d)
+		dd, ok := have[d]
+		if needAI[d] || (withContext && ok && strings.TrimSpace(dd.Text) != "" && len(dd.Context) == 0) {
+			work = append(work, d)
 		}
 	}
-	if len(missing) == 0 {
+	if len(work) == 0 {
 		log.Printf("Задачи: %s — окно %s…%s полное, пропуск", t.ID, want[0], want[len(want)-1])
-		return
+	} else {
+		all, byDay, err := dailyComputeCalendar(want, msk)
+		if err != nil {
+			log.Printf("Задачи: %s — ошибка календаря: %v", t.ID, err)
+		} else {
+			for _, d := range work {
+				events := byDay[d]
+				dd := dailyDay{}
+				if old, ok := have[d]; ok {
+					dd = old
+				}
+				implementDailyDay(&dd, d, events, all, msk, withContext)
+				if needAI[d] {
+					dd.FetchedAt = now.UTC().Format(time.RFC3339)
+					if strings.TrimSpace(dd.Interpretation) == "" {
+						text, model, err := interpretDay(t, d, events, dd.Context, msk)
+						if err != nil {
+							log.Printf("Задачи: %s — день %s: календарь %d событий, ИИ недоступен: %v", t.ID, d, len(events), err)
+						} else {
+							dd.Interpretation = text
+							dd.Model = model
+							log.Printf("Задачи: %s — день %s: %d событий, интерпретация %s", t.ID, d, len(events), model)
+						}
+					}
+					if strings.TrimSpace(dd.InterpretationEN) == "" {
+						textEn, modelEn, err := interpretDayEn(t, d, events, dd.Context, msk)
+						if err != nil {
+							log.Printf("Задачи: %s — день %s: EN-интерпретация недоступна: %v", t.ID, d, err)
+						} else {
+							dd.InterpretationEN = textEn
+							log.Printf("Задачи: %s — день %s: EN-интерпретация %s", t.ID, d, modelEn)
+						}
+					}
+				}
+				have[d] = dd
+			}
+		}
 	}
 
-	// Календарь одним вызовом на всё окно (расширение ±24ч под сдвиги зон).
-	lo, _ := time.ParseInLocation("2006-01-02 15:04", want[0]+" 00:00", msk)
-	hi, _ := time.ParseInLocation("2006-01-02 15:04", want[len(want)-1]+" 23:59", msk)
-	ctx, cancel := context.WithTimeout(context.Background(), dailyCalcTimeout)
-	defer cancel()
-	calc := astro.NewCalculator(GetEphePath())
-	defer calc.Close()
-	res, err := calc.ComputeCalendar(ctx, lo.Add(-24*time.Hour).UTC(), hi.Add(24*time.Hour).UTC(), msk)
-	if err != nil {
-		log.Printf("Задачи: %s — ошибка календаря: %v", t.ID, err)
-		return
+	dailyBuildDays(df, have, want)
+	df.UpdatedAt = now.UTC().Format(time.RFC3339)
+	df.City = city
+	df.TZ = dailyDefaultTZ
+	df.UTCOffset = float64(dailyZoneMoscow)
+	if zonesEnabled {
+		df.TimezoneStep = 1
+		df.Zones = dailyZoneOffsets()
+	} else {
+		df.TimezoneStep = 0
+		df.Zones = nil
 	}
-	// Полный набор событий: фильтр не применяем (включая lunD/noC/r).
-	byDay := map[string][]astro.CompactEvent{}
-	for _, d := range want {
-		byDay[d] = []astro.CompactEvent{}
+	saveDailyFile(outPath, df)
+
+	if zonesEnabled {
+		processDailyZones(t, now)
 	}
-	for _, e := range res.Events {
-		day := ""
-		if len(e.Date) >= 10 {
-			day = e.Date[:10]
-		}
-		if !wantSet[day] {
+}
+
+// ─── Мультизонные файлы ─────────────────────────────────────────────────────
+//
+// daily.json остаётся московским (обратная совместимость). Для остальных
+// целых смещений пишется html/data/daily/utc_p06.json и т.п.; +3 не дублируем.
+// Календарь считается один раз в UTC, затем события сдвигаются в пояс зоны —
+// CGO-расчёт не гоняем 24 раза.
+
+func dailyZoneOffsets() []int {
+	out := make([]int, 0, dailyZoneMaxOffset-dailyZoneMinOffset)
+	for off := dailyZoneMinOffset; off <= dailyZoneMaxOffset; off++ {
+		if off == dailyZoneMoscow {
 			continue
 		}
-		byDay[day] = append(byDay[day], astro.ToCompactEvents([]astro.CalendarEvent{e})[0])
+		out = append(out, off)
+	}
+	return out
+}
+
+func dailyZoneLoc(off int) *time.Location {
+	return time.FixedZone(fmt.Sprintf("UTC%+03d:00", off), off*3600)
+}
+
+func dailyZoneFileName(off int) string {
+	if off == 0 {
+		return "utc_00.json"
+	}
+	sign := "p"
+	if off < 0 {
+		sign = "m"
+		off = -off
+	}
+	return fmt.Sprintf("utc_%s%02d.json", sign, off)
+}
+
+func dailyZonePath(outPath string, off int) string {
+	return filepath.Join(filepath.Dir(outPath), dailyZoneDirName, dailyZoneFileName(off))
+}
+
+func shiftEventTime(s string, from, to *time.Location) string {
+	t, err := time.ParseInLocation("2006-01-02T15:04", strings.TrimSpace(s), from)
+	if err != nil {
+		return s
+	}
+	return t.In(to).Format("2006-01-02T15:04")
+}
+
+// shiftCompactEvents — переводит строки времени событий из пояса from в to.
+func shiftCompactEvents(events []astro.CompactEvent, from, to *time.Location) []astro.CompactEvent {
+	out := make([]astro.CompactEvent, len(events))
+	copy(out, events)
+	for i := range out {
+		out[i].Date = shiftEventTime(out[i].Date, from, to)
+		if out[i].ChangeSign != "" {
+			out[i].ChangeSign = shiftEventTime(out[i].ChangeSign, from, to)
+		}
+		if out[i].VoidEnd != "" {
+			out[i].VoidEnd = shiftEventTime(out[i].VoidEnd, from, to)
+		}
+	}
+	return out
+}
+
+// groupEventsByDay — события по местной дате начала (YYYY-MM-DD).
+func groupEventsByDay(events []astro.CompactEvent, loc *time.Location) map[string][]astro.CompactEvent {
+	out := map[string][]astro.CompactEvent{}
+	for _, e := range events {
+		t, err := time.ParseInLocation("2006-01-02T15:04", e.Date, loc)
+		if err != nil {
+			continue
+		}
+		day := t.Format("2006-01-02")
+		out[day] = append(out[day], e)
+	}
+	for d := range out {
+		sort.Slice(out[d], func(i, j int) bool { return out[d][i].Date < out[d][j].Date })
+	}
+	return out
+}
+
+// dailyContextFor — события прошлого дня, влияющие на утро:
+//   - Луна без курса, начавшаяся раньше и действующая на начало дня;
+//   - станции и смены знака вчера после 18:00 (фон вечера и утра);
+//   - последний лунный день, если сегодня своего lunD ещё нет.
+func dailyContextFor(day string, events []astro.CompactEvent, loc *time.Location) []astro.CompactEvent {
+	dayStart, err := time.ParseInLocation("2006-01-02 15:04", day+" 00:00", loc)
+	if err != nil {
+		return nil
+	}
+	dayEnd := dayStart.Add(24 * time.Hour)
+	prevEvening := dayStart.AddDate(0, 0, -1).Add(18 * time.Hour)
+	var out []astro.CompactEvent
+	var lastLunar *astro.CompactEvent
+	hasLunarToday := false
+	for i := range events {
+		e := events[i]
+		switch e.Type {
+		case "noC":
+			start, err := time.ParseInLocation("2006-01-02T15:04", e.Date, loc)
+			if err != nil {
+				continue
+			}
+			endStr := e.VoidEnd
+			if endStr == "" {
+				endStr = e.ChangeSign
+			}
+			if endStr == "" {
+				continue
+			}
+			end, err := time.ParseInLocation("2006-01-02T15:04", endStr, loc)
+			if err != nil {
+				continue
+			}
+			if start.Before(dayStart) && end.After(dayStart) {
+				out = append(out, e)
+			}
+		case "r", "chS":
+			t, err := time.ParseInLocation("2006-01-02T15:04", e.Date, loc)
+			if err != nil {
+				continue
+			}
+			if !t.Before(prevEvening) && t.Before(dayStart) {
+				out = append(out, e)
+			}
+		case "lunD":
+			t, err := time.ParseInLocation("2006-01-02T15:04", e.Date, loc)
+			if err != nil {
+				continue
+			}
+			if !t.Before(dayStart) && t.Before(dayEnd) {
+				hasLunarToday = true
+			}
+			if t.Before(dayStart) && (lastLunar == nil || e.Date > lastLunar.Date) {
+				cp := e
+				lastLunar = &cp
+			}
+		}
+	}
+	if !hasLunarToday && lastLunar != nil {
+		out = append(out, *lastLunar)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Date < out[j].Date })
+	return out
+}
+
+// dailyContextPrompt — человекочитаемый контекст для промпта. Даты сдвига
+// предыдущего дня показываем явно: модель не должна выдавать их за сегодня.
+func dailyContextPrompt(ctx []astro.CompactEvent, loc *time.Location, lunarDay int, en bool) string {
+	if len(ctx) == 0 {
+		if en {
+			return "none"
+		}
+		return "нет"
+	}
+	var b strings.Builder
+	for _, e := range ctx {
+		line := dailyEventLine(e, loc, lunarDay, en)
+		if line == "" {
+			continue
+		}
+		if len(e.Date) >= 10 {
+			if d, err := time.ParseInLocation("2006-01-02", e.Date[:10], loc); err == nil {
+				b.WriteString("- " + d.Format("02.01") + " " + line + "\n")
+				continue
+			}
+		}
+		b.WriteString("- " + line + "\n")
+	}
+	if b.Len() == 0 {
+		if en {
+			return "none"
+		}
+		return "нет"
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func dailyLunarDay(events []astro.CompactEvent) int {
+	for _, e := range events {
+		if e.Type == "lunD" && e.Sign != nil {
+			return *e.Sign
+		}
+	}
+	return 0
+}
+
+// runZoneJob — один день одной зоны: детерминированные поля + недостающие
+// интерпретации. Результат возвращается значением, запись в файл — после
+// завершения всех горутин (без гонок).
+func runZoneJob(t fileTask, job zoneJob, loc *time.Location, now time.Time, withContext bool) dailyDay {
+	dd := job.old
+	implementDailyDay(&dd, job.date, job.events, job.all, loc, withContext)
+	if job.needRU || job.needEN || dd.FetchedAt == "" {
+		dd.FetchedAt = now.UTC().Format(time.RFC3339)
+	}
+	if job.needRU {
+		text, model, err := interpretDay(t, job.date, job.events, dd.Context, loc)
+		if err != nil {
+			log.Printf("Задачи: %s — зона %s, день %s: ИИ недоступен: %v", t.ID, dailyZoneFileName(job.off), job.date, err)
+		} else {
+			dd.Interpretation = text
+			dd.Model = model
+			log.Printf("Задачи: %s — зона %s, день %s: %d событий, интерпретация %s", t.ID, dailyZoneFileName(job.off), job.date, len(job.events), model)
+		}
+	}
+	if job.needEN {
+		textEn, modelEn, err := interpretDayEn(t, job.date, job.events, dd.Context, loc)
+		if err != nil {
+			log.Printf("Задачи: %s — зона %s, день %s: EN-интерпретация недоступна: %v", t.ID, dailyZoneFileName(job.off), job.date, err)
+		} else {
+			dd.InterpretationEN = textEn
+			log.Printf("Задачи: %s — зона %s, день %s: EN-интерпретация %s", t.ID, dailyZoneFileName(job.off), job.date, modelEn)
+		}
+	}
+	return dd
+}
+
+// runZoneJobSafe — паника в одной зоне/дне не должна ронять весь astro-core.
+func runZoneJobSafe(t fileTask, job zoneJob, loc *time.Location, now time.Time, withContext bool) (dd dailyDay) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("Задачи: %s — зона %s, день %s: паника: %v", t.ID, dailyZoneFileName(job.off), job.date, r)
+		}
+	}()
+	return runZoneJob(t, job, loc, now, withContext)
+}
+
+type zoneJob struct {
+	zi     int
+	off    int
+	date   string
+	events []astro.CompactEvent
+	all    []astro.CompactEvent // события зоны (для контекста)
+	old    dailyDay
+	needRU bool
+	needEN bool
+	prio   int
+}
+
+// processDailyZones — 23 целых смещения (кроме Москвы) × окно дней.
+// Календарь считается один раз в UTC; ИИ-вызовы идут пулом.
+func processDailyZones(t fileTask, now time.Time) {
+	p := t.Params
+	city := dailyStr(p, "city", dailyDefaultCity)
+	outPath := dailyStr(p, "out_file", dailyDefaultOut)
+	past := dailyInt(p, "past_days", dailyPastDays)
+	future := dailyInt(p, "future_days", dailyFutureDays)
+	conc := dailyInt(p, "llm_concurrency", 4)
+	withContext := dailyBool(p, "context_prev", true)
+	if conc < 1 {
+		conc = 1
+	}
+	if conc > 8 {
+		conc = 8
 	}
 
-	for _, d := range missing {
-		events := byDay[d]
-		// Сохраняем уже накопленное (русский текст и события), догенерируем
-		// только недостающее: так старые дни без interpretation_en молча
-		// добирают английский без перегенерации русского.
-		dd := dailyDay{Date: d, Events: events, FetchedAt: now.UTC().Format(time.RFC3339)}
-		if old, ok := have[d]; ok {
-			dd = *old
-			dd.Date = d
-			dd.Events = events
-			dd.FetchedAt = now.UTC().Format(time.RFC3339)
-		}
-		// Готовый текст и транзиты — всегда из свежего календаря, без ИИ.
-		dd.TZ = dailyDefaultTZ
-		dd.UTCOffset = dailyUTCOffset(d, msk)
-		dd.Transits = dailyTransits(events, msk)
-		dd.Text = dailyText(d, events, msk, false)
-		dd.TextEN = dailyText(d, events, msk, true)
-		if strings.TrimSpace(dd.Interpretation) == "" {
-			text, model, err := interpretDay(t, d, events)
-			if err != nil {
-				log.Printf("Задачи: %s — день %s: календарь %d событий, ИИ недоступен: %v", t.ID, d, len(events), err)
-			} else {
-				dd.Interpretation = text
-				dd.Model = model
-				log.Printf("Задачи: %s — день %s: %d событий, интерпретация %s", t.ID, d, len(events), model)
-			}
-		}
-		if strings.TrimSpace(dd.InterpretationEN) == "" {
-			textEn, modelEn, err := interpretDayEn(t, d, events)
-			if err != nil {
-				log.Printf("Задачи: %s — день %s: EN-интерпретация недоступна: %v", t.ID, d, err)
-			} else {
-				dd.InterpretationEN = textEn
-				log.Printf("Задачи: %s — день %s: EN-интерпретация %s", t.ID, d, modelEn)
-			}
-		}
-		if old, ok := have[d]; ok {
-			*old = dd
-		} else {
-			df.Days = append(df.Days, dd)
-			have[d] = &df.Days[len(df.Days)-1]
-		}
-		df.UpdatedAt = now.UTC().Format(time.RFC3339)
-		df.City = city
-		df.TZ = dailyDefaultTZ
-		sort.Slice(df.Days, func(i, j int) bool { return df.Days[i].Date < df.Days[j].Date })
-		saveDailyFile(outPath, df)
-		_ = todayMSK
+	type zoneDef struct {
+		off   int
+		loc   *time.Location
+		want  []string
+		today string
 	}
+	offsets := dailyZoneOffsets()
+	zones := make([]zoneDef, 0, len(offsets))
+	unionStart, unionEnd := "", ""
+	for _, off := range offsets {
+		loc := dailyZoneLoc(off)
+		want := dailyWindowDays(now, loc, past, future)
+		if unionStart == "" || want[0] < unionStart {
+			unionStart = want[0]
+		}
+		if unionEnd == "" || want[len(want)-1] > unionEnd {
+			unionEnd = want[len(want)-1]
+		}
+		zones = append(zones, zoneDef{off: off, loc: loc, want: want, today: now.In(loc).Format("2006-01-02")})
+	}
+	if len(zones) == 0 || unionStart == "" {
+		return
+	}
+	allUTC, _, err := dailyComputeCalendar([]string{unionStart, unionEnd}, time.UTC)
+	if err != nil {
+		log.Printf("Задачи: %s — ошибка календаря для зон: %v", t.ID, err)
+		return
+	}
+
+	files := make([]*dailyFile, len(zones))
+	haves := make([]map[string]dailyDay, len(zones))
+	jobsByZone := make([][]zoneJob, len(zones))
+	for i, z := range zones {
+		path := dailyZonePath(outPath, z.off)
+		df, have := dailyLoadAndPrune(path, city, z.want)
+		files[i], haves[i] = df, have
+		shifted := shiftCompactEvents(allUTC, time.UTC, z.loc)
+		byDay := groupEventsByDay(shifted, z.loc)
+		for _, d := range z.want {
+			dd, ok := have[d]
+			needRU := !ok || strings.TrimSpace(dd.Interpretation) == ""
+			needEN := !ok || strings.TrimSpace(dd.InterpretationEN) == ""
+			needText := !ok || strings.TrimSpace(dd.Text) == "" || len(dd.Events) == 0
+			if !needRU && !needEN && !needText {
+				continue
+			}
+			prio := 1
+			if d == z.today {
+				prio = 0
+			} else if d < z.today {
+				prio = 2
+			}
+			jobsByZone[i] = append(jobsByZone[i], zoneJob{
+				zi: i, off: z.off, date: d,
+				events: byDay[d], all: shifted,
+				old: dd, needRU: needRU, needEN: needEN, prio: prio,
+			})
+		}
+		sort.SliceStable(jobsByZone[i], func(a, b int) bool {
+			if jobsByZone[i][a].prio != jobsByZone[i][b].prio {
+				return jobsByZone[i][a].prio < jobsByZone[i][b].prio
+			}
+			return jobsByZone[i][a].date < jobsByZone[i][b].date
+		})
+	}
+	totalJobs := 0
+	for i := range jobsByZone {
+		totalJobs += len(jobsByZone[i])
+	}
+	if totalJobs == 0 {
+		log.Printf("Задачи: %s — мультизонные файлы полные, пропуск", t.ID)
+		return
+	}
+
+	// Пул общий на все зоны, но файл зоны сохраняется сразу после её группы:
+	// долгий первый прогон не теряет готовые зоны при перезапуске.
+	sem := make(chan struct{}, conc)
+	var zoneWG sync.WaitGroup
+	failed := int32(0)
+	for i := range zones {
+		group := jobsByZone[i]
+		if len(group) == 0 {
+			continue
+		}
+		zoneWG.Add(1)
+		go func(i int, group []zoneJob) {
+			defer zoneWG.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("Задачи: %s — зона %s: паника при сборке: %v", t.ID, dailyZoneFileName(zones[i].off), r)
+				}
+			}()
+			results := make([]dailyDay, len(group))
+			var wg sync.WaitGroup
+			for j := range group {
+				wg.Add(1)
+				go func(j int) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					results[j] = runZoneJobSafe(t, group[j], zones[i].loc, now, withContext)
+					if group[j].needRU && strings.TrimSpace(results[j].Interpretation) == "" {
+						atomic.AddInt32(&failed, 1)
+					}
+				}(j)
+			}
+			wg.Wait()
+			for j, job := range group {
+				haves[i][job.date] = results[j]
+			}
+			z := zones[i]
+			dailyBuildDays(files[i], haves[i], z.want)
+			if len(files[i].Days) == 0 {
+				return
+			}
+			files[i].UpdatedAt = now.UTC().Format(time.RFC3339)
+			files[i].City = city
+			files[i].TZ = z.loc.String()
+			files[i].UTCOffset = float64(z.off)
+			saveDailyFile(dailyZonePath(outPath, z.off), files[i])
+			log.Printf("Задачи: %s — зона %s: сохранено дней %d", t.ID, dailyZoneFileName(z.off), len(files[i].Days))
+		}(i, group)
+	}
+	zoneWG.Wait()
+	log.Printf("Задачи: %s — мультизонные файлы: дней к генерации %d, ошибок RU %d", t.ID, totalJobs, failed)
 }
 
 func loadDailyFile(path, city string) *dailyFile {
@@ -299,9 +759,6 @@ func loadDailyFile(path, city string) *dailyFile {
 	var parsed dailyFile
 	if err := json.Unmarshal(data, &parsed); err != nil || parsed.Days == nil {
 		return df
-	}
-	if parsed.Days == nil {
-		parsed.Days = []dailyDay{}
 	}
 	return &parsed
 }
@@ -467,8 +924,48 @@ func dailyEventLine(e astro.CompactEvent, loc *time.Location, lunarDay int, en b
 	return ""
 }
 
+// dailyTextZoneLabel — подпись пояса в готовом тексте дня: «мск» для Москвы,
+// «UTC+6» для мультизонных файлов. Часы целые (смещения -11…+12).
+func dailyTextZoneLabel(loc *time.Location, en bool) string {
+	if loc == nil {
+		if en {
+			return "UTC"
+		}
+		return "UTC"
+	}
+	if loc.String() == dailyDefaultTZ {
+		if en {
+			return "MSK"
+		}
+		return "мск"
+	}
+	_, off := time.Now().In(loc).Zone()
+	return fmt.Sprintf("UTC%+d", off/3600)
+}
+
+// dailyHumanZone — пояс для инструкции промпта: «московское» / «UTC+6».
+func dailyHumanZone(loc *time.Location, en bool) string {
+	if loc == nil {
+		return "UTC"
+	}
+	if loc.String() == dailyDefaultTZ {
+		if en {
+			return "Moscow"
+		}
+		return "московское"
+	}
+	_, off := time.Now().In(loc).Zone()
+	return fmt.Sprintf("UTC%+d", off/3600)
+}
+
 // dailyText — готовый текст дня. date — YYYY-MM-DD, events — уже в loc.
 func dailyText(date string, events []astro.CompactEvent, loc *time.Location, en bool) string {
+	return dailyTextWithContext(date, events, nil, loc, en)
+}
+
+// dailyTextWithContext — то же, но берёт лунный день из контекста, если он
+// начался вчера и в событиях сегодняшнего дня своего lunD ещё нет.
+func dailyTextWithContext(date string, events, context []astro.CompactEvent, loc *time.Location, en bool) string {
 	t, err := time.ParseInLocation("2006-01-02", date, loc)
 	if err != nil {
 		return ""
@@ -479,11 +976,12 @@ func dailyText(date string, events []astro.CompactEvent, loc *time.Location, en 
 	} else {
 		lines = append(lines, dailyWeekdaysRu[int(t.Weekday())])
 	}
-	lunarDay := 0
-	for _, e := range events {
-		if e.Type == "lunD" && e.Sign != nil {
-			lunarDay = *e.Sign
-			break
+	lunarDay := dailyLunarDay(events)
+	if lunarDay == 0 {
+		for _, e := range context {
+			if e.Type == "lunD" && e.Sign != nil {
+				lunarDay = *e.Sign
+			}
 		}
 	}
 	if lunarDay > 0 {
@@ -499,9 +997,9 @@ func dailyText(date string, events []astro.CompactEvent, loc *time.Location, en 
 		}
 	}
 	if en {
-		lines = append(lines, "Time (MSK)")
+		lines = append(lines, "Time ("+dailyTextZoneLabel(loc, true)+")")
 	} else {
-		lines = append(lines, "Время (мск)")
+		lines = append(lines, "Время ("+dailyTextZoneLabel(loc, false)+")")
 	}
 	return strings.Join(lines, "\n")
 }
@@ -536,15 +1034,18 @@ func dailyUTCOffset(date string, loc *time.Location) float64 {
 	return float64(off) / 3600
 }
 
-// Дефолтный промпт, если нет prompts/daily.txt. Плейсхолдеры {{DATE}}, {{LEGEND}} и {{EVENTS}}.
-const dailyDefaultPrompt = `Ты — астролог. Дай краткую интерпретацию астрологических событий дня {{DATE}} (время московское) для широкой аудитории, на русском.
+// Дефолтный промпт, если нет prompts/daily.txt. Плейсхолдеры {{DATE}}, {{ZONE}},
+// {{LEGEND}}, {{EVENTS}} и {{CONTEXT}}.
+const dailyDefaultPrompt = `Ты — астролог. Дай краткую интерпретацию астрологических событий дня {{DATE}} (время {{ZONE}}) для широкой аудитории, на русском.
 Справочник кодов (используй ТОЛЬКО эти русские названия, не выдумывай соответствия):
 {{LEGEND}}
 События дня (компактный JSON, d — дата/время, t — тип события, p — коды планет, a — угол аспекта в градусах, s — код знака Зодиака или номер лунного дня, de — эклиптические долготы участников в градусах, r — направление: 0 прямое, 1 ретроградное):
 {{EVENTS}}
-Требования: 500–800 знаков, 2–3 абзаца, спокойный тон, без медицинских/финансовых рекомендаций, в конце одна строка-вывод дня.`
+Контекст с прошлого дня (местное время; может быть пустым):
+{{CONTEXT}}
+Требования: 700–1000 символов, 2–3 абзаца связного текста. Пиши простым текстом без markdown: без заголовков, без #, *, -, списков. Не повторяй дату в заголовке — начинай сразу с описания утра. Опиши ход дня по порядку (утро, день, вечер) только по событиям из списка, ничего не выдумывай. Если в контексте есть действующая Луна без курса, обязательно скажи, до какого времени она сохраняется. Пиши за один проход, не перезапускай текст заново. Спокойный тон, без медицинских и финансовых рекомендаций. Последнее предложение начни с «Вывод дня:».`
 
-func dailyPrompt(p map[string]any, date string, events []astro.CompactEvent) string {
+func dailyPrompt(p map[string]any, date string, events, context []astro.CompactEvent, loc *time.Location) string {
 	tmpl := dailyDefaultPrompt
 	if f := dailyStr(p, "prompt_file", "prompts/daily.txt"); f != "" {
 		if data, err := os.ReadFile(f); err == nil && len(bytes.TrimSpace(data)) > 0 {
@@ -553,8 +1054,17 @@ func dailyPrompt(p map[string]any, date string, events []astro.CompactEvent) str
 	}
 	evJSON, _ := json.Marshal(events)
 	out := strings.ReplaceAll(tmpl, "{{DATE}}", date)
+	out = strings.ReplaceAll(out, "{{ZONE}}", dailyHumanZone(loc, false))
 	out = strings.ReplaceAll(out, "{{LEGEND}}", dailyLegend())
-	return strings.ReplaceAll(out, "{{EVENTS}}", string(evJSON))
+	out = strings.ReplaceAll(out, "{{EVENTS}}", string(evJSON))
+	ctxText := dailyContextPrompt(context, loc, dailyLunarDay(events), false)
+	if strings.Contains(tmpl, "{{CONTEXT}}") {
+		return strings.ReplaceAll(out, "{{CONTEXT}}", ctxText)
+	}
+	if ctxText != "нет" {
+		out += "\nКонтекст с прошлого дня (местное время):\n" + ctxText
+	}
+	return out
 }
 
 // dailyLegend — русские названия кодов календаря (планеты, знаки, аспекты, типы).
@@ -586,14 +1096,16 @@ func dailyLegend() string {
 	return b.String()
 }
 
-const dailyDefaultPromptEn = `You are an astrologer. Give a brief interpretation of the day's astrological events for {{DATE}} (Moscow time) for a general audience, in English.
+const dailyDefaultPromptEn = `You are an astrologer. Give a brief interpretation of the day's astrological events for {{DATE}} ({{ZONE}} time) for a general audience, in English.
 Code legend (use ONLY these English names, do not invent mappings):
 {{LEGEND}}
 Day events (compact JSON, d — date/time, t — event type, p — planet codes, a — aspect angle in degrees, s — Zodiac sign code or lunar day number, de — ecliptic longitudes of participants in degrees, r — direction: 0 direct, 1 retrograde):
 {{EVENTS}}
-Requirements: 500–800 characters, 2–3 paragraphs, calm tone, no medical or financial advice, end with a one-line takeaway of the day.`
+Context from the previous day (local time; may be empty):
+{{CONTEXT}}
+Requirements: 500–800 characters, 2–3 paragraphs, calm tone, no medical or financial advice. If the context contains an active void-of-course Moon, say when it ends. End with a one-line takeaway of the day.`
 
-func dailyPromptEn(p map[string]any, date string, events []astro.CompactEvent) string {
+func dailyPromptEn(p map[string]any, date string, events, context []astro.CompactEvent, loc *time.Location) string {
 	tmpl := dailyDefaultPromptEn
 	if f := dailyStr(p, "prompt_file_en", "prompts/daily_en.txt"); f != "" {
 		if data, err := os.ReadFile(f); err == nil && len(bytes.TrimSpace(data)) > 0 {
@@ -602,8 +1114,17 @@ func dailyPromptEn(p map[string]any, date string, events []astro.CompactEvent) s
 	}
 	evJSON, _ := json.Marshal(events)
 	out := strings.ReplaceAll(tmpl, "{{DATE}}", date)
+	out = strings.ReplaceAll(out, "{{ZONE}}", dailyHumanZone(loc, true))
 	out = strings.ReplaceAll(out, "{{LEGEND}}", dailyLegendEn())
-	return strings.ReplaceAll(out, "{{EVENTS}}", string(evJSON))
+	out = strings.ReplaceAll(out, "{{EVENTS}}", string(evJSON))
+	ctxText := dailyContextPrompt(context, loc, dailyLunarDay(events), true)
+	if strings.Contains(tmpl, "{{CONTEXT}}") {
+		return strings.ReplaceAll(out, "{{CONTEXT}}", ctxText)
+	}
+	if ctxText != "none" {
+		out += "\nContext from the previous day (local time):\n" + ctxText
+	}
+	return out
 }
 
 // dailyLegendEn — английские названия кодов календаря (зеркало dailyLegend,
@@ -661,14 +1182,14 @@ func dailyAspectRu(a string) string {
 	return a
 }
 
-func interpretDay(t fileTask, date string, events []astro.CompactEvent) (string, string, error) {
-	return interpretWithPrompt(t.Params, dailyPrompt(t.Params, date, events))
+func interpretDay(t fileTask, date string, events, context []astro.CompactEvent, loc *time.Location) (string, string, error) {
+	return interpretWithPrompt(t.Params, dailyPrompt(t.Params, date, events, context, loc))
 }
 
 // interpretDayEn — английская интерпретация дня (для interpretation_en).
 // Та же логика выбора моделей, но английский промпт и легенда.
-func interpretDayEn(t fileTask, date string, events []astro.CompactEvent) (string, string, error) {
-	return interpretWithPrompt(t.Params, dailyPromptEn(t.Params, date, events))
+func interpretDayEn(t fileTask, date string, events, context []astro.CompactEvent, loc *time.Location) (string, string, error) {
+	return interpretWithPrompt(t.Params, dailyPromptEn(t.Params, date, events, context, loc))
 }
 
 // ─── Раннер daily_calendar (в монолите — runTasksOnce; здесь только календарь) ─
@@ -804,11 +1325,27 @@ func discoverFreeModels() []string {
 	return out
 }
 
+// llmReply — ответ chat/completions с метаданными: finish_reason и число
+// reasoning-токенов нужны, чтобы отличить настоящий ответ от пустого,
+// в котором reasoning-модель съела весь max_tokens.
+type llmReply struct {
+	Text            string
+	FinishReason    string
+	ReasoningTokens int
+}
+
 // chatCompleteLLM — POST chat/completions напрямую у поставщика (без стрима).
+// Оставлен строковым для тестов и простых вызовов; interpretWithPrompt
+// использует chatCompleteLLMEx и видит finish_reason.
 func chatCompleteLLM(model, prompt string, maxTokens int, temp float64) (string, error) {
+	reply, err := chatCompleteLLMEx(model, prompt, maxTokens, temp)
+	return reply.Text, err
+}
+
+func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmReply, error) {
 	key := dailyKey()
 	if key == "" {
-		return "", fmt.Errorf("не задан DAILY_LLM_API_KEY")
+		return llmReply{}, fmt.Errorf("не задан DAILY_LLM_API_KEY")
 	}
 	baseURL, _ := dailyLLMConfig()
 	body, _ := json.Marshal(map[string]any{
@@ -820,38 +1357,48 @@ func chatCompleteLLM(model, prompt string, maxTokens int, temp float64) (string,
 	})
 	req, err := http.NewRequest(http.MethodPost, llmURL(baseURL, "/chat/completions"), bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return llmReply{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: dailyLLMTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return llmReply{}, err
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("%s: HTTP %d", model, resp.StatusCode)
+		return llmReply{}, fmt.Errorf("%s: HTTP %d", model, resp.StatusCode)
 	}
 	var parsed struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			CompletionTokensDetails struct {
+				ReasoningTokens int `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return "", fmt.Errorf("%s: плохой JSON ответа: %v", model, err)
+		return llmReply{}, fmt.Errorf("%s: плохой JSON ответа: %v", model, err)
 	}
 	if len(parsed.Choices) == 0 {
-		return "", fmt.Errorf("%s: пустые choices", model)
+		return llmReply{}, fmt.Errorf("%s: пустые choices", model)
 	}
-	return parsed.Choices[0].Message.Content, nil
+	return llmReply{
+		Text:            parsed.Choices[0].Message.Content,
+		FinishReason:    parsed.Choices[0].FinishReason,
+		ReasoningTokens: parsed.Usage.CompletionTokensDetails.ReasoningTokens,
+	}, nil
 }
 
 func interpretWithPrompt(p map[string]any, prompt string) (string, string, error) {
-	maxTokens := dailyInt(p, "max_tokens", 1500)
+	maxTokens := dailyInt(p, "max_tokens", 4000)
 	temp := dailyFloat(p, "temperature", 0.7)
 	cands := resolveChatModels(p)
 	if len(cands) == 0 {
@@ -859,16 +1406,29 @@ func interpretWithPrompt(p map[string]any, prompt string) (string, string, error
 	}
 	var lastErr error
 	for _, model := range cands {
-		text, err := chatCompleteLLM(model, prompt, maxTokens, temp)
-		if err != nil {
-			lastErr = err
-			continue
+		limit := maxTokens
+		for attempt := 0; attempt < 2; attempt++ {
+			reply, err := chatCompleteLLMEx(model, prompt, limit, temp)
+			if err != nil {
+				lastErr = err
+				break
+			}
+			if strings.TrimSpace(reply.Text) != "" {
+				return strings.TrimSpace(reply.Text), model, nil
+			}
+			lastErr = fmt.Errorf("%s: пустой ответ (finish=%s, reasoning=%d)", model, reply.FinishReason, reply.ReasoningTokens)
+			// Reasoning-модель исчерпала лимит на размышления — повторяем
+			// с удвоенным max_tokens, иначе день останется без текста.
+			if reply.FinishReason != "length" || limit >= dailyLLMMaxTokensCap {
+				break
+			}
+			next := limit * 2
+			if next > dailyLLMMaxTokensCap {
+				next = dailyLLMMaxTokensCap
+			}
+			log.Printf("Задачи: %s: пустой ответ (reasoning=%d), повтор с max_tokens=%d", model, reply.ReasoningTokens, next)
+			limit = next
 		}
-		if strings.TrimSpace(text) == "" {
-			lastErr = fmt.Errorf("%s: пустой ответ", model)
-			continue
-		}
-		return strings.TrimSpace(text), model, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("все модели недоступны")
