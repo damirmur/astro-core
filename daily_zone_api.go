@@ -1,0 +1,344 @@
+package main
+
+// daily_zone_api.go — ленивая генерация мультизонного прогноза по требованию.
+//
+// Фоновая задача больше не обязана генерировать все 23 пояса: при
+// timezones=on_demand зоны создаются только по запросу главной/рассылки,
+// результат кэшируется в html/data/daily/utc_*.json. Повторный запрос того же
+// дня/языка отдаётся с диска без вызова ИИ.
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const dailyOnDemandFailTTL = 90 * time.Second
+
+var (
+	dailyZonePendingMu sync.Mutex
+	dailyZonePending   = map[string]bool{}
+	dailyZoneFailed    = map[string]time.Time{}
+	dailyOnDemandSem   = make(chan struct{}, 3)
+
+	dailyOnDemandLimitMu  sync.Mutex
+	dailyOnDemandLimitDay string
+	dailyOnDemandLimitN   int
+)
+
+// dailyOnDemandAllow — суточный предохранитель от разорения: даже если API
+// дёргают все пояса/даты/языки, платных генераций не больше max за UTC-сутки.
+func dailyOnDemandAllow(max int) bool {
+	if max <= 0 {
+		max = 120
+	}
+	day := time.Now().UTC().Format("2006-01-02")
+	dailyOnDemandLimitMu.Lock()
+	defer dailyOnDemandLimitMu.Unlock()
+	if dailyOnDemandLimitDay != day {
+		dailyOnDemandLimitDay = day
+		dailyOnDemandLimitN = 0
+	}
+	if dailyOnDemandLimitN >= max {
+		return false
+	}
+	dailyOnDemandLimitN++
+	return true
+}
+
+func dailyZoneKey(off int, date, lang string) string {
+	return fmt.Sprintf("%d|%s|%s", off, date, lang)
+}
+
+// dailyTaskParams — параметры задачи daily_calendar (город, промпты, модели).
+func dailyTaskParams() fileTask {
+	if tf, err := loadTaskFile(); err == nil {
+		for _, t := range tf.Tasks {
+			if t.Type == "daily_calendar" && t.Enabled {
+				return t
+			}
+		}
+	}
+	return fileTask{ID: "daily_calendar_on_demand", Params: map[string]any{}}
+}
+
+func dailyZoneHasLang(d dailyDay, lang string) bool {
+	if lang == "en" {
+		return strings.TrimSpace(d.InterpretationEN) != ""
+	}
+	return strings.TrimSpace(d.Interpretation) != ""
+}
+
+func dailyZoneFindDay(df *dailyFile, date string) (dailyDay, bool) {
+	for _, d := range df.Days {
+		if d.Date == date {
+			return d, true
+		}
+	}
+	return dailyDay{}, false
+}
+
+// dailyZoneWindowDate — on-demand разрешаем вчера/сегодня/завтра пояса:
+// главной нужен сегодняшний день, рассылке — сегодняшний; запасные даты
+// закрывают переходы через полночь. Так нельзя заказать всё окно 5 дней.
+func dailyZoneWindowDate(off int, date string) bool {
+	loc := dailyZoneLoc(off)
+	today := time.Now().In(loc)
+	for _, delta := range []int{-1, 0, 1} {
+		if today.AddDate(0, 0, delta).Format("2006-01-02") == date {
+			return true
+		}
+	}
+	return false
+}
+
+func writeDailyJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	if code == http.StatusOK {
+		w.Header().Set("Cache-Control", "public, max-age=60")
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// handleDailyZone — GET /api/daily?offset=6&date=2026-12-13&lang=ru
+// 200 — день уже в кэше, 202 — генерация запущена (повторить через 2 с),
+// 503 — недавняя ошибка или пояс вне диапазона.
+func handleDailyZone(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	off, err := strconv.Atoi(strings.TrimSpace(q.Get("offset")))
+	if err != nil || off < dailyZoneMinOffset || off > dailyZoneMaxOffset || off == dailyZoneMoscow {
+		writeDailyJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "error": "offset должен быть целым -11…+12, кроме +3",
+		})
+		return
+	}
+	lang := strings.ToLower(strings.TrimSpace(q.Get("lang")))
+	if lang != "en" {
+		lang = "ru"
+	}
+	loc := dailyZoneLoc(off)
+	date := strings.TrimSpace(q.Get("date"))
+	if date == "" {
+		date = time.Now().In(loc).Format("2006-01-02")
+	}
+	if _, err := time.Parse("2006-01-02", date); err != nil || !dailyZoneWindowDate(off, date) {
+		writeDailyJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "error": "date должна быть вчера/сегодня/завтра в поясе",
+		})
+		return
+	}
+
+	path := dailyZonePath(dailyOutPath(), off)
+	dailyZoneFileMu.Lock()
+	day, ok := dailyZoneFindDay(loadDailyFile(path, dailyDefaultCity), date)
+	dailyZoneFileMu.Unlock()
+	if ok && dailyZoneHasLang(day, lang) {
+		writeDailyJSON(w, http.StatusOK, map[string]any{"ok": true, "days": []dailyDay{day}})
+		return
+	}
+
+	started, genErr := ensureDailyZoneDay(off, date, lang)
+	if genErr != nil {
+		writeDailyJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok": false, "error": genErr.Error(), "retry_after": 30,
+		})
+		return
+	}
+	if started {
+		w.Header().Set("Retry-After", "2")
+		writeDailyJSON(w, http.StatusAccepted, map[string]any{
+			"ok": false, "status": "pending", "retry_after": 2,
+		})
+		return
+	}
+	writeDailyJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"ok": false, "error": "генерация не запущена",
+	})
+}
+
+// ensureDailyZoneDay — singleflight: один ключ (пояс|дата|язык) генерируется
+// один раз. Повторный запрос видит pending и не плодит вызовы ИИ.
+func ensureDailyZoneDay(off int, date, lang string) (bool, error) {
+	key := dailyZoneKey(off, date, lang)
+	dailyZonePendingMu.Lock()
+	if dailyZonePending[key] {
+		dailyZonePendingMu.Unlock()
+		return true, nil
+	}
+	if failedAt, ok := dailyZoneFailed[key]; ok && time.Since(failedAt) < dailyOnDemandFailTTL {
+		dailyZonePendingMu.Unlock()
+		return false, fmt.Errorf("недавняя ошибка генерации, повтор через %s", dailyOnDemandFailTTL)
+	}
+	dailyZonePendingMu.Unlock()
+	maxGen := dailyInt(dailyTaskParams().Params, "on_demand_max", 120)
+	dailyZonePendingMu.Lock()
+	if dailyZonePending[key] {
+		dailyZonePendingMu.Unlock()
+		return true, nil
+	}
+	if !dailyOnDemandAllow(maxGen) {
+		dailyZonePendingMu.Unlock()
+		return false, fmt.Errorf("суточный лимит генераций исчерпан")
+	}
+	dailyZonePending[key] = true
+	dailyZonePendingMu.Unlock()
+
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("Задачи: зона %s, день %s, %s: паника: %v", dailyZoneFileName(off), date, lang, r)
+				dailyZonePendingMu.Lock()
+				dailyZoneFailed[key] = time.Now()
+				dailyZonePendingMu.Unlock()
+			}
+			dailyZonePendingMu.Lock()
+			delete(dailyZonePending, key)
+			dailyZonePendingMu.Unlock()
+		}()
+		dailyOnDemandSem <- struct{}{}
+		defer func() { <-dailyOnDemandSem }()
+		if err := generateDailyZoneDay(off, date, lang); err != nil {
+			log.Printf("Задачи: зона %s, день %s, %s: генерация по требованию не удалась: %v",
+				dailyZoneFileName(off), date, lang, err)
+			dailyZonePendingMu.Lock()
+			dailyZoneFailed[key] = time.Now()
+			dailyZonePendingMu.Unlock()
+			return
+		}
+		dailyZonePendingMu.Lock()
+		delete(dailyZoneFailed, key)
+		dailyZonePendingMu.Unlock()
+		log.Printf("Задачи: зона %s, день %s, %s: сгенерировано по требованию",
+			dailyZoneFileName(off), date, lang)
+	}()
+	return true, nil
+}
+
+// generateDailyZoneDay — один день одного пояса: календарь, детерминированный
+// текст, контекст и один вызов ИИ (только запрошенный язык).
+func generateDailyZoneDay(off int, date, lang string) error {
+	loc := dailyZoneLoc(off)
+	all, byDay, err := dailyComputeCalendar([]string{date}, loc)
+	if err != nil {
+		return err
+	}
+	t := dailyTaskParams()
+	city := dailyStr(t.Params, "city", dailyDefaultCity)
+	withContext := dailyBool(t.Params, "context_prev", true)
+	outPath := dailyOutPath()
+	path := dailyZonePath(outPath, off)
+
+	dailyZoneFileMu.Lock()
+	old, ok := dailyZoneFindDay(loadDailyFile(path, city), date)
+	dailyZoneFileMu.Unlock()
+	dd := dailyDay{}
+	if ok {
+		dd = old
+	}
+	implementDailyDay(&dd, date, byDay[date], all, loc, withContext)
+	if lang == "en" {
+		text, _, err := interpretDayEn(t, date, byDay[date], dd.Context, loc)
+		if err != nil {
+			return err
+		}
+		dd.InterpretationEN = text
+	} else {
+		text, model, err := interpretDay(t, date, byDay[date], dd.Context, loc)
+		if err != nil {
+			return err
+		}
+		dd.Interpretation = text
+		dd.Model = model
+	}
+	dd.FetchedAt = time.Now().UTC().Format(time.RFC3339)
+
+	dailyZoneFileMu.Lock()
+	defer dailyZoneFileMu.Unlock()
+	df := loadDailyFile(path, city)
+	// Пока шёл ИИ, мог сгенерироваться второй язык — сохраняем его.
+	if cur, ok := dailyZoneFindDay(df, date); ok {
+		if lang == "en" {
+			dd.Interpretation = cur.Interpretation
+			if dd.Model == "" {
+				dd.Model = cur.Model
+			}
+		} else {
+			dd.InterpretationEN = cur.InterpretationEN
+		}
+	}
+	replaced := false
+	for i := range df.Days {
+		if df.Days[i].Date == date {
+			df.Days[i] = dd
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		df.Days = append(df.Days, dd)
+	}
+	want := dailyWindowDays(time.Now(), loc, dailyPastDays, dailyFutureDays)
+	wantSet := make(map[string]bool, len(want)+1)
+	for _, d := range want {
+		wantSet[d] = true
+	}
+	if !wantSet[date] {
+		want = append(want, date)
+		wantSet[date] = true
+	}
+	kept := df.Days[:0]
+	for _, d := range df.Days {
+		if wantSet[d.Date] {
+			kept = append(kept, d)
+		}
+	}
+	df.Days = kept
+	sort.Slice(df.Days, func(i, j int) bool { return df.Days[i].Date < df.Days[j].Date })
+	df.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	df.City = city
+	df.TZ = loc.String()
+	df.UTCOffset = float64(off)
+	saveDailyFile(path, df)
+	return nil
+}
+
+// pruneDailyZoneFiles — при выключенной фоновой мультизонке чистит старые дни
+// в уже существующих файлах, чтобы они не росли бесконечно.
+func pruneDailyZoneFiles(outPath string, now time.Time, past, future int) {
+	for _, off := range dailyZoneOffsets() {
+		path := dailyZonePath(outPath, off)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		dailyZoneFileMu.Lock()
+		df := loadDailyFile(path, dailyDefaultCity)
+		want := dailyWindowDays(now, dailyZoneLoc(off), past, future)
+		wantSet := make(map[string]bool, len(want))
+		for _, d := range want {
+			wantSet[d] = true
+		}
+		kept := df.Days[:0]
+		for _, d := range df.Days {
+			if wantSet[d.Date] {
+				kept = append(kept, d)
+			}
+		}
+		changed := len(kept) != len(df.Days)
+		df.Days = kept
+		if changed {
+			df.UpdatedAt = now.UTC().Format(time.RFC3339)
+			saveDailyFile(path, df)
+		}
+		dailyZoneFileMu.Unlock()
+	}
+}

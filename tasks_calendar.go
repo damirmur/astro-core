@@ -250,7 +250,12 @@ func dailyComputeCalendar(want []string, loc *time.Location) ([]astro.CompactEve
 	defer cancel()
 	calc := astro.NewCalculator(GetEphePath())
 	defer calc.Close()
-	res, err := calc.ComputeCalendar(ctx, lo.Add(-72*time.Hour).UTC(), hi.Add(24*time.Hour).UTC(), loc)
+	var res *astro.AstroResult
+	func() {
+		dailyCalcMu.Lock()
+		defer dailyCalcMu.Unlock()
+		res, err = calc.ComputeCalendar(ctx, lo.Add(-72*time.Hour).UTC(), hi.Add(24*time.Hour).UTC(), loc)
+	}()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -365,6 +370,8 @@ func processDailyCalendar(t fileTask, now time.Time) {
 
 	if zonesEnabled {
 		processDailyZones(t, now)
+	} else {
+		pruneDailyZoneFiles(outPath, now, past, future)
 	}
 }
 
@@ -1195,6 +1202,13 @@ func interpretDayEn(t fileTask, date string, events, context []astro.CompactEven
 // ─── Раннер daily_calendar (в монолите — runTasksOnce; здесь только календарь) ─
 
 var tasksRunning sync.Mutex
+
+// dailyCalcMu сериализует CGO-расчёт календаря: on-demand может прийти
+// несколько запросов сразу, а Swiss Ephemeris не любит параллельный расчёт.
+var dailyCalcMu sync.Mutex
+
+// dailyZoneFileMu защищает чтение/слияние/запись файлов зон.
+var dailyZoneFileMu sync.Mutex
 
 // startTaskRunner — тик по tasks.json; RUN_TASKS_ONCE=1 — один прогон и выход.
 func startTaskRunner() {
