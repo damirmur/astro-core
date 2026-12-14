@@ -26,11 +26,13 @@ func TestOptionalUTCOffset(t *testing.T) {
 		{"-11", -11, true, false},
 		{"14", 14, true, false},
 		{"-12", -12, true, false},
-		// Дробные смещения округляются до часа: front и рассылка шлют целые,
-		// но «3.5» из ручного ввода не должно превращаться в ошибку.
-		{"3.4", 3, true, false},
-		{"3.6", 4, true, false},
-		{"-3.5", -4, true, false},
+		// Дробные смещения — реальные зоны: 5.5 = UTC+05:30, 5.75 = UTC+05:45.
+		{"5.5", 5.5, true, false},
+		{"5.75", 5.75, true, false},
+		{"-3.5", -3.5, true, false},
+		{"5.5001", 5.5, true, false},      // округление до минуты
+		{"3.4", 3 + 24.0/60, true, false}, // 3.4 ч = 3:24
+		{"-9.5", -9.5, true, false},
 		{"15", 0, false, true},
 		{"-13", 0, false, true},
 		{"-12.6", 0, false, true},
@@ -62,11 +64,15 @@ func TestOptionalUTCOffset(t *testing.T) {
 
 func TestUTCOffsetLabel(t *testing.T) {
 	cases := map[float64]string{
-		0:   "UTC",
-		3:   "UTC+03:00",
-		-5:  "UTC-05:00",
-		14:  "UTC+14:00",
-		-12: "UTC-12:00",
+		0:     "UTC",
+		3:     "UTC+03:00",
+		-5:    "UTC-05:00",
+		14:    "UTC+14:00",
+		-12:   "UTC-12:00",
+		5.5:   "UTC+05:30",
+		5.75:  "UTC+05:45",
+		-3.5:  "UTC-03:30",
+		12.75: "UTC+12:45",
 	}
 	for in, want := range cases {
 		if got := utcOffsetLabel(in); got != want {
@@ -232,3 +238,32 @@ func geoTestData() interactive.GeoData {
 
 // ptrGeo — указатель на копию геоданных для geoFrom.
 func ptrGeo(g interactive.GeoData) *interactive.GeoData { return &g }
+
+// Дробное смещение: 09:00 в UTC+05:30 — это 03:30 UTC, а +05:45 — 03:15.
+func TestParsePeriodRangeFractional(t *testing.T) {
+	india := 5.5
+	start, _, err := parsePeriodRangeAt("2026-01-15 09:00", "", "", &india)
+	if err != nil {
+		t.Fatalf("parsePeriodRangeAt +05:30: %v", err)
+	}
+	if got := start.Format("2006-01-02 15:04"); got != "2026-01-15 03:30" {
+		t.Errorf("start=%s, ожидалось 2026-01-15 03:30", got)
+	}
+
+	nepal := 5.75
+	start, _, err = parsePeriodRangeAt("2026-01-15 09:00", "", "", &nepal)
+	if err != nil {
+		t.Fatalf("parsePeriodRangeAt +05:45: %v", err)
+	}
+	if got := start.Format("2006-01-02 15:04"); got != "2026-01-15 03:15" {
+		t.Errorf("start=%s, ожидалось 2026-01-15 03:15", got)
+	}
+
+	// Полупояс с минутами в подписи и в фиксированной зоне.
+	if got := utcOffsetLabel(5.5); got != "UTC+05:30" {
+		t.Errorf("label=%q", got)
+	}
+	if off := fixedZone(5.5).String(); off != "UTC+05:30" {
+		t.Errorf("fixedZone=%q", off)
+	}
+}
