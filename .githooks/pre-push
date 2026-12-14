@@ -1,7 +1,58 @@
 #!/usr/bin/env bash
-# pre-push — быстрый Go-контур перед пушем: без браузера и прод-канарейки.
+# pre-push — быстрый контур перед пушем: разбор спек Playwright (--list),
+# go vet, статика, контракт, юниты; без браузера и прод-канарейки.
 # Полный прогон с браузером — ночной a3d-tests.timer.
 # Обход (осознанно): A3D_SKIP_PREPUSH=1 git push
 set -uo pipefail
 [ "${A3D_SKIP_PREPUSH:-0}" = "1" ] && exit 0
-exec env SKIP_CANARY=1 SKIP_BROWSER=1 /home/dmyr/app/src/astro3d-e2e/scripts/test-all.sh
+
+# Контур лежит рядом со стендом: <стенд>/src/astro3d-e2e. Путь считаем от
+# репозитория и его основного клона, а не от /home/dmyr/app: иначе на dev2
+# (app2) и в worktrees push гонял бы чужие спеки и чужой baseline.
+# A3D_E2E — ручное переопределение для нестандартной раскладки.
+root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+[ -n "$common" ] && common="$(dirname "$common")"
+
+if [ -n "${A3D_E2E:-}" ]; then
+	if [ ! -x "$A3D_E2E/scripts/test-all.sh" ]; then
+		printf 'pre-push: A3D_E2E=%s — нет исполняемого scripts/test-all.sh\n' "$A3D_E2E" >&2
+		exit 1
+	fi
+	exec env SKIP_CANARY=1 SKIP_BROWSER=1 "$A3D_E2E/scripts/test-all.sh"
+fi
+
+paths=()
+add_path() {
+	for p in "${paths[@]}"; do
+		[ "$p" = "$1" ] && return
+	done
+	paths+=("$1")
+}
+[ -n "$root" ] && add_path "$root/../astro3d-e2e" && add_path "$root/../src/astro3d-e2e"
+[ -n "$common" ] && add_path "$common/../astro3d-e2e" && add_path "$common/../src/astro3d-e2e"
+
+e2e=""
+notes=()
+for dir in "${paths[@]}"; do
+	if [ -x "$dir/scripts/test-all.sh" ]; then
+		e2e="$dir"
+		break
+	elif [ ! -e "$dir" ]; then
+		notes+=("$dir — нет каталога")
+	elif [ ! -f "$dir/scripts/test-all.sh" ]; then
+		notes+=("$dir — нет scripts/test-all.sh")
+	else
+		notes+=("$dir — scripts/test-all.sh не исполняемый")
+	fi
+done
+
+if [ -z "$e2e" ]; then
+	printf 'pre-push: не нашёл контур astro3d-e2e рядом со стендом:\n' >&2
+	if [ ${#notes[@]} -gt 0 ]; then
+		printf '  %s\n' "${notes[@]}" >&2
+	fi
+	printf '  задайте A3D_E2E=/путь/к/astro3d-e2e или A3D_SKIP_PREPUSH=1\n' >&2
+	exit 1
+fi
+exec env SKIP_CANARY=1 SKIP_BROWSER=1 "$e2e/scripts/test-all.sh"
