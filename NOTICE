@@ -37,9 +37,10 @@ go build -o astro-core .
 ```
 
 `scripts/test.sh` сам выставляет `CGO_CFLAGS`/`CGO_LDFLAGS` на соседний
-`swisseph_build`; `go.mod` в рабочей копии содержит локальный `replace` на
-`/home/dmyr/app/src/swisseph_build` — при сборке вне этого сервера его нужно
-заменить (см. команду выше). Файлы эфемерид скачиваются с
+`swisseph_build`; `go.mod` в рабочей копии содержит относительный `replace` на
+`../swisseph_build` — клоны обоих репозиториев лежат рядом (на стендах
+`/home/dmyr/app/src` и `/home/dmyr/app2/src`), поэтому сборка каждого стенда
+берёт свою копию библиотеки. Файлы эфемерид скачиваются с
 <https://www.astro.com/ftp/swisseph/ephe/> и кладутся в каталог `EPHE_PATH`.
 
 ## Source offer (§13 AGPL)

@@ -150,12 +150,12 @@ var cache = NewMemoryCache()
 // же расчёт с уникальным мусором в query каждый раз промахивается и оседает
 // в кэше до истечения TTL.
 var cacheParams = map[string]map[string]bool{
-	"natal":        setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "planets", "aspects", "house_points"),
-	"synastry":     setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "planets", "aspects", "house_points"),
-	"period":       setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "planets", "aspects"),
-	"natal-period": setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "planets", "aspects", "house_points"),
-	"returns":      setOf("city", "date", "time", "hsys", "lat", "lon", "ref_date", "ref_time", "ref_city", "ref_lat", "ref_lon"),
-	"calendar":     setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "planets", "aspects"),
+	"natal":        setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "planets", "aspects", "house_points", "utc_offset"),
+	"synastry":     setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "planets", "aspects", "house_points", "utc_offset", "utc_offset2"),
+	"period":       setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "planets", "aspects", "utc_offset"),
+	"natal-period": setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "planets", "aspects", "house_points", "utc_offset", "period_utc_offset"),
+	"returns":      setOf("city", "date", "time", "hsys", "lat", "lon", "ref_date", "ref_time", "ref_city", "ref_lat", "ref_lon", "utc_offset", "ref_utc_offset"),
+	"calendar":     setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "planets", "aspects", "utc_offset"),
 	"translate":    setOf("q", "tl", "sl"),
 }
 
@@ -318,6 +318,10 @@ type ResponseMeta struct {
 	Timezone2          string  `json:"timezone2,omitempty"`
 	UTCOffset2         float64 `json:"utc_offset2,omitempty"`
 	CalculationTimeB   string  `json:"calculation_time_b,omitempty"`
+	// Ручное смещение UTC вместо пояса города: подпись пояса — UTC±N,
+	// фактический пояс города — в city_timezone (см. tz_override.go).
+	CityTimezone string `json:"city_timezone,omitempty"`
+	TZOverride   bool   `json:"tz_override,omitempty"`
 }
 
 type APIResponse struct {
@@ -627,6 +631,12 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Ручное смещение UTC вместо пояса города (необязательный параметр).
+	utcOffset, offErr := optionalUTCOffset(q, "utc_offset")
+	if offErr != nil {
+		writeJSONError(w, http.StatusBadRequest, offErr.Error())
+		return
+	}
 
 	// Кэширование
 	cacheKey := generateCacheKey("natal", q)
@@ -664,7 +674,7 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		// Новый формат: по названию города
-		gd, utcTime, err = resolveGeoAndTime(city, date, timeVal)
+		gd, utcTime, err = resolveGeoAndTimeAt(city, date, timeVal, utcOffset)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to resolve geo/time: %v", err))
 			return
@@ -688,13 +698,7 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 	res.ApplyFilter(filter)
 
 	// Формируем самоописываемый ответ
-	geo := astro.GeoInfo{
-		City:      gd.City,
-		Latitude:  gd.Latitude,
-		Longitude: gd.Longitude,
-		Timezone:  gd.Timezone,
-		UTCOffset: gd.UTCOffset,
-	}
+	geo := geoFrom(gd, utcOffset)
 	envelope := astro.NewEnvelope(astro.NatalSchema, astro.NewNatalMeta(), geo, natalPayload(res, housesNone))
 
 	jsonBytes, _ := json.Marshal(envelope)
@@ -764,6 +768,21 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Ручное смещение UTC: у каждой карты своё (для второй — utc_offset2,
+	// иначе общее utc_offset).
+	utcOffset, offErr := optionalUTCOffset(q, "utc_offset")
+	if offErr != nil {
+		writeJSONError(w, http.StatusBadRequest, offErr.Error())
+		return
+	}
+	utcOffset2, off2Err := optionalUTCOffset(q, "utc_offset2")
+	if off2Err != nil {
+		writeJSONError(w, http.StatusBadRequest, off2Err.Error())
+		return
+	}
+	if utcOffset2 == nil {
+		utcOffset2 = utcOffset
+	}
 
 	cacheKey := generateCacheKey("synastry", q)
 	if cachedData, found := cache.Get(cacheKey); found {
@@ -803,12 +822,12 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 		}
 		gd2 = gd1
 	} else {
-		gd1, utcTime1, err = resolveGeoAndTime(city1, date1, time1)
+		gd1, utcTime1, err = resolveGeoAndTimeAt(city1, date1, time1, utcOffset)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to resolve city1: %v", err))
 			return
 		}
-		gd2, utcTime2, err = resolveGeoAndTime(city2, date2, time2)
+		gd2, utcTime2, err = resolveGeoAndTimeAt(city2, date2, time2, utcOffset2)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to resolve city2: %v", err))
 			return
@@ -830,21 +849,9 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 	res.ApplyFilter(filter)
 
 	// Формируем самоописываемый ответ
-	geo := astro.GeoInfoPair{
-		Chart1: astro.GeoInfo{
-			City:      gd1.City,
-			Latitude:  gd1.Latitude,
-			Longitude: gd1.Longitude,
-			Timezone:  gd1.Timezone,
-			UTCOffset: gd1.UTCOffset,
-		},
-		Chart2: astro.GeoInfo{
-			City:      gd2.City,
-			Latitude:  gd2.Latitude,
-			Longitude: gd2.Longitude,
-			Timezone:  gd2.Timezone,
-			UTCOffset: gd2.UTCOffset,
-		},
+	geo := geoInfoPair{
+		Chart1: geoFrom(gd1, utcOffset),
+		Chart2: geoFrom(gd2, utcOffset2),
 	}
 	envelope := astro.NewEnvelope(astro.SynastrySchema, astro.NewSynastryMeta(), geo, synastryPayload(res, housesNone))
 
@@ -928,6 +935,14 @@ func handlePeriodData(w http.ResponseWriter, r *http.Request, kind string, asSer
 	// Канонизируем до ключа кэша: flag=258 и flag=260 — один и тот же топо-режим.
 	q.Set("flag", strconv.Itoa(periodFlag))
 
+	// Ручное смещение UTC вместо пояса города: настенное время start/end
+	// переводится по нему, координаты берутся из города (если он задан).
+	utcOffset, offErr := optionalUTCOffset(q, "utc_offset")
+	if offErr != nil {
+		writeJSONError(w, http.StatusBadRequest, offErr.Error())
+		return
+	}
+
 	cacheKey := generateCacheKey(kind, q)
 	if cachedData, found := cache.Get(cacheKey); found {
 		w.Header().Set("Content-Type", "application/json")
@@ -937,31 +952,27 @@ func handlePeriodData(w http.ResponseWriter, r *http.Request, kind string, asSer
 		return
 	}
 
-	// Обработка локального времени, если указан город
+	// Обработка локального времени, если указан город (или ручное смещение)
 	var tStart, tEnd time.Time
 	var gd *interactive.GeoData
 	var err error
 
-	if city != "" {
-		var partsS []string
-		if strings.Contains(start, " ") {
-			partsS = strings.Split(start, " ")
-		} else {
-			partsS = []string{start, "00:00"}
+	if city != "" || utcOffset != nil {
+		startDate, startTime := splitDateTime(start)
+		if startTime == "" {
+			startTime = "00:00"
 		}
-		gd, tStart, err = resolveGeoAndTime(city, partsS[0], partsS[1])
+		gd, tStart, err = resolveGeoAndTimeAt(city, startDate, startTime, utcOffset)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to resolve city start time: %v", err))
 			return
 		}
 
-		var partsE []string
-		if strings.Contains(end, " ") {
-			partsE = strings.Split(end, " ")
-		} else {
-			partsE = []string{end, "23:59"}
+		endDate, endTime := splitDateTime(end)
+		if endTime == "" {
+			endTime = "23:59"
 		}
-		_, tEnd, err = resolveGeoAndTime(city, partsE[0], partsE[1])
+		_, tEnd, err = resolveGeoAndTimeAt(city, endDate, endTime, utcOffset)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to resolve city end time: %v", err))
 			return
@@ -1016,13 +1027,19 @@ func handlePeriodData(w http.ResponseWriter, r *http.Request, kind string, asSer
 		return
 	}
 
-	// Поддержка вывода меток времени в часовом поясе пользователя
-	if city != "" && gd != nil {
-		loc, err := time.LoadLocation(gd.Timezone)
-		if err == nil {
-			for idx := range res.Slices {
-				res.Slices[idx].Timestamp = res.Slices[idx].Timestamp.In(loc)
-			}
+	// Поддержка вывода меток времени в часовом поясе пользователя:
+	// ручное смещение → фиксированная зона, иначе пояс города.
+	var outLoc *time.Location
+	if utcOffset != nil {
+		outLoc = fixedZone(*utcOffset)
+	} else if city != "" && gd != nil {
+		if loc, lerr := time.LoadLocation(gd.Timezone); lerr == nil {
+			outLoc = loc
+		}
+	}
+	if outLoc != nil {
+		for idx := range res.Slices {
+			res.Slices[idx].Timestamp = res.Slices[idx].Timestamp.In(outLoc)
 		}
 	}
 
@@ -1040,13 +1057,7 @@ func handlePeriodData(w http.ResponseWriter, r *http.Request, kind string, asSer
 	}
 
 	// Формируем самоописываемый ответ
-	geo := astro.GeoInfo{
-		City:      gd.City,
-		Latitude:  gd.Latitude,
-		Longitude: gd.Longitude,
-		Timezone:  gd.Timezone,
-		UTCOffset: gd.UTCOffset,
-	}
+	geo := geoFrom(gd, utcOffset)
 	period := astro.ToPeriodData(res)
 	schema := astro.PeriodSchema
 	meta := astro.NewPeriodMeta()
@@ -1163,6 +1174,22 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Ручное смещение UTC: utc_offset — момент рождения (пояс карты),
+	// period_utc_offset — окно транзитов (если не задано, окно идёт по
+	// utc_offset, а без обоих — по поясу города, как раньше).
+	utcOffset, offErr := optionalUTCOffset(q, "utc_offset")
+	if offErr != nil {
+		writeJSONError(w, http.StatusBadRequest, offErr.Error())
+		return
+	}
+	periodOffset, periodOffErr := optionalUTCOffset(q, "period_utc_offset")
+	if periodOffErr != nil {
+		writeJSONError(w, http.StatusBadRequest, periodOffErr.Error())
+		return
+	}
+	if periodOffset == nil {
+		periodOffset = utcOffset
+	}
 
 	cacheKey := generateCacheKey("natal-period", q)
 	if cachedData, found := cache.Get(cacheKey); found {
@@ -1195,7 +1222,7 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 			UTCOffset: 0,
 		}
 	} else {
-		gd, utcTime, err = resolveGeoAndTime(q.Get("city"), date, timeVal)
+		gd, utcTime, err = resolveGeoAndTimeAt(q.Get("city"), date, timeVal, utcOffset)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to resolve geo/time: %v", err))
 			return
@@ -1213,8 +1240,12 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Зона подписей времени транзитов: ручное смещение окна важнее пояса
+	// города; рождение при этом остаётся в поясе рождения (см. geo ниже).
 	loc := time.UTC
-	if gd.Timezone != "" {
+	if periodOffset != nil {
+		loc = fixedZone(*periodOffset)
+	} else if gd.Timezone != "" {
 		if l, e := time.LoadLocation(gd.Timezone); e == nil {
 			loc = l
 		}
@@ -1223,7 +1254,7 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 	startUTC := time.Now().UTC()
 	endUTC := startUTC.AddDate(0, 1, 0)
 	if startStr != "" {
-		ts, te, e := parsePeriodRange(startStr, endStr, city)
+		ts, te, e := parsePeriodRangeAt(startStr, endStr, city, periodOffset)
 		if e != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to parse period: %v", e))
 			return
@@ -1279,21 +1310,9 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	geo := astro.NatalPeriodGeo{
-		Natal: astro.GeoInfo{
-			City:      gd.City,
-			Latitude:  gd.Latitude,
-			Longitude: gd.Longitude,
-			Timezone:  gd.Timezone,
-			UTCOffset: gd.UTCOffset,
-		},
-		Period: astro.GeoInfo{
-			City:      gd.City,
-			Latitude:  gd.Latitude,
-			Longitude: gd.Longitude,
-			Timezone:  gd.Timezone,
-			UTCOffset: gd.UTCOffset,
-		},
+	geo := natalPeriodGeoInfo{
+		Natal:  geoFrom(gd, utcOffset),
+		Period: geoFrom(gd, periodOffset),
 	}
 
 	payload := any(res)
@@ -1339,6 +1358,21 @@ func handleReturns(w http.ResponseWriter, r *http.Request) {
 	if refTime == "" {
 		refTime = "12:00"
 	}
+	// Ручное смещение UTC: utc_offset — момент натала, ref_utc_offset —
+	// опорная транзитная дата (если не задано, наследует utc_offset).
+	utcOffset, offErr := optionalUTCOffset(q, "utc_offset")
+	if offErr != nil {
+		writeJSONError(w, http.StatusBadRequest, offErr.Error())
+		return
+	}
+	refOffset, refOffErr := optionalUTCOffset(q, "ref_utc_offset")
+	if refOffErr != nil {
+		writeJSONError(w, http.StatusBadRequest, refOffErr.Error())
+		return
+	}
+	if refOffset == nil {
+		refOffset = utcOffset
+	}
 
 	cacheKey := generateCacheKey("returns", q)
 	if cachedData, found := cache.Get(cacheKey); found {
@@ -1377,7 +1411,7 @@ func handleReturns(w http.ResponseWriter, r *http.Request) {
 			UTCOffset: 0,
 		}
 	} else {
-		gd, natalUTC, err = resolveGeoAndTime(city, date, timeVal)
+		gd, natalUTC, err = resolveGeoAndTimeAt(city, date, timeVal, utcOffset)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to resolve geo/time: %v", err))
 			return
@@ -1409,7 +1443,7 @@ func handleReturns(w http.ResponseWriter, r *http.Request) {
 			UTCOffset: 0,
 		}
 	} else {
-		rgd, refUTC, err = resolveGeoAndTime(refCity, refDate, refTime)
+		rgd, refUTC, err = resolveGeoAndTimeAt(refCity, refDate, refTime, refOffset)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to resolve ref geo/time: %v", err))
 			return
@@ -1417,7 +1451,9 @@ func handleReturns(w http.ResponseWriter, r *http.Request) {
 	}
 
 	loc := time.UTC
-	if rgd.Timezone != "" {
+	if refOffset != nil {
+		loc = fixedZone(*refOffset)
+	} else if rgd.Timezone != "" {
 		if l, e := time.LoadLocation(rgd.Timezone); e == nil {
 			loc = l
 		}
@@ -1433,21 +1469,9 @@ func handleReturns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	geo := astro.ReturnsGeo{
-		Natal: astro.GeoInfo{
-			City:      gd.City,
-			Latitude:  gd.Latitude,
-			Longitude: gd.Longitude,
-			Timezone:  gd.Timezone,
-			UTCOffset: gd.UTCOffset,
-		},
-		Ref: astro.GeoInfo{
-			City:      rgd.City,
-			Latitude:  rgd.Latitude,
-			Longitude: rgd.Longitude,
-			Timezone:  rgd.Timezone,
-			UTCOffset: rgd.UTCOffset,
-		},
+	geo := returnsGeoInfo{
+		Natal: geoFrom(gd, utcOffset),
+		Ref:   geoFrom(rgd, refOffset),
 	}
 	envelope := astro.NewEnvelope(astro.ReturnsSchema, astro.NewReturnsMeta(), geo, res.ToReturnsData(loc))
 
@@ -1460,32 +1484,60 @@ func handleReturns(w http.ResponseWriter, r *http.Request) {
 	w.Write(jsonBytes)
 }
 
-// parsePeriodRange разбирает начало/конец периода в UTC.
+// parsePeriodRange разбирает начало/конец периода в UTC по поясу города.
+// Обёртка оставлена для тестов и старых вызовов; в проде используется
+// parsePeriodRangeAt (с ручным смещением или без него).
 func parsePeriodRange(startStr, endStr, city string) (time.Time, time.Time, error) {
+	return parsePeriodRangeAt(startStr, endStr, city, nil)
+}
+
+// parsePeriodRangeAt — parsePeriodRange с ручным смещением UTC: настенное
+// время границ переводится по выбранному смещению вместо пояса города.
+// offset == nil — прежнее поведение (пояс города, без города — UTC).
+func parsePeriodRangeAt(startStr, endStr, city string, offset *float64) (time.Time, time.Time, error) {
+	if offset != nil {
+		loc := fixedZone(*offset)
+		parse := func(s, defTime string) (time.Time, error) {
+			date, tm := splitDateTime(s)
+			if tm == "" {
+				tm = defTime
+			}
+			return wallTimeAt(date, tm, loc)
+		}
+		ts, err := parse(startStr, "00:00")
+		if err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+		endFrom := endStr
+		if endFrom == "" {
+			endFrom = startStr
+		}
+		te, err := parse(endFrom, "23:59")
+		if err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+		return ts, te, nil
+	}
 	var ts, te time.Time
 	var err error
 	if city != "" {
-		var partsS []string
-		if strings.Contains(startStr, " ") {
-			partsS = strings.Split(startStr, " ")
-		} else {
-			partsS = []string{startStr, "00:00"}
+		startDate, startTime := splitDateTime(startStr)
+		if startTime == "" {
+			startTime = "00:00"
 		}
-		_, ts, err = resolveGeoAndTime(city, partsS[0], partsS[1])
+		_, ts, err = resolveGeoAndTime(city, startDate, startTime)
 		if err != nil {
 			return ts, te, err
 		}
-		var partsE []string
-		if endStr != "" {
-			if strings.Contains(endStr, " ") {
-				partsE = strings.Split(endStr, " ")
-			} else {
-				partsE = []string{endStr, "23:59"}
-			}
-		} else {
-			partsE = []string{startStr, "23:59"}
+		endFrom := endStr
+		if endFrom == "" {
+			endFrom = startStr
 		}
-		_, te, err = resolveGeoAndTime(city, partsE[0], partsE[1])
+		endDate, endTime := splitDateTime(endFrom)
+		if endTime == "" {
+			endTime = "23:59"
+		}
+		_, te, err = resolveGeoAndTime(city, endDate, endTime)
 		if err != nil {
 			return ts, te, err
 		}
@@ -1643,6 +1695,14 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Ручное смещение UTC вместо пояса города: границы и подписи времени
+	// событий считаются по нему, координаты — по городу (если задан).
+	utcOffset, offErr := optionalUTCOffset(q, "utc_offset")
+	if offErr != nil {
+		writeJSONError(w, http.StatusBadRequest, offErr.Error())
+		return
+	}
+
 	cacheKey := generateCacheKey("calendar", q)
 	if cachedData, found := cache.Get(cacheKey); found {
 		w.Header().Set("Content-Type", "application/json")
@@ -1686,6 +1746,11 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 			UTCOffset: 0,
 		}
 	}
+	// Ручное смещение важнее пояса города: границы окна и подписи времени
+	// событий — в фиксированной зоне, координаты остаются городскими.
+	if utcOffset != nil {
+		loc = fixedZone(*utcOffset)
+	}
 
 	// Произвольный период (start/end) либо год/месяц
 	var tStart, tEnd time.Time
@@ -1727,7 +1792,7 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 		formatCalendarEvents(events, loc)
 		res := &astro.AstroResult{Events: events}
 		res.ApplyFilter(parseFilterConfig(q))
-		writeCalendarResponse(w, cacheKey, res.Events, gd, tStart, ascSign)
+		writeCalendarResponse(w, cacheKey, res.Events, gd, tStart, ascSign, utcOffset)
 		return
 	}
 
@@ -1764,7 +1829,7 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 		res.Events = kept
 	}
 
-	writeCalendarResponse(w, cacheKey, res.Events, gd, tStart, ascSign)
+	writeCalendarResponse(w, cacheKey, res.Events, gd, tStart, ascSign, utcOffset)
 
 	// Год не в хранилище: достраиваем его в фоне, чтобы следующие месяцы
 	// отдавались из файла (11 мс вместо 130 мс). Ошибки не влияют на ответ.
@@ -1776,22 +1841,25 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 // writeCalendarResponse собирает компактный ответ, кладёт его в кэш и отдаёт.
 // Общий для чтения из хранилища и для расчёта на месте.
 func writeCalendarResponse(w http.ResponseWriter, cacheKey string, events []astro.CalendarEvent,
-	gd *interactive.GeoData, tStart time.Time, ascSign int) {
+	gd *interactive.GeoData, tStart time.Time, ascSign int, utcOffset *float64) {
 	var cal astro.CalendarResponse
 	if ascSign >= 0 {
 		cal = astro.NewCalendarResponseForSign(events, ascSign)
 	} else {
 		cal = astro.NewCalendarResponse(events)
 	}
+	g := geoFrom(gd, utcOffset)
 	response := CalendarAPIResponse{
 		Schema: cal.Schema,
 		Meta:   cal.Meta,
 		Geo: ResponseMeta{
-			City:               gd.City,
-			Latitude:           gd.Latitude,
-			Longitude:          gd.Longitude,
-			Timezone:           gd.Timezone,
-			UTCOffset:          gd.UTCOffset,
+			City:               g.City,
+			Latitude:           g.Latitude,
+			Longitude:          g.Longitude,
+			Timezone:           g.Timezone,
+			UTCOffset:          g.UTCOffset,
+			CityTimezone:       g.CityTimezone,
+			TZOverride:         g.TZOverride,
 			CalculationTimeUTC: tStart.Format(time.RFC3339),
 		},
 		AscSign: cal.AscSign,

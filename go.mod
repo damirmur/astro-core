@@ -7,7 +7,7 @@ require (
 	github.com/joho/godotenv v1.5.1
 )
 
-// Локальная рабочая копия swisseph_build. Вне этого сервера путь нужно заменить:
-//   go mod edit -replace github.com/damirmur/swisseph_build=../swisseph_build
-// Подробности сборки — в NOTICE.
-replace github.com/damirmur/swisseph_build => /home/dmyr/app/src/swisseph_build
+// Соседняя рабочая копия swisseph_build. Путь относительный: на каждом стенде
+// (dev — /home/dmyr/app, dev2 — /home/dmyr/app2) клоны лежат рядом, и сборка
+// берёт библиотеку того же стенда, а не чужого. Подробности — в NOTICE.
+replace github.com/damirmur/swisseph_build => ../swisseph_build
