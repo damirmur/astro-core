@@ -7,8 +7,12 @@
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-export CGO_CFLAGS="${CGO_CFLAGS:--I/home/dmyr/app/src/swisseph_build/include}"
-export CGO_LDFLAGS="${CGO_LDFLAGS:--L/home/dmyr/app/src/swisseph_build/lib -lswe -lm}"
+# Соседний клон swisseph_build (../swisseph_build от корня репозитория): на dev
+# это /home/dmyr/app/src, на dev2 — /home/dmyr/app2/src. Абсолютный путь на
+# /home/dmyr/app линковал бы библиотеку чужого стенда.
+SWEPH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/../swisseph_build"
+export CGO_CFLAGS="${CGO_CFLAGS:--I$SWEPH/include}"
+export CGO_LDFLAGS="${CGO_LDFLAGS:--L$SWEPH/lib -lswe -lm}"
 
 name=$(basename "$PWD")
 # Артефакты проверки — на диске, а не в /tmp: там tmpfs с квотой ~375 МБ,
