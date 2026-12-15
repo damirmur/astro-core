@@ -3,10 +3,11 @@ package main
 // llm_direct.go — прямой вызов LLM для фоновой задачи daily_calendar
 // (ежедневный прогноз; рассылка daily_digest живёт в site-cloud и модели не вызывает).
 //
-// Модели и базовый URL редактируются в админке (bl_site_defaults) и приходят
-// сюда от site-cloud по loopback-эндпоинту /internal/llm-settings — без ключей.
-// Ключ поставщика — только env (DAILY_LLM_API_KEY). Шлюза между astro-core и
-// поставщиком нет, поэтому без ключа задача честно падает в лог.
+// Модели и базовый URL редактируются только в админке (bl_site_defaults) и
+// приходят сюда от site-cloud по loopback-эндпоинту /internal/llm-settings —
+// без ключей. Констант моделей/провайдера в коде нет: без настроек в БД задача
+// не вызывает ИИ и пишет понятную ошибку в лог. Ключ поставщика — только env
+// (DAILY_LLM_API_KEY). Шлюза между astro-core и поставщиком нет.
 
 import (
 	"encoding/json"
@@ -20,23 +21,8 @@ import (
 	"time"
 )
 
-// dailyLLMDefaultURL — RouterAI, OpenAI-совместимый API (уже с /api/v1).
-const dailyLLMDefaultURL = "https://routerai.ru/api/v1"
-
 // dailySettingsTTL — как часто перечитывать модели из админки.
 const dailySettingsTTL = 5 * time.Minute
-
-// dailyLLMFallbackModel — последний фолбэк, когда нет ни админки, ни env,
-// ни params.llm_models, ни *free*-моделей у поставщика.
-const dailyLLMFallbackModel = "~deepseek/deepseek-v4-flash-latest"
-
-// dailyBaseURL — базовый URL прямого API ежедневного прогноза (фолбэк env).
-func dailyBaseURL() string {
-	if u := strings.TrimSpace(os.Getenv("DAILY_LLM_API_URL")); u != "" {
-		return strings.TrimRight(u, "/")
-	}
-	return dailyLLMDefaultURL
-}
 
 // dailyKey — ключ поставщика для ежедневного прогноза (только env, без фолбэков).
 func dailyKey() string {
@@ -119,9 +105,9 @@ func fetchDailySettings() (dailySettings, error) {
 }
 
 // dailySettingsCurrent — настройки из админки с кэшем на 5 минут. При
-// недоступности site-cloud возвращаем прошлое значение (или пустое — тогда
-// работают env и константы); ошибку кэшируем на тот же срок, чтобы не дёргать
-// loopback на каждый вызов.
+// недоступности site-cloud возвращаем прошлое значение (или пустое — тогда ИИ
+// не вызывается); ошибку кэшируем на тот же срок, чтобы не дёргать loopback на
+// каждый вызов.
 func dailySettingsCurrent() dailySettings {
 	dailySettingsCache.Lock()
 	fresh := dailySettingsCache.hit && time.Since(dailySettingsCache.at) < dailySettingsTTL
@@ -132,7 +118,7 @@ func dailySettingsCurrent() dailySettings {
 	}
 	nv, err := fetchDailySettings()
 	if err != nil {
-		log.Printf("astro: настройки LLM из site-cloud недоступны: %v (env/константы)", err)
+		log.Printf("astro: настройки LLM из site-cloud недоступны: %v (модели ИИ не заданы)", err)
 		nv = v
 	}
 	dailySettingsCache.Lock()
@@ -148,31 +134,9 @@ func resetDailySettingsCache() {
 	dailySettingsCache.Unlock()
 }
 
-// dailyLLMConfig — базовый URL и модели: админка → env → константа.
+// dailyLLMConfig — базовый URL и модели только из bl_site_defaults
+// (через site-cloud). Без них возвращаются пустые значения.
 func dailyLLMConfig() (baseURL string, models []string) {
 	st := dailySettingsCurrent()
-	baseURL = st.BaseURL
-	if baseURL == "" {
-		baseURL = dailyBaseURL()
-	}
-	models = st.Models
-	if len(models) == 0 {
-		models = envDailyModels()
-	}
-	return baseURL, models
-}
-
-// envDailyModels — фолбэк DAILY_LLM_MODELS (через запятую).
-func envDailyModels() []string {
-	raw := strings.TrimSpace(os.Getenv("DAILY_LLM_MODELS"))
-	if raw == "" {
-		return nil
-	}
-	var out []string
-	for _, p := range strings.Split(raw, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
+	return st.BaseURL, st.Models
 }

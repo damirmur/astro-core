@@ -42,11 +42,8 @@ func testFakeDailyLLM(t *testing.T) {
 		})
 	}))
 	t.Cleanup(srv.Close)
-	t.Setenv("DAILY_LLM_API_URL", srv.URL+"/api/v1")
+	withSiteCloudSettings(t, srv.URL+"/api/v1", "test/model")
 	t.Setenv("DAILY_LLM_API_KEY", "test-key")
-	t.Setenv("DAILY_LLM_MODELS", "test/model")
-	resetDailySettingsCache()
-	t.Cleanup(resetDailySettingsCache)
 }
 
 func TestGenerateDailyZoneDayOnDemand(t *testing.T) {
