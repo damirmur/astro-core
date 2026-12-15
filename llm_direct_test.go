@@ -9,7 +9,7 @@ import (
 )
 
 // withClosedSiteCloud — изоляция от настоящего site-cloud на стенде: эндпоинт
-// настроек недоступен, работают env и константы.
+// настроек недоступен, моделей нет.
 func withClosedSiteCloud(t *testing.T) {
 	t.Helper()
 	t.Setenv("SITE_CLOUD_URL", "http://127.0.0.1:1")
@@ -17,20 +17,29 @@ func withClosedSiteCloud(t *testing.T) {
 	t.Cleanup(resetDailySettingsCache)
 }
 
-func TestDailyBaseURL(t *testing.T) {
-	t.Setenv("DAILY_LLM_API_URL", "")
-	if got := dailyBaseURL(); got != "https://routerai.ru/api/v1" {
-		t.Fatalf("дефолт: %q", got)
-	}
-	t.Setenv("DAILY_LLM_API_URL", "https://example.com/api/v1/")
-	if got := dailyBaseURL(); got != "https://example.com/api/v1" {
-		t.Fatalf("env: %q", got)
-	}
+// withSiteCloudSettings — фейковый site-cloud с настройками daily из БД.
+func withSiteCloudSettings(t *testing.T, baseURL string, models ...string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"daily": map[string]any{
+				"base_url": baseURL,
+				"models":   models,
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("SITE_CLOUD_URL", srv.URL)
+	t.Setenv("NOTIFY_KEY", "internal-key")
+	resetDailySettingsCache()
+	t.Cleanup(resetDailySettingsCache)
 }
 
 func TestLLMURL(t *testing.T) {
 	cases := map[string]string{
-		"https://routerai.ru/api/v1":      "https://routerai.ru/api/v1/chat/completions",
+		"https://example.com/api/v1":      "https://example.com/api/v1/chat/completions",
 		"https://api.example.com/api/v1/": "https://api.example.com/api/v1/chat/completions",
 	}
 	for base, want := range cases {
@@ -70,40 +79,41 @@ func TestDailySettingsFromSiteCloud(t *testing.T) {
 	if gotPath != "/internal/llm-settings" || gotKey != "internal-key" {
 		t.Fatalf("запрос: path=%q key=%q", gotPath, gotKey)
 	}
-	// Админка важнее env-фолбэка.
-	if got := resolveChatModels(map[string]any{"llm_models": []any{"p/one"}}); len(got) != 2 || got[0] != "a/one" {
+	if got := resolveChatModels(); len(got) != 2 || got[0] != "a/one" {
 		t.Fatalf("resolveChatModels: %v", got)
 	}
 }
 
-func TestDailySettingsFallback(t *testing.T) {
+func TestDailySettingsUnavailable(t *testing.T) {
 	withClosedSiteCloud(t)
+	// Старые env-фолбэки больше не действуют: источник только bl_site_defaults.
 	t.Setenv("DAILY_LLM_MODELS", "env/one, env/two")
-	t.Setenv("DAILY_LLM_API_URL", "")
+	t.Setenv("DAILY_LLM_API_URL", "https://example.com/api/v1")
 	base, models := dailyLLMConfig()
-	if base != "https://routerai.ru/api/v1" || len(models) != 2 || models[1] != "env/two" {
-		t.Fatalf("фолбэк: base=%q models=%v", base, models)
+	if base != "" || len(models) != 0 {
+		t.Fatalf("ожидались пустые настройки: base=%q models=%v", base, models)
+	}
+	if got := resolveChatModels(); len(got) != 0 {
+		t.Fatalf("ожидался пустой список моделей: %v", got)
+	}
+	_, _, err := interpretWithPrompt(map[string]any{"llm_models": []any{"p/one"}}, "промпт")
+	if err == nil || !strings.Contains(err.Error(), "bl_site_defaults") {
+		t.Fatalf("ожидалась ошибка про bl_site_defaults, получили %v", err)
 	}
 }
 
-func TestResolveChatModelsPriority(t *testing.T) {
-	withClosedSiteCloud(t)
-	t.Setenv("DAILY_LLM_MODELS", "env/one")
-	if got := resolveChatModels(map[string]any{"llm_models": []any{"p/one"}}); len(got) != 1 || got[0] != "env/one" {
-		t.Fatalf("env должен быть первым: %v", got)
+func TestChatCompleteLLMNoBaseURLOrModel(t *testing.T) {
+	withSiteCloudSettings(t, "", "some/model")
+	t.Setenv("DAILY_LLM_API_KEY", "key-1")
+	if _, err := chatCompleteLLM("some/model", "промпт", 100, 0.2); err == nil ||
+		!strings.Contains(err.Error(), "daily.llm.base_url / ai.default.base_url") {
+		t.Fatalf("ожидалась ошибка про base_url, получили %v", err)
 	}
-
-	t.Setenv("DAILY_LLM_MODELS", "")
-	resetDailySettingsCache()
-	if got := resolveChatModels(map[string]any{"llm_models": []any{"p/one"}}); len(got) != 1 || got[0] != "p/one" {
-		t.Fatalf("params.llm_models: %v", got)
-	}
-
-	// Ни админки, ни env, ни задачи, ни автопоиска (ключа нет) — последняя
-	// константа, чтобы задача не осталась вообще без модели.
-	t.Setenv("DAILY_LLM_API_KEY", "")
-	if got := resolveChatModels(map[string]any{}); len(got) != 1 || got[0] != dailyLLMFallbackModel {
-		t.Fatalf("ожидалась константа %q: %v", dailyLLMFallbackModel, got)
+	withSiteCloudSettings(t, "https://example.com/api/v1")
+	t.Setenv("DAILY_LLM_API_KEY", "key-1")
+	if _, err := chatCompleteLLM("", "промпт", 100, 0.2); err == nil ||
+		!strings.Contains(err.Error(), "daily.llm.models / ai.default.model") {
+		t.Fatalf("ожидалась ошибка про модель, получили %v", err)
 	}
 }
 
@@ -117,7 +127,6 @@ func TestChatCompleteLLMNoKey(t *testing.T) {
 }
 
 func TestChatCompleteLLMDirect(t *testing.T) {
-	withClosedSiteCloud(t)
 	var gotPath, gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
@@ -127,7 +136,7 @@ func TestChatCompleteLLMDirect(t *testing.T) {
 		})
 	}))
 	defer srv.Close()
-	t.Setenv("DAILY_LLM_API_URL", srv.URL+"/api/v1")
+	withSiteCloudSettings(t, srv.URL+"/api/v1", "some/model")
 	t.Setenv("DAILY_LLM_API_KEY", "key-1")
 
 	text, err := chatCompleteLLM("some/model", "промпт", 100, 0.2)
@@ -143,7 +152,6 @@ func TestChatCompleteLLMDirect(t *testing.T) {
 // пустой content с finish_reason=length: должен быть повтор с удвоенным
 // лимитом, а не «день без текста».
 func TestInterpretRetriesOnLength(t *testing.T) {
-	withClosedSiteCloud(t)
 	calls := 0
 	var limits []int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -172,12 +180,8 @@ func TestInterpretRetriesOnLength(t *testing.T) {
 		})
 	}))
 	defer srv.Close()
-	t.Setenv("SITE_CLOUD_URL", "http://127.0.0.1:1")
-	t.Setenv("DAILY_LLM_API_URL", srv.URL+"/api/v1")
+	withSiteCloudSettings(t, srv.URL+"/api/v1", "some/model")
 	t.Setenv("DAILY_LLM_API_KEY", "key-1")
-	t.Setenv("DAILY_LLM_MODELS", "some/model")
-	resetDailySettingsCache()
-	t.Cleanup(resetDailySettingsCache)
 
 	text, model, err := interpretWithPrompt(map[string]any{"max_tokens": 2500}, "промпт")
 	if err != nil || text != "готовый текст" || model != "some/model" {
