@@ -600,3 +600,55 @@ func TestNatalPeriodPlaceLabel(t *testing.T) {
 		t.Fatalf("geo.natal.city = %q, ожидался Берлин", out.Geo.Natal.City)
 	}
 }
+
+// Фигуры (patterns) должны доезжать во всех вариантах data: натал, космограмма,
+// синастрия (обе карты) и natal-period без домов.
+func TestNatalPatternsPayloads(t *testing.T) {
+	lons := []float64{15, 40, 22, 60, 310, 95, 130, 150, 170, 110} // bucket_bowl
+	positions := make([]astro.Position, 0, len(lons))
+	points := make([]astro.PlanetPoint, 0, len(lons))
+	for i, lon := range lons {
+		positions = append(positions, astro.Position{ID: i, Longitude: lon})
+		points = append(points, astro.PlanetPoint{ID: i, Longitude: lon})
+	}
+	res := &astro.AstroResult{Planets: positions}
+
+	full, ok := natalPayload(res, false).(astro.NatalData)
+	if !ok {
+		t.Fatalf("natalPayload(full) вернул %T", natalPayload(res, false))
+	}
+	if full.Patterns.Jones.Type != astro.JonesBucket || full.Patterns.Schema != astro.PatternsSchema {
+		t.Fatalf("natal patterns = %+v", full.Patterns)
+	}
+
+	none, ok := natalPayload(res, true).(natalDataNoHouses)
+	if !ok {
+		t.Fatalf("natalPayload(none) вернул %T", natalPayload(res, true))
+	}
+	if none.Patterns.Jones.Type != astro.JonesBucket || none.Patterns.Jones.Handle != "Mars" {
+		t.Fatalf("houses=none patterns = %+v", none.Patterns)
+	}
+
+	syn := &astro.AstroResult{Planets: positions, PlanetsB: positions}
+	synNone, ok := synastryPayload(syn, true).(synastryDataNoHouses)
+	if !ok {
+		t.Fatalf("synastryPayload(none) вернул %T", synastryPayload(syn, true))
+	}
+	if synNone.Chart1.Patterns.Jones.Type != astro.JonesBucket || synNone.Chart2.Patterns.Jones.Type != astro.JonesBucket {
+		t.Fatalf("synastry patterns chart1=%+v chart2=%+v", synNone.Chart1.Patterns, synNone.Chart2.Patterns)
+	}
+
+	period := &astro.NatalPeriodData{Natal: astro.NatalData{Planets: points, Patterns: astro.DetectPatterns(points)}}
+	periodNone := natalPeriodWithoutHouses(period)
+	if periodNone.Natal.Patterns.Jones.Type != astro.JonesBucket {
+		t.Fatalf("natal-period patterns = %+v", periodNone.Natal.Patterns)
+	}
+
+	b, err := json.Marshal(none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"patterns":{`) || !strings.Contains(string(b), `"type":"bucket"`) {
+		t.Fatalf("в JSON нет patterns: %s", b)
+	}
+}

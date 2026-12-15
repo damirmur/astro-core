@@ -503,9 +503,10 @@ func resolveGeoAndTime(city string, dateStr string, timeStr string) (*interactiv
 // не влияет.
 
 type natalDataNoHouses struct {
-	Planets []astro.PlanetPoint `json:"planets"`
-	Aspects []astro.Aspect      `json:"aspects,omitempty"`
-	Balance astro.Balance       `json:"balance"`
+	Planets  []astro.PlanetPoint `json:"planets"`
+	Aspects  []astro.Aspect      `json:"aspects,omitempty"`
+	Balance  astro.Balance       `json:"balance"`
+	Patterns astro.PatternSet    `json:"patterns"`
 }
 
 type synastryDataNoHouses struct {
@@ -552,7 +553,7 @@ func parseHousesMode(q url.Values) (bool, error) {
 func natalPayload(res *astro.AstroResult, housesNone bool) any {
 	d := astro.ToNatalData(res)
 	if housesNone {
-		return natalDataNoHouses{Planets: d.Planets, Aspects: d.Aspects, Balance: d.Balance}
+		return natalDataNoHouses{Planets: d.Planets, Aspects: d.Aspects, Balance: d.Balance, Patterns: d.Patterns}
 	}
 	return d
 }
@@ -564,8 +565,8 @@ func synastryPayload(res *astro.AstroResult, housesNone bool) any {
 		return d
 	}
 	return synastryDataNoHouses{
-		Chart1:  natalDataNoHouses{Planets: d.Chart1.Planets, Aspects: d.Chart1.Aspects, Balance: d.Chart1.Balance},
-		Chart2:  natalDataNoHouses{Planets: d.Chart2.Planets, Aspects: d.Chart2.Aspects, Balance: d.Chart2.Balance},
+		Chart1:  natalDataNoHouses{Planets: d.Chart1.Planets, Aspects: d.Chart1.Aspects, Balance: d.Chart1.Balance, Patterns: d.Chart1.Patterns},
+		Chart2:  natalDataNoHouses{Planets: d.Chart2.Planets, Aspects: d.Chart2.Aspects, Balance: d.Chart2.Balance, Patterns: d.Chart2.Patterns},
 		Aspects: d.Aspects,
 	}
 }
@@ -574,7 +575,7 @@ func synastryPayload(res *astro.AstroResult, housesNone bool) any {
 // натала и без номера дома в рядах транзитов.
 func natalPeriodWithoutHouses(res *astro.NatalPeriodData) natalPeriodDataNoHouses {
 	out := natalPeriodDataNoHouses{
-		Natal:   natalDataNoHouses{Planets: res.Natal.Planets, Aspects: res.Natal.Aspects, Balance: res.Natal.Balance},
+		Natal:   natalDataNoHouses{Planets: res.Natal.Planets, Aspects: res.Natal.Aspects, Balance: res.Natal.Balance, Patterns: res.Natal.Patterns},
 		Aspects: res.Aspects,
 	}
 	out.Transits.Date = res.Transits.Date
