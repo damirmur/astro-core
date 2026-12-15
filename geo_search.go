@@ -102,10 +102,20 @@ func handleGeoSearch(w http.ResponseWriter, r *http.Request) {
 				City: gd.City, Lat: gd.Latitude, Lon: gd.Longitude,
 				Timezone: gd.Timezone, Source: "local",
 			}}
+		} else {
+			// Недоступность апстрима — не «ничего не найдено»: пустой список
+			// заставил бы витрину молча переключиться на фолбэк.
+			writeJSONError(w, http.StatusBadGateway, "Поиск населённых пунктов недоступен")
+			return
 		}
 	}
 	if len(cands) == 0 {
-		writeJSONError(w, http.StatusNotFound, "Населённый пункт не найден")
+		// Пустой результат для автодополнения — не ошибка: промежуточные
+		// префиксы («Уль», «Ульяновс») не должны давать 404 и тост в консоли.
+		// Кэшируем и пустой ответ, чтобы не долбить Nominatim (1 req/s).
+		items := []map[string]any{}
+		geoCachePut(key, items)
+		writeGeoJSON(w, map[string]any{"ok": true, "query": q, "candidates": items})
 		return
 	}
 	items := geoCandidatesToMaps(cands)

@@ -112,3 +112,57 @@ func TestGeoSearchBadRequest(t *testing.T) {
 		t.Errorf("код %d, ожидался 400", w.Code)
 	}
 }
+
+func TestGeoSearchEmptyIsOK(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+	old := geoNominatimBase
+	geoNominatimBase = srv.URL
+	geoRateLast = time.Time{}
+	geoCache = map[string]geoCacheEntry{}
+	defer func() { geoNominatimBase = old; geoRateLast = time.Time{}; geoCache = map[string]geoCacheEntry{} }()
+
+	// Через handleGeo: проверяет и диспетчер ?q= → handleGeoSearch.
+	w := httptest.NewRecorder()
+	handleGeo(w, httptest.NewRequest(http.MethodGet, "/api/v1/geo?q=%D0%A3%D0%BB%D1%8C&limit=7", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("код %d, ожидался 200 для пустого поиска (тело %q)", w.Code, w.Body.String())
+	}
+	var got struct {
+		OK         bool             `json:"ok"`
+		Candidates []map[string]any `json:"candidates"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("JSON: %v, тело %q", err, w.Body.String())
+	}
+	if !got.OK || got.Candidates == nil || len(got.Candidates) != 0 {
+		t.Fatalf("ожидалось ok:true и пустой массив candidates: %s", w.Body.String())
+	}
+	// Пустой ответ кэшируется и отдаётся без нового запроса к апстриму.
+	w = httptest.NewRecorder()
+	handleGeo(w, httptest.NewRequest(http.MethodGet, "/api/v1/geo?q=%D0%A3%D0%BB%D1%8C&limit=7", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"cached":true`) {
+		t.Fatalf("пустой ответ не закэширован: код %d, тело %q", w.Code, w.Body.String())
+	}
+}
+
+func TestGeoSearchUpstreamErrorIsBadGateway(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	old := geoNominatimBase
+	geoNominatimBase = srv.URL
+	geoRateLast = time.Time{}
+	geoCache = map[string]geoCacheEntry{}
+	defer func() { geoNominatimBase = old; geoRateLast = time.Time{}; geoCache = map[string]geoCacheEntry{} }()
+
+	w := httptest.NewRecorder()
+	handleGeo(w, httptest.NewRequest(http.MethodGet, "/api/v1/geo?q=%D0%97%D0%B7%D0%B7%D0%B7%D1%8A%D1%8A%D1%8A", nil))
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("код %d, ожидался 502 при недоступном Nominatim (тело %q)", w.Code, w.Body.String())
+	}
+}
