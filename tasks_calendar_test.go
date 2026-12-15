@@ -204,7 +204,6 @@ func TestDailyContextLunarDay(t *testing.T) {
 // TestProcessDailyZonesWritesFiles — мультизонный прогон на фейковом LLM:
 // 23 файла (без Москвы +3), у каждого свой utc_offset и подпись пояса.
 func TestProcessDailyZonesWritesFiles(t *testing.T) {
-	withClosedSiteCloud(t)
 	ephe := os.Getenv("EPHE_PATH")
 	if ephe == "" {
 		for _, p := range []string{"/home/dmyr/app/data/ephe", "/home/dmyr/app2/data/ephe"} {
@@ -219,8 +218,6 @@ func TestProcessDailyZonesWritesFiles(t *testing.T) {
 	}
 	t.Setenv("EPHE_PATH", ephe)
 	t.Setenv("DAILY_LLM_API_KEY", "test-key")
-	t.Setenv("DAILY_LLM_MODELS", "test/model")
-	t.Setenv("DAILY_LLM_API_URL", "")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -231,9 +228,7 @@ func TestProcessDailyZonesWritesFiles(t *testing.T) {
 		})
 	}))
 	defer srv.Close()
-	t.Setenv("DAILY_LLM_API_URL", srv.URL+"/api/v1")
-	resetDailySettingsCache()
-	t.Cleanup(resetDailySettingsCache)
+	withSiteCloudSettings(t, srv.URL+"/api/v1", "test/model")
 
 	outPath := filepath.Join(t.TempDir(), "daily.json")
 	task := fileTask{ID: "test", Enabled: true, Type: "daily_calendar", Params: map[string]any{

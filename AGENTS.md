@@ -44,11 +44,12 @@ CGO: `CGO_CFLAGS=-I/home/dmyr/app/src/swisseph_build/include`,
 
 `ASTRO_PORT`, `EPHE_PATH` (сейчас `/home/dmyr/app/data/ephe`),
 `GEO_INDEX_PATH` (`/home/dmyr/app/data/geo/cities.idx`), `CALENDAR_STORE_DIR`
-(по умолчанию `html/data/calendar`), `DAILY_LLM_API_URL`/`DAILY_LLM_API_KEY`/
-`DAILY_LLM_API_KEY` (ключ поставщика), `NOTIFY_KEY`, `SITE_CLOUD_URL`
-(по умолчанию `http://127.0.0.1:8085`). Модели и URL ежедневного прогноза —
-`daily.llm.*` в `bl_site_defaults`: их отдаёт site-cloud по loopback
-`/internal/llm-settings`, env `DAILY_LLM_MODELS`/`DAILY_LLM_API_URL` — только фолбэк.
+(по умолчанию `html/data/calendar`), `DAILY_LLM_API_KEY` (ключ поставщика),
+`NOTIFY_KEY`, `SITE_CLOUD_URL` (по умолчанию `http://127.0.0.1:8085`).
+Модели и URL ежедневного прогноза — только `daily.llm.*` (пусто — общие
+`ai.default.base_url`/`ai.default.model`) в `bl_site_defaults`: их отдаёт
+site-cloud по loopback `/internal/llm-settings`; env/params-фолбэков моделей
+в коде нет — без записи в БД задача пишет понятную ошибку и не вызывает ИИ.
 
 **Без `EPHE_PATH`** Swiss Ephemeris молча уходит в Moshier: расчёты работают, но времена
 событий «плывут» на секунды-минуты и падают эталоны `astro3d-e2e`. В логе при старте
@@ -69,9 +70,9 @@ CGO: `CGO_CFLAGS=-I/home/dmyr/app/src/swisseph_build/include`,
 (`llm_concurrency`, по умолчанию 4), файл зоны сохраняется сразу после её группы.
 При пустом `content` и `finish_reason=length` — повтор с удвоенным `max_tokens`
 до 12000. Ручной прогон — `RUN_TASKS_ONCE=1`. ИИ — прямой HTTP к поставщику
-(`DAILY_LLM_API_KEY`), модели — `daily.llm.models` из админки (через loopback
-site-cloud), дальше env `DAILY_LLM_MODELS` → `params.llm_models` → явный
-фолбэк-автопоиск `*free*`.
+(`DAILY_LLM_API_KEY`), модели — только `daily.llm.models` (пусто — общая
+`ai.default.model`) из `bl_site_defaults` через loopback site-cloud; без записи
+в БД — понятная ошибка, без фолбэков.
 
 ## Календарь и годовое хранилище
 

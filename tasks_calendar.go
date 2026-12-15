@@ -1270,73 +1270,12 @@ func runCalendarOnce() {
 
 // ─── Прямой вызов LLM для ежедневного прогноза (llm_direct.go) ───────────────
 
-// resolveChatModels — модели из админки (daily.llm.models через site-cloud),
-// затем фолбэк DAILY_LLM_MODELS, params.llm_models и явный автопоиск *free*
-// через GET /models, когда списка нет нигде.
-func resolveChatModels(p map[string]any) []string {
-	if _, models := dailyLLMConfig(); len(models) > 0 {
-		return models
-	}
-	if v, ok := p["llm_models"].([]any); ok {
-		var out []string
-		for _, x := range v {
-			if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
-			}
-		}
-		if len(out) > 0 {
-			return out
-		}
-	}
-	if free := discoverFreeModels(); len(free) > 0 {
-		return free
-	}
-	return []string{dailyLLMFallbackModel}
-}
-
-// discoverFreeModels — живые *free* chat-модели поставщика (muse-spark/embeddings мимо).
-func discoverFreeModels() []string {
-	key := dailyKey()
-	if key == "" {
-		return nil
-	}
-	baseURL, _ := dailyLLMConfig()
-	req, err := http.NewRequest(http.MethodGet, llmURL(baseURL, "/models"), nil)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-	var parsed struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil
-	}
-	var out []string
-	for _, m := range parsed.Data {
-		low := strings.ToLower(m.ID)
-		if !strings.Contains(low, "free") {
-			continue
-		}
-		if strings.Contains(low, "muse-spark") || strings.Contains(low, "embed") {
-			continue
-		}
-		out = append(out, m.ID)
-	}
-	sort.Strings(out)
-	return out
+// resolveChatModels — модели только из bl_site_defaults (daily.llm.models,
+// иначе общая ai.default.model) через site-cloud. Фолбэков env/params/автопоиска
+// нет: без настроек задача не вызывает ИИ и пишет понятную ошибку.
+func resolveChatModels() []string {
+	_, models := dailyLLMConfig()
+	return models
 }
 
 // llmReply — ответ chat/completions с метаданными: finish_reason и число
@@ -1362,6 +1301,12 @@ func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmRe
 		return llmReply{}, fmt.Errorf("не задан DAILY_LLM_API_KEY")
 	}
 	baseURL, _ := dailyLLMConfig()
+	if strings.TrimSpace(baseURL) == "" {
+		return llmReply{}, fmt.Errorf("не задан адрес ИИ в bl_site_defaults (daily.llm.base_url / ai.default.base_url)")
+	}
+	if strings.TrimSpace(model) == "" {
+		return llmReply{}, fmt.Errorf("не задана модель в bl_site_defaults (daily.llm.models / ai.default.model)")
+	}
 	body, _ := json.Marshal(map[string]any{
 		"model":       model,
 		"messages":    []map[string]string{{"role": "user", "content": prompt}},
@@ -1414,9 +1359,9 @@ func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmRe
 func interpretWithPrompt(p map[string]any, prompt string) (string, string, error) {
 	maxTokens := dailyInt(p, "max_tokens", 4000)
 	temp := dailyFloat(p, "temperature", 0.7)
-	cands := resolveChatModels(p)
+	cands := resolveChatModels()
 	if len(cands) == 0 {
-		return "", "", fmt.Errorf("нет доступных моделей: задайте daily.llm.models (админка), DAILY_LLM_MODELS или params.llm_models")
+		return "", "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
 	}
 	var lastErr error
 	for _, model := range cands {

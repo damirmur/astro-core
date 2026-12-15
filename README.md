@@ -40,8 +40,8 @@ go build -o astro-core .
 
 Переменные окружения: `ASTRO_PORT`, `EPHE_PATH`, `GEO_INDEX_PATH`,
 `DAILY_LLM_API_KEY`, `NOTIFY_KEY`, `SITE_CLOUD_URL` (по умолчанию
-`http://127.0.0.1:8085`); модели и URL прогноза — в `bl_site_defaults`
-(`daily.llm.*`), env `DAILY_LLM_MODELS`/`DAILY_LLM_API_URL` — фолбэк.
+`http://127.0.0.1:8085`); модели и URL прогноза — только в `bl_site_defaults`
+(`daily.llm.*`, пусто — общие `ai.default.*`), фолбэков в env/коде нет.
 Без `EPHE_PATH` Swiss Ephemeris молча уходит в Moshier — расчёт работает, но
 времена событий «плывут».
 
