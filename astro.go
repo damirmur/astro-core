@@ -151,13 +151,14 @@ var cache = NewMemoryCache()
 // же расчёт с уникальным мусором в query каждый раз промахивается и оседает
 // в кэше до истечения TTL.
 var cacheParams = map[string]map[string]bool{
-	"natal":        setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "orbs", "house_orbs", "planets", "aspects", "house_points", "utc_offset"),
-	"synastry":     setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "orbs", "house_orbs", "planets", "aspects", "house_points", "utc_offset", "utc_offset2"),
-	"period":       setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
-	"natal-period": setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "orbs", "planets", "aspects", "house_points", "utc_offset", "period_utc_offset"),
-	"returns":      setOf("city", "date", "time", "hsys", "lat", "lon", "ref_date", "ref_time", "ref_city", "ref_lat", "ref_lon", "utc_offset", "ref_utc_offset"),
-	"calendar":     setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
-	"translate":    setOf("q", "tl", "sl"),
+	"natal":          setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "orbs", "house_orbs", "planets", "aspects", "house_points", "utc_offset"),
+	"synastry":       setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "orbs", "house_orbs", "planets", "aspects", "house_points", "utc_offset", "utc_offset2"),
+	"period":         setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
+	"natal-period":   setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "orbs", "planets", "aspects", "house_points", "utc_offset", "period_utc_offset"),
+	"returns":        setOf("city", "date", "time", "hsys", "lat", "lon", "ref_date", "ref_time", "ref_city", "ref_lat", "ref_lon", "utc_offset", "ref_utc_offset"),
+	"calendar":       setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
+	"translate":      setOf("q", "tl", "sl"),
+	"asc-candidates": setOf("city", "date", "lat", "lon", "utc_offset", "hsys", "step", "place"),
 }
 
 func setOf(keys ...string) map[string]bool {
