@@ -43,6 +43,7 @@ func main() {
 	mux.HandleFunc("/api/daily", apiGuard(handleDailyFile))
 	mux.HandleFunc("/api/translate", apiGuard(handleTranslate))
 	mux.HandleFunc("/api/v1/geo", apiGuard(handleGeo))
+	mux.HandleFunc("/api/v1/asc-candidates", apiGuard(handleAscCandidates))
 
 	// Фоновый daily_calendar из tasks.json (пишет html/data/daily.json).
 	go startTaskRunner()
