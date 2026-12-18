@@ -31,7 +31,7 @@ nginx не кэшировал расчётный ответ и не обходи
 30/45/72/135/150. `max_orb` остаётся фильтром/фолбэком; `parseOrbParams` валидирует
 углы и диапазон 0..15, параметры входят в `cacheParams`. Обработчики вызывают
 `ComputeNatalWithOpts` / `ComputeSynastryWithOpts` / `ComputeNatalPeriodWithOrbs` /
-`ComputeCalendarWithOrbs`.
+`ComputeCalendarWithOrbs`. `pattern_orbs` переопределяет орбисы фигур (`DetectPatternsWithOrbs`) в натале, синастрии и natal-period.
 
 ## Сборка, проверка, деплой
 
