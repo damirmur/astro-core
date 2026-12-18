@@ -702,3 +702,15 @@ func TestOrbsAreCalendarDefault(t *testing.T) {
 		t.Fatal("нестандартный орб должен считаться на месте")
 	}
 }
+
+func TestPatternOrbsBridge(t *testing.T) {
+	set := astro.DetectPatternsWithOrbs(nil, map[float64]float64{0: 6, 60: 4, 90: 5, 120: 6, 150: 3, 180: 4})
+	if set.Schema != astro.PatternsSchema || set.Configurations == nil {
+		t.Fatalf("DetectPatternsWithOrbs: %+v", set)
+	}
+	for _, bad := range []string{"150:3", "0:6,90:5,150:3"} {
+		if _, err := parseOrbMap(bad); err != nil {
+			t.Fatalf("parseOrbMap(%q): %v", bad, err)
+		}
+	}
+}
