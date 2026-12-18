@@ -151,10 +151,10 @@ var cache = NewMemoryCache()
 // же расчёт с уникальным мусором в query каждый раз промахивается и оседает
 // в кэше до истечения TTL.
 var cacheParams = map[string]map[string]bool{
-	"natal":          setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "orbs", "house_orbs", "planets", "aspects", "house_points", "utc_offset"),
-	"synastry":       setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "orbs", "house_orbs", "planets", "aspects", "house_points", "utc_offset", "utc_offset2"),
+	"natal":          setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "orbs", "house_orbs", "pattern_orbs", "planets", "aspects", "house_points", "utc_offset"),
+	"synastry":       setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "orbs", "house_orbs", "pattern_orbs", "planets", "aspects", "house_points", "utc_offset", "utc_offset2"),
 	"period":         setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
-	"natal-period":   setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "orbs", "planets", "aspects", "house_points", "utc_offset", "period_utc_offset"),
+	"natal-period":   setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "orbs", "pattern_orbs", "planets", "aspects", "house_points", "utc_offset", "period_utc_offset"),
 	"returns":        setOf("city", "date", "time", "hsys", "lat", "lon", "ref_date", "ref_time", "ref_city", "ref_lat", "ref_lon", "utc_offset", "ref_utc_offset"),
 	"calendar":       setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
 	"translate":      setOf("q", "tl", "sl"),
@@ -560,8 +560,11 @@ func parseHousesMode(q url.Values) (bool, error) {
 }
 
 // natalPayload — data натала: обычная карта либо без домов.
-func natalPayload(res *astro.AstroResult, housesNone bool) any {
+func natalPayload(res *astro.AstroResult, housesNone bool, patternOrbs map[float64]float64) any {
 	d := astro.ToNatalData(res)
+	if len(patternOrbs) > 0 {
+		d.Patterns = astro.DetectPatternsWithOrbs(d.Planets, patternOrbs)
+	}
 	if housesNone {
 		return natalDataNoHouses{Planets: d.Planets, Aspects: d.Aspects, Balance: d.Balance, Patterns: d.Patterns}
 	}
@@ -569,8 +572,12 @@ func natalPayload(res *astro.AstroResult, housesNone bool) any {
 }
 
 // synastryPayload — data синастрии: обычные карты либо без домов.
-func synastryPayload(res *astro.AstroResult, housesNone bool) any {
+func synastryPayload(res *astro.AstroResult, housesNone bool, patternOrbs map[float64]float64) any {
 	d := astro.ToSynastryData(res)
+	if len(patternOrbs) > 0 {
+		d.Chart1.Patterns = astro.DetectPatternsWithOrbs(d.Chart1.Planets, patternOrbs)
+		d.Chart2.Patterns = astro.DetectPatternsWithOrbs(d.Chart2.Planets, patternOrbs)
+	}
 	if !housesNone {
 		return d
 	}
@@ -647,6 +654,11 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, orbErr.Error())
 		return
 	}
+	patternOrbs, patErr := parseOrbMap(q.Get("pattern_orbs"))
+	if patErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "pattern_orbs: "+patErr.Error())
+		return
+	}
 	// Ручное смещение UTC вместо пояса города (необязательный параметр).
 	utcOffset, offErr := optionalUTCOffset(q, "utc_offset")
 	if offErr != nil {
@@ -716,7 +728,7 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 
 	// Формируем самоописываемый ответ
 	geo := geoFrom(gd, utcOffset)
-	envelope := astro.NewEnvelope(astro.NatalSchema, astro.NewNatalMeta(), geo, natalPayload(res, housesNone))
+	envelope := astro.NewEnvelope(astro.NatalSchema, astro.NewNatalMeta(), geo, natalPayload(res, housesNone, patternOrbs))
 
 	jsonBytes, _ := json.Marshal(envelope)
 	cache.Set(cacheKey, jsonBytes, CacheDuration)
@@ -788,6 +800,11 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 	orbs, houseOrbs, orbErr := parseOrbParams(q)
 	if orbErr != nil {
 		writeJSONError(w, http.StatusBadRequest, orbErr.Error())
+		return
+	}
+	patternOrbs, patErr := parseOrbMap(q.Get("pattern_orbs"))
+	if patErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "pattern_orbs: "+patErr.Error())
 		return
 	}
 	// Ручное смещение UTC: у каждой карты своё (для второй — utc_offset2,
@@ -876,7 +893,7 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 		Chart1: geoFrom(gd1, utcOffset),
 		Chart2: geoFrom(gd2, utcOffset2),
 	}
-	envelope := astro.NewEnvelope(astro.SynastrySchema, astro.NewSynastryMeta(), geo, synastryPayload(res, housesNone))
+	envelope := astro.NewEnvelope(astro.SynastrySchema, astro.NewSynastryMeta(), geo, synastryPayload(res, housesNone, patternOrbs))
 
 	jsonBytes, _ := json.Marshal(envelope)
 	cache.Set(cacheKey, jsonBytes, CacheDuration)
@@ -1202,6 +1219,11 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, orbErr.Error())
 		return
 	}
+	patternOrbs, patErr := parseOrbMap(q.Get("pattern_orbs"))
+	if patErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "pattern_orbs: "+patErr.Error())
+		return
+	}
 	// Ручное смещение UTC: utc_offset — момент рождения (пояс карты),
 	// period_utc_offset — окно транзитов (если не задано, окно идёт по
 	// utc_offset, а без обоих — по поясу города, как раньше).
@@ -1353,6 +1375,9 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 		Period: geoFrom(gd, periodOffset),
 	}
 
+	if len(patternOrbs) > 0 {
+		res.Natal.Patterns = astro.DetectPatternsWithOrbs(res.Natal.Planets, patternOrbs)
+	}
 	payload := any(res)
 	if housesNone {
 		payload = natalPeriodWithoutHouses(res)

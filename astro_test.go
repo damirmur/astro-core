@@ -613,26 +613,26 @@ func TestNatalPatternsPayloads(t *testing.T) {
 	}
 	res := &astro.AstroResult{Planets: positions}
 
-	full, ok := natalPayload(res, false).(astro.NatalData)
+	full, ok := natalPayload(res, false, nil).(astro.NatalData)
 	if !ok {
-		t.Fatalf("natalPayload(full) вернул %T", natalPayload(res, false))
+		t.Fatalf("natalPayload(full) вернул %T", natalPayload(res, false, nil))
 	}
 	if full.Patterns.Jones.Type != astro.JonesBucket || full.Patterns.Schema != astro.PatternsSchema {
 		t.Fatalf("natal patterns = %+v", full.Patterns)
 	}
 
-	none, ok := natalPayload(res, true).(natalDataNoHouses)
+	none, ok := natalPayload(res, true, nil).(natalDataNoHouses)
 	if !ok {
-		t.Fatalf("natalPayload(none) вернул %T", natalPayload(res, true))
+		t.Fatalf("natalPayload(none) вернул %T", natalPayload(res, true, nil))
 	}
 	if none.Patterns.Jones.Type != astro.JonesBucket || none.Patterns.Jones.Handle != "Mars" {
 		t.Fatalf("houses=none patterns = %+v", none.Patterns)
 	}
 
 	syn := &astro.AstroResult{Planets: positions, PlanetsB: positions}
-	synNone, ok := synastryPayload(syn, true).(synastryDataNoHouses)
+	synNone, ok := synastryPayload(syn, true, nil).(synastryDataNoHouses)
 	if !ok {
-		t.Fatalf("synastryPayload(none) вернул %T", synastryPayload(syn, true))
+		t.Fatalf("synastryPayload(none) вернул %T", synastryPayload(syn, true, nil))
 	}
 	if synNone.Chart1.Patterns.Jones.Type != astro.JonesBucket || synNone.Chart2.Patterns.Jones.Type != astro.JonesBucket {
 		t.Fatalf("synastry patterns chart1=%+v chart2=%+v", synNone.Chart1.Patterns, synNone.Chart2.Patterns)
