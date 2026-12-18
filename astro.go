@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -150,12 +151,12 @@ var cache = NewMemoryCache()
 // же расчёт с уникальным мусором в query каждый раз промахивается и оседает
 // в кэше до истечения TTL.
 var cacheParams = map[string]map[string]bool{
-	"natal":          setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "planets", "aspects", "house_points", "utc_offset"),
-	"synastry":       setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "planets", "aspects", "house_points", "utc_offset", "utc_offset2"),
-	"period":         setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "planets", "aspects", "utc_offset"),
-	"natal-period":   setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "planets", "aspects", "house_points", "utc_offset", "period_utc_offset"),
+	"natal":          setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "orbs", "house_orbs", "planets", "aspects", "house_points", "utc_offset"),
+	"synastry":       setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "orbs", "house_orbs", "planets", "aspects", "house_points", "utc_offset", "utc_offset2"),
+	"period":         setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
+	"natal-period":   setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "orbs", "planets", "aspects", "house_points", "utc_offset", "period_utc_offset"),
 	"returns":        setOf("city", "date", "time", "hsys", "lat", "lon", "ref_date", "ref_time", "ref_city", "ref_lat", "ref_lon", "utc_offset", "ref_utc_offset"),
-	"calendar":       setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "planets", "aspects", "utc_offset"),
+	"calendar":       setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
 	"translate":      setOf("q", "tl", "sl"),
 	"asc-candidates": setOf("city", "date", "lat", "lon", "utc_offset", "hsys", "step", "place"),
 }
@@ -280,13 +281,21 @@ func parseFilterConfig(q url.Values) astro.FilterConfig {
 		}
 	}
 
-	// 3. Фильтр по типам аспектов (Conjunction,Square,etc.)
+	// 3. Фильтр по типам аспектов. Фронтенд и API передают углы
+	// (0,60,90...), а ApplyFilter сравнивает английские имена (Trine...),
+	// поэтому принимаем оба вида и нормализуем к имени.
 	if aspectsStr := q.Get("aspects"); aspectsStr != "" {
 		cfg.AspectTypes = make(map[string]bool)
 		for _, a := range strings.Split(aspectsStr, ",") {
 			a = strings.TrimSpace(a)
-			if a != "" {
-				cfg.AspectTypes[a] = true
+			if a == "" {
+				continue
+			}
+			cfg.AspectTypes[a] = true
+			if v, err := strconv.ParseFloat(a, 64); err == nil {
+				if name := astro.AspectNameForAngle(v); name != "" {
+					cfg.AspectTypes[name] = true
+				}
 			}
 		}
 	}
@@ -633,6 +642,11 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	orbs, houseOrbs, orbErr := parseOrbParams(q)
+	if orbErr != nil {
+		writeJSONError(w, http.StatusBadRequest, orbErr.Error())
+		return
+	}
 	// Ручное смещение UTC вместо пояса города (необязательный параметр).
 	utcOffset, offErr := optionalUTCOffset(q, "utc_offset")
 	if offErr != nil {
@@ -688,7 +702,8 @@ func handleNatal(w http.ResponseWriter, r *http.Request) {
 	calc := astro.NewCalculator(ephePath)
 	defer calc.Close()
 
-	res, err := calc.ComputeNatal(r.Context(), utcTime, gd.Latitude, gd.Longitude, hsys, housePoints...)
+	res, err := calc.ComputeNatalWithOpts(r.Context(), utcTime, gd.Latitude, gd.Longitude, hsys, housePoints,
+		astro.AspectOptions{Orbs: orbs, HouseOrbs: houseOrbs})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Calculation error: %v", err))
 		return
@@ -770,6 +785,11 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	orbs, houseOrbs, orbErr := parseOrbParams(q)
+	if orbErr != nil {
+		writeJSONError(w, http.StatusBadRequest, orbErr.Error())
+		return
+	}
 	// Ручное смещение UTC: у каждой карты своё (для второй — utc_offset2,
 	// иначе общее utc_offset).
 	utcOffset, offErr := optionalUTCOffset(q, "utc_offset")
@@ -840,7 +860,8 @@ func handleSynastry(w http.ResponseWriter, r *http.Request) {
 	calc := astro.NewCalculator(ephePath)
 	defer calc.Close()
 
-	res, err := calc.ComputeSynastry(r.Context(), utcTime1, utcTime2, gd1.Latitude, gd1.Longitude, hsys, housePoints...)
+	res, err := calc.ComputeSynastryWithOpts(r.Context(), utcTime1, utcTime2, gd1.Latitude, gd1.Longitude, hsys, housePoints,
+		astro.AspectOptions{Orbs: orbs, HouseOrbs: houseOrbs})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Calculation error: %v", err))
 		return
@@ -1176,6 +1197,11 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	orbs, _, orbErr := parseOrbParams(q)
+	if orbErr != nil {
+		writeJSONError(w, http.StatusBadRequest, orbErr.Error())
+		return
+	}
 	// Ручное смещение UTC: utc_offset — момент рождения (пояс карты),
 	// period_utc_offset — окно транзитов (если не задано, окно идёт по
 	// utc_offset, а без обоих — по поясу города, как раньше).
@@ -1282,9 +1308,19 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 
 	// --- Орб и углы аспектов ---
 	maxOrb := 1.0
+	maxOrbSet := false
 	if mo := q.Get("max_orb"); mo != "" {
 		if v, e := strconv.ParseFloat(mo, 64); e == nil {
 			maxOrb = v
+			maxOrbSet = true
+		}
+	}
+	// Явный max_orb — верхний потолок и для карты orbs (ручной «орб ≤»).
+	if maxOrbSet {
+		for a, v := range orbs {
+			if v > maxOrb {
+				orbs[a] = maxOrb
+			}
 		}
 	}
 	angles := astro.MajorAspectAngles
@@ -1305,8 +1341,8 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 	calc := astro.NewCalculator(ephePath)
 	defer calc.Close()
 
-	res, err := calc.ComputeNatalPeriod(r.Context(), utcTime, gd.Latitude, gd.Longitude, hsys,
-		startUTC, endUTC, step, transitIDs, maxOrb, angles, housePoints, loc)
+	res, err := calc.ComputeNatalPeriodWithOrbs(r.Context(), utcTime, gd.Latitude, gd.Longitude, hsys,
+		startUTC, endUTC, step, transitIDs, maxOrb, angles, orbs, housePoints, loc)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Calculation error: %v", err))
 		return
@@ -1616,9 +1652,88 @@ func parseAngleList(s string) []float64 {
 		}
 		if v, e := strconv.ParseFloat(part, 64); e == nil {
 			out = append(out, v)
+			continue
+		}
+		// Имя аспекта (Conjunction, Sextile…) — ищем угол в словаре бэкенда.
+		for raw, name := range astro.AspectDict {
+			if strings.EqualFold(name, part) {
+				if v, e := strconv.ParseFloat(raw, 64); e == nil {
+					out = append(out, v)
+				}
+				break
+			}
 		}
 	}
 	return out
+}
+
+// parseOrbMap разбирает параметр orbs=0:6,60:4,90:5 — орбисы по углам
+// аспектов (градусы). Пустая строка — nil (действуют обычные орбисы);
+// мусор, неизвестный угол или орб вне 0..15 — ошибка 400.
+func parseOrbMap(raw string) (map[float64]float64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	out := make(map[float64]float64, 10)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		kv := strings.SplitN(part, ":", 2)
+		if len(kv) != 2 {
+			return nil, fmt.Errorf("parameter 'orbs' expects angle:orb pairs (got %q)", part)
+		}
+		angle, err := strconv.ParseFloat(strings.TrimSpace(kv[0]), 64)
+		if err != nil || !allowedOrbAngles[angle] {
+			return nil, fmt.Errorf("parameter 'orbs' has unsupported aspect angle %q", kv[0])
+		}
+		orb, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64)
+		if err != nil || math.IsNaN(orb) || math.IsInf(orb, 0) || orb < 0 || orb > 15 {
+			return nil, fmt.Errorf("parameter 'orbs' orb for angle %v must be 0..15 (got %q)", angle, kv[1])
+		}
+		out[angle] = orb
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// orbsAreCalendarDefault — можно ли брать готовое годовое хранилище календаря:
+// событие exA в нём — точное пересечение угла, поэтому стандартные мажорные
+// орбисы дают тот же набор; минорные/нестандартные орбисы считаем на месте.
+func orbsAreCalendarDefault(orbs map[float64]float64) bool {
+	if len(orbs) == 0 {
+		return true
+	}
+	defaults := map[float64]float64{0: 6, 60: 4, 90: 5, 120: 6, 180: 4}
+	if len(orbs) != len(defaults) {
+		return false
+	}
+	for a, d := range defaults {
+		if math.Abs(orbs[a]-d) > 1e-9 {
+			return false
+		}
+	}
+	return true
+}
+
+var allowedOrbAngles = map[float64]bool{
+	0: true, 30: true, 45: true, 60: true, 72: true,
+	90: true, 120: true, 135: true, 150: true, 180: true,
+}
+
+// parseOrbParams разбирает orbs и house_orbs из запроса.
+func parseOrbParams(q url.Values) (orbs, houseOrbs map[float64]float64, err error) {
+	if orbs, err = parseOrbMap(q.Get("orbs")); err != nil {
+		return nil, nil, err
+	}
+	if houseOrbs, err = parseOrbMap(q.Get("house_orbs")); err != nil {
+		return nil, nil, err
+	}
+	return orbs, houseOrbs, nil
 }
 
 // parseHousePoints разбирает параметр house_points=1,10 — номера начал домов,
@@ -1702,6 +1817,11 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 	utcOffset, offErr := optionalUTCOffset(q, "utc_offset")
 	if offErr != nil {
 		writeJSONError(w, http.StatusBadRequest, offErr.Error())
+		return
+	}
+	orbs, _, orbErr := parseOrbParams(q)
+	if orbErr != nil {
+		writeJSONError(w, http.StatusBadRequest, orbErr.Error())
 		return
 	}
 
@@ -1790,12 +1910,14 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 		from, to = tStart.UTC(), tEnd.UTC()
 		years = yearsBetween(from, to)
 	}
-	if events, err := calendarEventsForRange(years, from, to); err == nil {
-		formatCalendarEvents(events, loc)
-		res := &astro.AstroResult{Events: events}
-		res.ApplyFilter(parseFilterConfig(q))
-		writeCalendarResponse(w, cacheKey, res.Events, gd, tStart, ascSign, utcOffset)
-		return
+	if orbsAreCalendarDefault(orbs) {
+		if events, err := calendarEventsForRange(years, from, to); err == nil {
+			formatCalendarEvents(events, loc)
+			res := &astro.AstroResult{Events: events}
+			res.ApplyFilter(parseFilterConfig(q))
+			writeCalendarResponse(w, cacheKey, res.Events, gd, tStart, ascSign, utcOffset)
+			return
+		}
 	}
 
 	// 2. Fallback: год ещё не в хранилище (или файл устарел) — считаем на месте.
@@ -1809,7 +1931,7 @@ func handleCalendar(w http.ResponseWriter, r *http.Request) {
 	calc := astro.NewCalculator(ephePath)
 	defer calc.Close()
 
-	res, err := calc.ComputeCalendar(r.Context(), calcStart, calcEnd, loc)
+	res, err := calc.ComputeCalendarWithOrbs(r.Context(), calcStart, calcEnd, loc, orbs)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Calculation error: %v", err))
 		return

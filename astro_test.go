@@ -652,3 +652,53 @@ func TestNatalPatternsPayloads(t *testing.T) {
 		t.Fatalf("в JSON нет patterns: %s", b)
 	}
 }
+
+func TestParseOrbMap(t *testing.T) {
+	got, err := parseOrbMap("0:6, 45:2.5,90:8")
+	if err != nil {
+		t.Fatalf("неожиданная ошибка: %v", err)
+	}
+	if len(got) != 3 || got[0] != 6 || got[45] != 2.5 || got[90] != 8 {
+		t.Fatalf("разобрано неверно: %#v", got)
+	}
+	for _, bad := range []string{"0", "0:6,abc:1", "33:3", "90:20", "90:-1", "5:6"} {
+		if _, err := parseOrbMap(bad); err == nil {
+			t.Errorf("orbs=%q: ожидалась ошибка", bad)
+		}
+	}
+	if got, err := parseOrbMap(""); err != nil || got != nil {
+		t.Errorf("пустой orbs: %#v, %v", got, err)
+	}
+}
+
+func TestParseFilterConfigAspectAngles(t *testing.T) {
+	q := url.Values{}
+	q.Set("aspects", "0,45,90")
+	f := parseFilterConfig(q)
+	for _, name := range []string{"Conjunction", "Semisquare", "Square", "0", "45", "90"} {
+		if !f.AspectTypes[name] {
+			t.Errorf("AspectTypes не содержит %q: %#v", name, f.AspectTypes)
+		}
+	}
+	if f.AspectTypes["Trine"] {
+		t.Errorf("Trine не должен попадать при aspects=0,45,90")
+	}
+}
+
+func TestOrbsAreCalendarDefault(t *testing.T) {
+	if !orbsAreCalendarDefault(nil) {
+		t.Fatal("пустые orbs должны использовать хранилище")
+	}
+	if !orbsAreCalendarDefault(map[float64]float64{0: 6, 60: 4, 90: 5, 120: 6, 180: 4}) {
+		t.Fatal("стандартные мажорные орбисы должны использовать хранилище")
+	}
+	if orbsAreCalendarDefault(map[float64]float64{0: 6, 90: 5}) {
+		t.Fatal("подмножество орбисов должно считаться на месте (в хранилище все 5 аспектов)")
+	}
+	if orbsAreCalendarDefault(map[float64]float64{0: 6, 45: 2}) {
+		t.Fatal("минорный аспект должен считаться на месте")
+	}
+	if orbsAreCalendarDefault(map[float64]float64{90: 8}) {
+		t.Fatal("нестандартный орб должен считаться на месте")
+	}
+}
