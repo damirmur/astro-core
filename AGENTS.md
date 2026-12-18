@@ -24,6 +24,15 @@ site-cloud на `/api/defaults?calc_token=1`, TTL 15 мин, привязка к
 через `apiGuard`, а не напрямую. `apiGuard` ставит `X-Accel-Expires: 0`, чтобы
 nginx не кэшировал расчётный ответ и не обходил проверку через `proxy_cache`.
 
+## Орбисы и минорные аспекты (18.12.2026)
+
+`/api/v1/natal|synastry|natal-period|calendar` принимают `orbs=angle:orb,...`
+(и `house_orbs` для куспидов) — орбисы по каждому аспекту, включая минорные
+30/45/72/135/150. `max_orb` остаётся фильтром/фолбэком; `parseOrbParams` валидирует
+углы и диапазон 0..15, параметры входят в `cacheParams`. Обработчики вызывают
+`ComputeNatalWithOpts` / `ComputeSynastryWithOpts` / `ComputeNatalPeriodWithOrbs` /
+`ComputeCalendarWithOrbs`.
+
 ## Сборка, проверка, деплой
 
 ```bash
