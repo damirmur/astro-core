@@ -15,6 +15,37 @@ import (
 	"github.com/damirmur/swisseph_build/pkg/astro"
 )
 
+// Запасные Go-константы daily-промптов должны совпадать с файлами сайта:
+// основной источник — prompts/daily*.txt, иначе фолбэк незаметно устареет.
+func TestDailyDefaultPromptsMatchSiteFiles(t *testing.T) {
+	files := map[string]string{
+		"daily.txt":    dailyDefaultPrompt,
+		"daily_en.txt": dailyDefaultPromptEn,
+	}
+	for name, def := range files {
+		var data []byte
+		var err error
+		for _, p := range []string{
+			filepath.Join("prompts", name),
+			filepath.Join("..", "..", "astro3d.ru", "prompts", name),
+			filepath.Join("..", "astro3d.ru", "prompts", name),
+		} {
+			if b, e := os.ReadFile(p); e == nil {
+				data, err = b, nil
+				break
+			} else {
+				err = e
+			}
+		}
+		if err != nil {
+			t.Skipf("нет %s рядом с репозиторием: %v", name, err)
+		}
+		if strings.TrimSpace(def) != strings.TrimSpace(string(data)) {
+			t.Errorf("Go-фолбэк %s расходится с файлом сайта prompts/%s — синхронизируйте", name, name)
+		}
+	}
+}
+
 func TestParseTimeOfDayAndParams(t *testing.T) {
 	cases := []struct {
 		in   string

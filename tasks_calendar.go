@@ -1112,6 +1112,9 @@ func dailyLegend() string {
 	return b.String()
 }
 
+// dailyDefaultPromptEn — запасной текст, если нет prompts/daily_en.txt (основной
+// источник — файл prompts/daily_en.txt, синхронизирован с ним; см.
+// docs/agents/prompts.md). Плейсхолдеры те же, что у RU-промпта.
 const dailyDefaultPromptEn = `You are an astrologer. Give a brief interpretation of the day's astrological events for {{DATE}} ({{ZONE}} time) for a general audience, in English.
 Code legend (use ONLY these English names, do not invent mappings):
 {{LEGEND}}
@@ -1119,7 +1122,7 @@ Day events (compact JSON, d — date/time, t — event type, p — planet codes,
 {{EVENTS}}
 Context from the previous day (local time; may be empty):
 {{CONTEXT}}
-Requirements: 500–800 characters, 2–3 paragraphs, calm tone, no medical or financial advice. If the context contains an active void-of-course Moon, say when it ends. End with a one-line takeaway of the day.`
+Requirements: 500–800 characters, 2–3 paragraphs of continuous text. Write in plain text without markdown: no headings, no #, *, -, lists. Do not repeat the date as a heading — start directly with the morning description. Describe the day in order (morning, afternoon, evening) using only the listed events, do not invent anything. If the context contains an active void-of-course Moon, say when it ends. Write in a single pass, do not restart the text. Calm tone, no medical or financial advice. Start the last sentence with "Takeaway:".`
 
 func dailyPromptEn(p map[string]any, date string, events, context []astro.CompactEvent, loc *time.Location) string {
 	tmpl := dailyDefaultPromptEn
