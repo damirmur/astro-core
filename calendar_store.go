@@ -280,12 +280,15 @@ func warmCalendarYearInBackground(year int) {
 // следующий год. Если слот занят, повторяем через 10 минут.
 func startCalendarStore() {
 	go func() {
+		indexErr := ""
 		if err := updateCalendarIndex(); err != nil {
 			log.Printf("calendar store: index: %v", err)
+			indexErr = fmt.Sprintf("индекс: %v", err)
 		}
 		for {
 			now := time.Now()
 			busy := false
+			errMsg := indexErr
 			for _, year := range []int{now.Year(), now.Year() + 1} {
 				err := ensureCalendarYear(context.Background(), year)
 				switch {
@@ -294,8 +297,19 @@ func startCalendarStore() {
 					busy = true
 				default:
 					log.Printf("calendar store: %d: %v", year, err)
+					if errMsg == "" {
+						errMsg = fmt.Sprintf("%d: %v", year, err)
+					}
 				}
 			}
+			msg := "календарь обновлён"
+			switch {
+			case errMsg != "":
+				msg = errMsg
+			case busy:
+				msg = "расчётник занят, повтор через 10 мин"
+			}
+			timerReport("calendar_store", errMsg == "", msg)
 			if busy {
 				time.Sleep(10 * time.Minute)
 			} else {

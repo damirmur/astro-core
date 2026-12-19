@@ -140,6 +140,7 @@ func (c *MemoryCache) startCleanupTimer() {
 			}
 		}
 		c.mu.Unlock()
+		timerReport("astro_cache_cleanup", true, "просроченные записи удалены")
 	}
 }
 
