@@ -16,6 +16,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,12 +30,25 @@ func dailyKey() string {
 	return strings.TrimSpace(os.Getenv("DAILY_LLM_API_KEY"))
 }
 
-// siteCloudURL — адрес site-cloud для внутреннего эндпоинта настроек.
+// siteCloudURL — адрес site-cloud для внутренних эндпоинтов (настройки LLM,
+// отчёты таймеров). SITE_CLOUD_URL важнее; без него порт соседа на стенде —
+// ASTRO_PORT+1 (8084 → 8085, 8184 → 8185, 8284 → 8285).
 func siteCloudURL() string {
 	if u := strings.TrimSpace(os.Getenv("SITE_CLOUD_URL")); u != "" {
 		return strings.TrimRight(u, "/")
 	}
-	return "http://127.0.0.1:8085"
+	port := "8085"
+	raw := strings.TrimSpace(os.Getenv("ASTRO_PORT"))
+	if raw == "" {
+		raw = "8084"
+	}
+	if i := strings.LastIndex(raw, ":"); i >= 0 {
+		raw = raw[i+1:]
+	}
+	if n, err := strconv.Atoi(raw); err == nil && n >= 1000 {
+		port = strconv.Itoa(n + 1)
+	}
+	return "http://127.0.0.1:" + port
 }
 
 // llmURL собирает адрес метода от базового URL. База обязана включать версию

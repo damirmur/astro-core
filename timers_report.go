@@ -10,30 +10,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 )
 
 var timerHTTP = &http.Client{Timeout: 3 * time.Second}
-
-func timerSiteCloudURL() string {
-	if u := strings.TrimSpace(os.Getenv("SITE_CLOUD_URL")); u != "" {
-		return strings.TrimRight(u, "/")
-	}
-	port := "8085"
-	raw := strings.TrimSpace(os.Getenv("ASTRO_PORT"))
-	if raw == "" {
-		raw = "8084"
-	}
-	if i := strings.LastIndex(raw, ":"); i >= 0 {
-		raw = raw[i+1:]
-	}
-	if n, err := strconv.Atoi(raw); err == nil && n >= 1000 {
-		port = strconv.Itoa(n + 1)
-	}
-	return "http://127.0.0.1:" + port
-}
 
 func timerReport(id string, ok bool, message string) {
 	key := strings.TrimSpace(os.Getenv("NOTIFY_KEY"))
@@ -49,7 +30,7 @@ func timerReport(id string, ok bool, message string) {
 		return
 	}
 	go func() {
-		req, err := http.NewRequest(http.MethodPost, timerSiteCloudURL()+"/internal/timers/report", bytes.NewReader(body))
+		req, err := http.NewRequest(http.MethodPost, siteCloudURL()+"/internal/timers/report", bytes.NewReader(body))
 		if err != nil {
 			return
 		}
