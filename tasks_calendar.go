@@ -283,8 +283,9 @@ func implementDailyDay(dd *dailyDay, date string, events, all []astro.CompactEve
 // processDailyCalendar — московский daily.json: окно [вчера, +3], prune,
 // добор недостающих дней и ИИ-интерпретации. Мультизонные файлы пишет
 // processDailyZones (когда в params включено timezones=whole).
-func processDailyCalendar(t fileTask, now time.Time) {
+func processDailyCalendar(t fileTask, now time.Time) error {
 	p := t.Params
+	var retErr error
 	city := dailyStr(p, "city", dailyDefaultCity)
 	outPath := dailyStr(p, "out_file", dailyDefaultOut)
 	past := dailyInt(p, "past_days", dailyPastDays)
@@ -319,6 +320,7 @@ func processDailyCalendar(t fileTask, now time.Time) {
 		all, byDay, err := dailyComputeCalendar(want, msk)
 		if err != nil {
 			log.Printf("Задачи: %s — ошибка календаря: %v", t.ID, err)
+			retErr = fmt.Errorf("календарь: %w", err)
 		} else {
 			for _, d := range work {
 				events := byDay[d]
@@ -333,6 +335,9 @@ func processDailyCalendar(t fileTask, now time.Time) {
 						text, model, err := interpretDay(t, d, events, dd.Context, msk)
 						if err != nil {
 							log.Printf("Задачи: %s — день %s: календарь %d событий, ИИ недоступен: %v", t.ID, d, len(events), err)
+							if retErr == nil {
+								retErr = fmt.Errorf("ИИ %s: %w", d, err)
+							}
 						} else {
 							dd.Interpretation = text
 							dd.Model = model
@@ -343,6 +348,9 @@ func processDailyCalendar(t fileTask, now time.Time) {
 						textEn, modelEn, err := interpretDayEn(t, d, events, dd.Context, msk)
 						if err != nil {
 							log.Printf("Задачи: %s — день %s: EN-интерпретация недоступна: %v", t.ID, d, err)
+							if retErr == nil {
+								retErr = fmt.Errorf("EN-интерпретация %s: %w", d, err)
+							}
 						} else {
 							dd.InterpretationEN = textEn
 							log.Printf("Задачи: %s — день %s: EN-интерпретация %s", t.ID, d, modelEn)
@@ -373,6 +381,7 @@ func processDailyCalendar(t fileTask, now time.Time) {
 	} else {
 		pruneDailyZoneFiles(outPath, now, past, future)
 	}
+	return retErr
 }
 
 // ─── Мультизонные файлы ─────────────────────────────────────────────────────
@@ -1245,11 +1254,18 @@ func runCalendarOnce() {
 		if !os.IsNotExist(err) {
 			log.Printf("astro: ошибка чтения %s: %v", tasksFileName, err)
 		}
+		msg := err.Error()
+		if os.IsNotExist(err) {
+			msg = "tasks.json не найден"
+		}
+		timerReport("daily_calendar", false, msg)
 		return
 	}
 	now := time.Now()
 	st := loadTaskState()
 	changed := false
+	processed := 0
+	var lastErr error
 	for _, t := range tf.Tasks {
 		if !t.Enabled || t.Type != "daily_calendar" {
 			continue
@@ -1259,13 +1275,25 @@ func runCalendarOnce() {
 				continue
 			}
 		}
-		processDailyCalendar(t, now)
+		if err := processDailyCalendar(t, now); err != nil {
+			lastErr = err
+		}
+		processed++
 		st[t.ID] = now.UTC().Format(time.RFC3339)
 		changed = true
 	}
 	if changed {
 		saveTaskState(st)
 	}
+	if processed == 0 {
+		timerReport("daily_calendar", true, "задач к выполнению нет")
+		return
+	}
+	if lastErr != nil {
+		timerReport("daily_calendar", false, lastErr.Error())
+		return
+	}
+	timerReport("daily_calendar", true, fmt.Sprintf("выполнено задач: %d", processed))
 }
 
 // ─── Прямой вызов LLM для ежедневного прогноза (llm_direct.go) ───────────────
