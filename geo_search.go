@@ -13,6 +13,7 @@ package main
 // кэшируем в памяти, чтобы подтверждение и повторный поиск не били по лимиту.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -23,24 +24,58 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/damirmur/swisseph_build/pkg/interactive"
 )
 
 var (
 	geoNominatimBase = "https://nominatim.openstreetmap.org"
 	geoUserAgent     = "astro3d.ru geo confirm (support@astro3d.ru)"
-	geoHTTP          = &http.Client{Timeout: 8 * time.Second}
+	geoHTTP          = &http.Client{Timeout: 4 * time.Second}
 
 	geoRateMu   sync.Mutex
 	geoRateLast time.Time
 	geoCacheMu  sync.Mutex
 	geoCache    = map[string]geoCacheEntry{}
+
+	// geoLocalSearchFn — локальный поиск по префиксу (GeoNames). Вынесен в
+	// переменную, чтобы тесты могли подменять его без индекса.
+	geoLocalSearchFn = geoLocalFromIndex
+
+	// Короткий circuit breaker: если Nominatim не ответил/упал, 45 секунд
+	// не ждём его снова, а сразу отдаём локальные подсказки.
+	geoNetMu        sync.Mutex
+	geoNetDownUntil time.Time
 )
 
 const (
 	geoCacheTTL     = 24 * time.Hour
 	geoCacheMax     = 500
 	geoNominatimGap = time.Second
+	// Поиск для автодополнения не должен ждать Nominatim дольше ~1.8 с:
+	// пользователь печатает дальше, быстрее показать локальные подсказки.
+	geoSearchTimeout  = 1800 * time.Millisecond
+	geoReverseTimeout = 3500 * time.Millisecond
+	geoNetCooldown    = 45 * time.Second
 )
+
+func geoNetRecentlyDown() bool {
+	geoNetMu.Lock()
+	defer geoNetMu.Unlock()
+	return time.Now().Before(geoNetDownUntil)
+}
+
+func geoNetMarkDown() {
+	geoNetMu.Lock()
+	geoNetDownUntil = time.Now().Add(geoNetCooldown)
+	geoNetMu.Unlock()
+}
+
+func geoNetMarkUp() {
+	geoNetMu.Lock()
+	geoNetDownUntil = time.Time{}
+	geoNetMu.Unlock()
+}
 
 type geoCacheEntry struct {
 	at   time.Time
@@ -93,19 +128,43 @@ func handleGeoSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cands, err := geoNominatimSearch(q, limit)
+	local := geoLocalCandidates(q, limit)
+	var cands []geoCandidate
+	var err error
+	if geoNetRecentlyDown() {
+		err = fmt.Errorf("nominatim cooldown")
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), geoSearchTimeout)
+		cands, err = geoNominatimSearch(ctx, q, limit)
+		cancel()
+	}
 	if err != nil {
-		log.Printf("astro: geo/search %q: %v", q, err)
-		// Сеть недоступна — отдаём хотя бы локальный вариант без региона.
+		// Сеть недоступна/таймаут — отдаём локальные подсказки, если есть.
+		if r.Context().Err() == nil {
+			log.Printf("astro: geo/search %q: %v", q, err)
+			geoNetMarkDown()
+		}
+		if len(local) > 0 {
+			writeGeoJSON(w, map[string]any{"ok": true, "query": q,
+				"candidates": geoCandidatesToMaps(local), "source": "local"})
+			return
+		}
+		// Локального совпадения нет — старое поведение: фолбэк/502.
 		if gd, lerr := localGeoOnly(q); lerr == nil && gd != nil {
 			cands = []geoCandidate{{
 				City: gd.City, Lat: gd.Latitude, Lon: gd.Longitude,
 				Timezone: gd.Timezone, Source: "local",
 			}}
 		} else {
-			// Недоступность апстрима — не «ничего не найдено»: пустой список
-			// заставил бы витрину молча переключиться на фолбэк.
 			writeJSONError(w, http.StatusBadGateway, "Поиск населённых пунктов недоступен")
+			return
+		}
+	} else {
+		geoNetMarkUp()
+		if len(cands) == 0 && len(local) > 0 {
+			// Nominatim не знает префикс, а локальный индекс знает (напр. «Уль»).
+			writeGeoJSON(w, map[string]any{"ok": true, "query": q,
+				"candidates": geoCandidatesToMaps(local), "source": "local"})
 			return
 		}
 	}
@@ -121,6 +180,43 @@ func handleGeoSearch(w http.ResponseWriter, r *http.Request) {
 	items := geoCandidatesToMaps(cands)
 	geoCachePut(key, items)
 	writeGeoJSON(w, map[string]any{"ok": true, "query": q, "candidates": items})
+}
+
+// geoLocalFromIndex — быстрые локальные подсказки из GeoNames по префиксу.
+func geoLocalFromIndex(q string, limit int) []geoCandidate {
+	res := interactive.LocalGeoSearch(q, limit)
+	if len(res) == 0 {
+		return nil
+	}
+	out := make([]geoCandidate, 0, len(res))
+	for _, x := range res {
+		if strings.TrimSpace(x.City) == "" {
+			continue
+		}
+		out = append(out, geoCandidate{
+			City: x.City, Lat: x.Latitude, Lon: x.Longitude,
+			Timezone: x.Timezone, CountryCode: x.Country, Source: "local",
+		})
+	}
+	return out
+}
+
+// geoLocalCandidates — локальные подсказки (подменяемый поиск для тестов).
+func geoLocalCandidates(q string, limit int) []geoCandidate {
+	if geoLocalSearchFn == nil {
+		return nil
+	}
+	res := geoLocalSearchFn(q, limit)
+	if len(res) == 0 {
+		return nil
+	}
+	out := make([]geoCandidate, 0, len(res))
+	for _, x := range res {
+		if strings.TrimSpace(x.City) != "" {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // GET /api/v1/geo/reverse?lat=..&lon=..
@@ -142,7 +238,9 @@ func handleGeoReverse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cand, err := geoNominatimReverse(lat, lon)
+	ctx, cancel := context.WithTimeout(r.Context(), geoReverseTimeout)
+	cand, err := geoNominatimReverse(ctx, lat, lon)
+	cancel()
 	if err != nil {
 		log.Printf("astro: geo/reverse %.4f,%.4f: %v", lat, lon, err)
 		writeJSONError(w, http.StatusBadGateway, "Обратный геокодер недоступен")
@@ -175,8 +273,8 @@ type geoLocalData struct {
 // geoNominatimSearch — поиск с addressdetails и русскими названиями.
 // Ответ Nominatim jsonv2: display_name + address{...}; класса/типа может не быть,
 // поэтому фильтруем по наличию населённого пункта в address.
-func geoNominatimSearch(q string, limit int) ([]geoCandidate, error) {
-	if err := geoNominatimWait(); err != nil {
+func geoNominatimSearch(ctx context.Context, q string, limit int) ([]geoCandidate, error) {
+	if err := geoNominatimWait(ctx); err != nil {
 		return nil, err
 	}
 	u := geoNominatimBase + "/search?" + url.Values{
@@ -194,7 +292,7 @@ func geoNominatimSearch(q string, limit int) ([]geoCandidate, error) {
 		Type        string         `json:"type"`
 		Category    string         `json:"category"`
 	}
-	if err := geoNominatimGet(u, &raw); err != nil {
+	if err := geoNominatimGet(ctx, u, &raw); err != nil {
 		return nil, err
 	}
 	out := make([]geoCandidate, 0, len(raw))
@@ -231,8 +329,8 @@ func geoNominatimSearch(q string, limit int) ([]geoCandidate, error) {
 	return out, nil
 }
 
-func geoNominatimReverse(lat, lon float64) (geoCandidate, error) {
-	if err := geoNominatimWait(); err != nil {
+func geoNominatimReverse(ctx context.Context, lat, lon float64) (geoCandidate, error) {
+	if err := geoNominatimWait(ctx); err != nil {
 		return geoCandidate{}, err
 	}
 	u := geoNominatimBase + "/reverse?" + url.Values{
@@ -249,7 +347,7 @@ func geoNominatimReverse(lat, lon float64) (geoCandidate, error) {
 		DisplayName string         `json:"display_name"`
 		Address     map[string]any `json:"address"`
 	}
-	if err := geoNominatimGet(u, &raw); err != nil {
+	if err := geoNominatimGet(ctx, u, &raw); err != nil {
 		return geoCandidate{}, err
 	}
 	addr := raw.Address
@@ -264,20 +362,36 @@ func geoNominatimReverse(lat, lon float64) (geoCandidate, error) {
 	}, nil
 }
 
-func geoNominatimWait() error {
+func geoNominatimWait(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Бронируем следующий слот 1 req/s, не держа мьютекс во время ожидания:
+	// отменённый запрос (пользователь печатает дальше) выйдет сразу.
 	geoRateMu.Lock()
-	defer geoRateMu.Unlock()
+	now := time.Now()
+	start := now
 	if !geoRateLast.IsZero() {
-		if d := geoNominatimGap - time.Since(geoRateLast); d > 0 {
-			time.Sleep(d)
+		if next := geoRateLast.Add(geoNominatimGap); next.After(start) {
+			start = next
 		}
 	}
-	geoRateLast = time.Now()
-	return nil
+	geoRateLast = start
+	geoRateMu.Unlock()
+	if d := time.Until(start); d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return ctx.Err()
 }
 
-func geoNominatimGet(u string, out any) error {
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+func geoNominatimGet(ctx context.Context, u string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
 	}
