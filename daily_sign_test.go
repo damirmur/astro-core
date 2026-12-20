@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -146,6 +147,71 @@ func TestHandleDailySignValidation(t *testing.T) {
 		handleDailySign(w, req)
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("%s: код %d, ожидался 400", u, w.Code)
+		}
+	}
+}
+
+func TestDailySignPhase(t *testing.T) {
+	cases := []struct {
+		name                  string
+		lon1, lon2, s1, s2, a float64
+		want                  string
+	}{
+		{"сходящийся квадрат", 0, 100, 1, 0, 90, "applying"},
+		{"расходящийся квадрат", 0, 80, 1, 0, 90, "separating"},
+		{"точное соединение", 0, 0, 1, 0, 0, "exact"},
+		{"соединение через 360°", 355, 0, 1, 0, 0, "applying"},
+		{"ретроградное расхождение", 0, 100, -1, 0, 90, "separating"},
+	}
+	for _, c := range cases {
+		if got := dailySignPhase(c.lon1, c.lon2, c.s1, c.s2, c.a); got != c.want {
+			t.Errorf("%s: dailySignPhase = %q, ожидалось %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestDailySignLunarDay(t *testing.T) {
+	loc := testMSK(t)
+	events := []astro.CompactEvent{
+		{Date: "2026-11-03T23:00", Type: "lunD", Sign: intPtr(4)},
+		{Date: "2026-11-04T19:45", Type: "lunD", Sign: intPtr(12)},
+		{Date: "2026-11-05T00:30", Type: "lunD", Sign: intPtr(13)},
+	}
+	if day, q := dailySignLunarDay("2026-11-04", events, loc); day != 12 || q != "II четверть" {
+		t.Fatalf("лунный день на 4 ноября: %d, %q; ожидались 12 и II четверть", day, q)
+	}
+	if day, q := dailySignLunarDay("2026-11-03", events, loc); day != 4 || q != "I четверть" {
+		t.Fatalf("лунный день на 3 ноября: %d, %q; ожидались 4 и I четверть", day, q)
+	}
+}
+
+func TestHandleDailySignMultiDayOffsets(t *testing.T) {
+	t.Setenv("EPHE_PATH", testEphePath(t))
+	for _, off := range []int{-11, 0, 5, 12} {
+		u := "/api/daily/sign?sign=7&date=2026-12-20&offset=" + strconv.Itoa(off) + "&days=3"
+		req := httptest.NewRequest(http.MethodGet, u, nil)
+		w := httptest.NewRecorder()
+		handleDailySign(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: код %d: %s", u, w.Code, w.Body.String())
+		}
+		var out dailySignResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s: JSON: %v", u, err)
+		}
+		if out.TZ != dailySignLoc(off).String() {
+			t.Errorf("%s: TZ %q, ожидалось %q", u, out.TZ, dailySignLoc(off).String())
+		}
+		if len(out.Data) != 3 {
+			t.Fatalf("%s: дней %d, ожидалось 3", u, len(out.Data))
+		}
+		for i, want := range []string{"2026-12-20", "2026-12-21", "2026-12-22"} {
+			if out.Data[i].Date != want {
+				t.Errorf("%s: день %d = %q, ожидалось %q", u, i, out.Data[i].Date, want)
+			}
+			if out.Data[i].Moon.Sign < 0 || out.Data[i].Moon.Sign > 11 {
+				t.Errorf("%s: день %q без знака Луны: %+v", u, want, out.Data[i].Moon)
+			}
 		}
 	}
 }

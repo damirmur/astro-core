@@ -379,12 +379,14 @@ func dailySignSky(want []string, sunSign int, loc *time.Location, eventsByDay ma
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	calc := astro.NewCalculator(GetEphePath())
-	defer calc.Close()
 	var res *astro.AstroResult
 	func() {
+		// Мьютекс держим и вокруг NewCalculator/Close: swe_set_ephe_path и
+		// swe_close меняют глобальное состояние Swiss Ephemeris.
 		dailyCalcMu.Lock()
 		defer dailyCalcMu.Unlock()
+		calc := astro.NewCalculator(GetEphePath())
+		defer calc.Close()
 		res, err = calc.ComputePeriod(ctx, first.UTC(), last.UTC(), 24, astro.FlagSwissEph|astro.FlagSpeed)
 	}()
 	if err != nil {
@@ -466,7 +468,11 @@ func dailySignDaySummary(day dailySignDay) []string {
 		if ev.Type != "exA" {
 			continue
 		}
-		line := ev.At[11:16] + " " + strings.Join(ev.Names, " ") + " " + ev.AspectName
+		hhmm := ""
+		if len(ev.At) >= 16 {
+			hhmm = ev.At[11:16] + " "
+		}
+		line := hhmm + strings.Join(ev.Names, " ") + " " + ev.AspectName
 		if len(ev.Houses) >= 2 {
 			line += fmt.Sprintf(" — %d-й и %d-й солнечные дома", ev.Houses[0], ev.Houses[1])
 		}
@@ -512,7 +518,7 @@ func buildDailySignDay(date string, sunSign int, moonSign int, events, all []ast
 	day := dailySignDay{
 		Date:       date,
 		Weekday:    dailyWeekdaysRu[int(mustDateWeekday(date, loc))],
-		TZ:         dailyTextZoneLabel(loc, false),
+		TZ:         loc.String(),
 		UTCOffset:  dailyUTCOffset(date, loc),
 		Moon:       dailySignMoon{Sign: moonSign},
 		Exact:      []dailySignEvent{},
@@ -635,7 +641,7 @@ func handleDailySign(w http.ResponseWriter, r *http.Request) {
 		SignName: astro.GetSignRu(sign),
 		Days:     days,
 		Start:    date,
-		TZ:       dailyTextZoneLabel(loc, false),
+		TZ:       loc.String(),
 		Data:     data,
 	})
 }

@@ -248,12 +248,14 @@ func dailyComputeCalendar(want []string, loc *time.Location) ([]astro.CompactEve
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), dailyCalcTimeout)
 	defer cancel()
-	calc := astro.NewCalculator(GetEphePath())
-	defer calc.Close()
 	var res *astro.AstroResult
 	func() {
+		// Мьютекс держим и вокруг NewCalculator/Close: swe_set_ephe_path и
+		// swe_close меняют глобальное состояние Swiss Ephemeris.
 		dailyCalcMu.Lock()
 		defer dailyCalcMu.Unlock()
+		calc := astro.NewCalculator(GetEphePath())
+		defer calc.Close()
 		res, err = calc.ComputeCalendar(ctx, lo.Add(-72*time.Hour).UTC(), hi.Add(24*time.Hour).UTC(), loc)
 	}()
 	if err != nil {

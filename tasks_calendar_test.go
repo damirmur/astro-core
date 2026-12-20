@@ -144,7 +144,7 @@ func TestDailyContextForCarryover(t *testing.T) {
 		// Станция и смена знака вчера вечером — фон утра.
 		{Date: "2026-11-03T19:05", Type: "chS", Planets: []string{"1"}, Sign: intPtr(10)},
 		{Date: "2026-11-03T21:00", Type: "r", Planets: []string{"2"}, Retro: intPtr(1)},
-		// Дневная станция вчера — в контекст не входит.
+		// Дневная станция вчера — тоже входит: хвост предыдущих 24 часов.
 		{Date: "2026-11-03T10:00", Type: "r", Planets: []string{"5"}, Retro: intPtr(0)},
 		// Сегодняшнее событие — не контекст.
 		{Date: "2026-11-04T09:00", Type: "chS", Planets: []string{"2"}, Sign: intPtr(7)},
