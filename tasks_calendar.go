@@ -1,7 +1,7 @@
 package main
 
 // tasks_calendar.go — задача daily_calendar из tasks.go монолита (фаза 5).
-// Пишет html/data/daily.json (окно [вчера,+3], Москва). LLM — через llm-1c.
+// Пишет html/data/daily.json (окно [вчера,+7], Москва). LLM — напрямую у поставщика.
 // Раннер стартует из main (startTaskRunner).
 
 import (
@@ -31,7 +31,7 @@ const (
 	dailyDefaultCity  = "Moscow"
 	dailyDefaultTZ    = "Europe/Moscow"
 	dailyPastDays     = 1
-	dailyFutureDays   = 3
+	dailyFutureDays   = 7
 	dailyLLMTimeout   = 180 * time.Second
 	dailyCalcTimeout  = 5 * time.Minute
 	tasksRunnerEnvRun = "RUN_TASKS_ONCE"
@@ -248,12 +248,14 @@ func dailyComputeCalendar(want []string, loc *time.Location) ([]astro.CompactEve
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), dailyCalcTimeout)
 	defer cancel()
-	calc := astro.NewCalculator(GetEphePath())
-	defer calc.Close()
 	var res *astro.AstroResult
 	func() {
+		// Мьютекс держим и вокруг NewCalculator/Close: swe_set_ephe_path и
+		// swe_close меняют глобальное состояние Swiss Ephemeris.
 		dailyCalcMu.Lock()
 		defer dailyCalcMu.Unlock()
+		calc := astro.NewCalculator(GetEphePath())
+		defer calc.Close()
 		res, err = calc.ComputeCalendar(ctx, lo.Add(-72*time.Hour).UTC(), hi.Add(24*time.Hour).UTC(), loc)
 	}()
 	if err != nil {
@@ -280,7 +282,7 @@ func implementDailyDay(dd *dailyDay, date string, events, all []astro.CompactEve
 	dd.TextEN = dailyTextWithContext(date, events, dd.Context, loc, true)
 }
 
-// processDailyCalendar — московский daily.json: окно [вчера, +3], prune,
+// processDailyCalendar — московский daily.json: окно [вчера, +7], prune,
 // добор недостающих дней и ИИ-интерпретации. Мультизонные файлы пишет
 // processDailyZones (когда в params включено timezones=whole).
 func processDailyCalendar(t fileTask, now time.Time) error {
@@ -463,9 +465,9 @@ func groupEventsByDay(events []astro.CompactEvent, loc *time.Location) map[strin
 	return out
 }
 
-// dailyContextFor — события прошлого дня, влияющие на утро:
+// dailyContextFor — хвост предыдущих 24 часов, влияющий на день:
 //   - Луна без курса, начавшаяся раньше и действующая на начало дня;
-//   - станции и смены знака вчера после 18:00 (фон вечера и утра);
+//   - станции и смены знака за предыдущие сутки (фон вечера и утра);
 //   - последний лунный день, если сегодня своего lunD ещё нет.
 func dailyContextFor(day string, events []astro.CompactEvent, loc *time.Location) []astro.CompactEvent {
 	dayStart, err := time.ParseInLocation("2006-01-02 15:04", day+" 00:00", loc)
@@ -473,7 +475,7 @@ func dailyContextFor(day string, events []astro.CompactEvent, loc *time.Location
 		return nil
 	}
 	dayEnd := dayStart.Add(24 * time.Hour)
-	prevEvening := dayStart.AddDate(0, 0, -1).Add(18 * time.Hour)
+	prevStart := dayStart.AddDate(0, 0, -1)
 	var out []astro.CompactEvent
 	var lastLunar *astro.CompactEvent
 	hasLunarToday := false
@@ -504,7 +506,7 @@ func dailyContextFor(day string, events []astro.CompactEvent, loc *time.Location
 			if err != nil {
 				continue
 			}
-			if !t.Before(prevEvening) && t.Before(dayStart) {
+			if !t.Before(prevStart) && t.Before(dayStart) {
 				out = append(out, e)
 			}
 		case "lunD":
