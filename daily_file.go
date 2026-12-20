@@ -80,6 +80,12 @@ func handleDailyFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// ?sign=… — знаковый прогноз дня (см. daily_sign.go); публичный путь
+	// через уже проксируемый /api/daily, без отдельного location в nginx.
+	if strings.TrimSpace(r.URL.Query().Get("sign")) != "" {
+		handleDailySign(w, r)
+		return
+	}
 	// ?offset=… — ленивая генерация дня пояса (см. daily_zone_api.go).
 	if strings.TrimSpace(r.URL.Query().Get("offset")) != "" {
 		handleDailyZone(w, r)

@@ -11,7 +11,8 @@
 |---|---|
 | `GET /api/v1/natal`, `synastry`, `period`, `period-series`, `natal-period`, `returns`, `calendar` | `astro.go` |
 | `GET /api/v1/geo?city=` → `{ok, city, timezone, lat, lon}` | `geo.go` |
-| `GET /api/daily` (отдаёт `html/data/daily.json`) | `daily_file.go` |
+| `GET /api/daily` (отдаёт `html/data/daily.json`; `?sign=…` — знаковый прогноз дня) | `daily_file.go` |
+| `GET /api/daily/sign?sign=7&date=…&offset=5&days=1` — whole-sign дома от Солнца, точные и фоновые аспекты | `daily_sign.go` |
 | `GET /api/translate` (прокси Google Translate с кэшем) | `main.go` |
 | `GET /healthz` | `main.go` |
 
@@ -67,21 +68,33 @@ site-cloud по loopback `/internal/llm-settings`; env/params-фолбэков �
 ## Фоновый расчёт прогноза
 
 `tasks_calendar.go`, раннер `startTaskRunner`: задача `daily_calendar` из `tasks.json`
-(читается из `/home/dmyr/app/astro3d.ru`), окно `[вчера, +3 дня]` по Москве, пишет
+(читается из `/home/dmyr/app/astro3d.ru`), окно `[вчера, +7 дней]` по Москве, пишет
 `/home/dmyr/app/astro3d.ru/html/data/daily.json`; стейт — `output_data/tasks_state.json`.
 При `timezones=on_demand` (рекомендуется) зоны −11…+12 (кроме Москвы +3) не греются
 фоном: `GET /api/daily?offset=…&date=…&lang=…` генерирует один день одного пояса
 по требованию, кэширует в `html/data/daily/utc_*.json`, 202 — генерация идёт.
 `timezones=whole` — прежний фоновый прогрев всех зон. Календарь считается один раз
 в UTC и сдвигается в пояс зоны, CGO-расчёт сериализован `dailyCalcMu`.
-`context_prev` добавляет в промпт Луну без курса, начавшуюся раньше, последний лунный
-день (если сегодня своего lunD ещё нет) и вечерние станции/смены знака прошлого дня. ИИ-вызовы идут пулом
+`context_prev` добавляет в промпт хвост предыдущих 24 часов: Луну без курса, начавшуюся
+раньше, последний лунный день (если сегодня своего lunD ещё нет), станции/смены знака
+за весь прошлый день. ИИ-вызовы идут пулом
 (`llm_concurrency`, по умолчанию 4), файл зоны сохраняется сразу после её группы.
 При пустом `content` и `finish_reason=length` — повтор с удвоенным `max_tokens`
 до 12000. Ручной прогон — `RUN_TASKS_ONCE=1`. ИИ — прямой HTTP к поставщику
 (`DAILY_LLM_API_KEY`), модели — только `daily.llm.models` (пусто — общая
 `ai.default.model`) из `bl_site_defaults` через loopback site-cloud; без записи
 в БД — понятная ошибка, без фолбэков.
+
+## Знаковый прогноз дня
+
+`daily_sign.go`: `GET /api/daily/sign?sign=…&date=YYYY-MM-DD&offset=…&days=1` (или
+`/api/daily?sign=…` — без отдельного location в nginx). `sign` — 0–11 или имя знака;
+`offset` — целое −11…+12 (по умолчанию +3); `days` — 1…7. Дома — whole-sign от знака
+Солнца: 1-й дом = весь знак Солнца. Ответ: Луна (знак, солнечный дом, ингрессия, VOC,
+лунный день), точные события дня (`exA`, `chS`, `r`) с солнечными домами и фоновые
+мажорные аспекты между транзитными планетами (без Луны; орбис, фаза, дома) на полдень
+каждого дня. Точный аспект дня не дублируется в фоне. Расчёт фона — `ComputePeriod`
+(шаг 24 ч) под `dailyCalcMu`.
 
 ## Календарь и годовое хранилище
 

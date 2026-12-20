@@ -81,6 +81,18 @@ func TestDailyTransits(t *testing.T) {
 	}
 }
 
+func TestDailyWindowDefaults(t *testing.T) {
+	loc := testMSK(t)
+	now := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	want := dailyWindowDays(now, loc, dailyPastDays, dailyFutureDays)
+	if dailyFutureDays != 7 || len(want) != 9 {
+		t.Fatalf("окно по умолчанию: past=%d future=%d дней=%d (%v)", dailyPastDays, dailyFutureDays, len(want), want)
+	}
+	if want[0] != "2026-12-19" || want[len(want)-1] != "2026-12-27" {
+		t.Fatalf("границы окна: %q…%q", want[0], want[len(want)-1])
+	}
+}
+
 func TestDailyUTCOffset(t *testing.T) {
 	loc := testMSK(t)
 	if got := dailyUTCOffset("2026-11-04", loc); got != 3 {
@@ -138,14 +150,14 @@ func TestDailyContextForCarryover(t *testing.T) {
 		{Date: "2026-11-04T09:00", Type: "chS", Planets: []string{"2"}, Sign: intPtr(7)},
 	}
 	got := dailyContextFor("2026-11-04", events, loc)
-	if len(got) != 3 {
-		t.Fatalf("контекст: %d событий, ожидалось 3: %+v", len(got), got)
+	if len(got) != 4 {
+		t.Fatalf("контекст: %d событий, ожидалось 4: %+v", len(got), got)
 	}
-	if got[0].Type != "chS" || got[0].Date != "2026-11-03T19:05" {
+	if got[0].Type != "r" || got[0].Date != "2026-11-03T10:00" {
 		t.Fatalf("порядок/состав контекста: %+v", got)
 	}
-	if got[2].Type != "noC" || got[2].VoidEnd != "2026-11-04T14:18" {
-		t.Fatalf("noC не попала в контекст: %+v", got[2])
+	if got[3].Type != "noC" || got[3].VoidEnd != "2026-11-04T14:18" {
+		t.Fatalf("noC не попала в контекст: %+v", got[3])
 	}
 }
 

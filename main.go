@@ -41,6 +41,7 @@ func main() {
 	mux.HandleFunc("/api/v1/returns", apiGuard(handleReturns))
 	mux.HandleFunc("/api/v1/calendar", apiGuard(handleCalendar))
 	mux.HandleFunc("/api/daily", apiGuard(handleDailyFile))
+	mux.HandleFunc("/api/daily/sign", apiGuard(handleDailySign))
 	mux.HandleFunc("/api/daily/text", apiGuard(handleDailyText))
 	mux.HandleFunc("/api/translate", apiGuard(handleTranslate))
 	mux.HandleFunc("/api/v1/geo", apiGuard(handleGeo))
