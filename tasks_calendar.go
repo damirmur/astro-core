@@ -1061,7 +1061,7 @@ const dailyDefaultPrompt = `Ты — астролог. Дай краткую и�
 {{EVENTS}}
 Контекст с прошлого дня (местное время; может быть пустым):
 {{CONTEXT}}
-Требования: 700–1000 символов, 2–3 абзаца связного текста. Пиши простым текстом без markdown: без заголовков, без #, *, -, списков. Не повторяй дату в заголовке — начинай сразу с описания утра. Опиши ход дня по порядку (утро, день, вечер) только по событиям из списка, ничего не выдумывай. Если в контексте есть действующая Луна без курса, обязательно скажи, до какого времени она сохраняется. Пиши за один проход, не перезапускай текст заново. Спокойный тон, без медицинских и финансовых рекомендаций. Последнее предложение начни с «Вывод дня:».`
+Требования: 700–1000 символов, 2–3 абзаца связного текста. Пиши только на русском языке: без иероглифов (китайских, японских, корейских), других чужих письменностей и английских фраз; общепринятые обозначения и названия планет/знаков — по-русски. Пиши простым текстом без markdown: без заголовков, без #, *, -, списков. Не повторяй дату в заголовке — начинай сразу с описания утра. Опиши ход дня по порядку (утро, день, вечер) только по событиям из списка, ничего не выдумывай. Если в контексте есть действующая Луна без курса, обязательно скажи, до какого времени она сохраняется. Пиши за один проход, не перезапускай текст заново. Спокойный тон, без медицинских и финансовых рекомендаций. Последнее предложение начни с «Вывод дня:».`
 
 func dailyPrompt(p map[string]any, date string, events, context []astro.CompactEvent, loc *time.Location) string {
 	tmpl := dailyDefaultPrompt
@@ -1124,7 +1124,7 @@ Day events (compact JSON, d — date/time, t — event type, p — planet codes,
 {{EVENTS}}
 Context from the previous day (local time; may be empty):
 {{CONTEXT}}
-Requirements: 500–800 characters, 2–3 paragraphs of continuous text. Write in plain text without markdown: no headings, no #, *, -, lists. Do not repeat the date as a heading — start directly with the morning description. Describe the day in order (morning, afternoon, evening) using only the listed events, do not invent anything. If the context contains an active void-of-course Moon, say when it ends. Write in a single pass, do not restart the text. Calm tone, no medical or financial advice. Start the last sentence with "Takeaway:".`
+Requirements: 500–800 characters, 2–3 paragraphs of continuous text. Write only in English: no Chinese/Japanese/Korean characters, no other non-Latin scripts and no Russian sentences; use the English names from the legend. Write in plain text without markdown: no headings, no #, *, -, lists. Do not repeat the date as a heading — start directly with the morning description. Describe the day in order (morning, afternoon, evening) using only the listed events, do not invent anything. If the context contains an active void-of-course Moon, say when it ends. Write in a single pass, do not restart the text. Calm tone, no medical or financial advice. Start the last sentence with "Takeaway:".`
 
 func dailyPromptEn(p map[string]any, date string, events, context []astro.CompactEvent, loc *time.Location) string {
 	tmpl := dailyDefaultPromptEn
@@ -1204,13 +1204,13 @@ func dailyAspectRu(a string) string {
 }
 
 func interpretDay(t fileTask, date string, events, context []astro.CompactEvent, loc *time.Location) (string, string, error) {
-	return interpretWithPrompt(t.Params, dailyPrompt(t.Params, date, events, context, loc))
+	return interpretWithPromptLang(t.Params, dailyPrompt(t.Params, date, events, context, loc), "ru")
 }
 
 // interpretDayEn — английская интерпретация дня (для interpretation_en).
 // Та же логика выбора моделей, но английский промпт и легенда.
 func interpretDayEn(t fileTask, date string, events, context []astro.CompactEvent, loc *time.Location) (string, string, error) {
-	return interpretWithPrompt(t.Params, dailyPromptEn(t.Params, date, events, context, loc))
+	return interpretWithPromptLang(t.Params, dailyPromptEn(t.Params, date, events, context, loc), "en")
 }
 
 // ─── Раннер daily_calendar (в монолите — runTasksOnce; здесь только календарь) ─
@@ -1390,6 +1390,14 @@ func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmRe
 }
 
 func interpretWithPrompt(p map[string]any, prompt string) (string, string, error) {
+	return interpretWithPromptLang(p, prompt, "ru")
+}
+
+// interpretWithPromptLang — выбор модели с проверкой текста: битый UTF-8,
+// U+FFFD, иероглифы и чужой язык не попадают в daily.json. При отбраковке
+// та же модель получает повтор с усиленным требованием языка, затем берётся
+// следующая модель из цепочки.
+func interpretWithPromptLang(p map[string]any, prompt, lang string) (string, string, error) {
 	maxTokens := dailyInt(p, "max_tokens", 4000)
 	temp := dailyFloat(p, "temperature", 0.7)
 	cands := resolveChatModels()
@@ -1399,27 +1407,45 @@ func interpretWithPrompt(p map[string]any, prompt string) (string, string, error
 	var lastErr error
 	for _, model := range cands {
 		limit := maxTokens
-		for attempt := 0; attempt < 2; attempt++ {
-			reply, err := chatCompleteLLMEx(model, prompt, limit, temp)
+		q := prompt
+		langRetried := false
+		for tries := 0; tries < 4; tries++ {
+			reply, err := chatCompleteLLMEx(model, q, limit, temp)
 			if err != nil {
 				lastErr = err
 				break
 			}
-			if strings.TrimSpace(reply.Text) != "" {
-				return strings.TrimSpace(reply.Text), model, nil
+			text := strings.TrimSpace(reply.Text)
+			if text == "" {
+				lastErr = fmt.Errorf("%s: пустой ответ (finish=%s, reasoning=%d)", model, reply.FinishReason, reply.ReasoningTokens)
+				// Reasoning-модель исчерпала лимит на размышления — повторяем
+				// с удвоенным max_tokens, иначе день останется без текста.
+				if reply.FinishReason != "length" || limit >= dailyLLMMaxTokensCap {
+					break
+				}
+				next := limit * 2
+				if next > dailyLLMMaxTokensCap {
+					next = dailyLLMMaxTokensCap
+				}
+				log.Printf("Задачи: %s: пустой ответ (reasoning=%d), повтор с max_tokens=%d", model, reply.ReasoningTokens, next)
+				limit = next
+				q = prompt
+				continue
 			}
-			lastErr = fmt.Errorf("%s: пустой ответ (finish=%s, reasoning=%d)", model, reply.FinishReason, reply.ReasoningTokens)
-			// Reasoning-модель исчерпала лимит на размышления — повторяем
-			// с удвоенным max_tokens, иначе день останется без текста.
-			if reply.FinishReason != "length" || limit >= dailyLLMMaxTokensCap {
-				break
+			if prob := dailyTextProblem(text, lang); prob != "" {
+				lastErr = fmt.Errorf("%s: текст отбракован: %s", model, prob)
+				log.Printf("Задачи: %s", lastErr)
+				// Один повтор той же модели с усиленным требованием языка,
+				// затем переходим к следующей модели из цепочки.
+				if langRetried {
+					break
+				}
+				langRetried = true
+				limit = maxTokens
+				q = prompt + dailyLangRetryNote(lang, prob)
+				continue
 			}
-			next := limit * 2
-			if next > dailyLLMMaxTokensCap {
-				next = dailyLLMMaxTokensCap
-			}
-			log.Printf("Задачи: %s: пустой ответ (reasoning=%d), повтор с max_tokens=%d", model, reply.ReasoningTokens, next)
-			limit = next
+			return text, model, nil
 		}
 	}
 	if lastErr == nil {
