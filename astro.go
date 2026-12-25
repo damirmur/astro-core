@@ -1100,6 +1100,7 @@ func handlePeriodData(w http.ResponseWriter, r *http.Request, kind string, asSer
 	// Формируем самоописываемый ответ
 	geo := geoFrom(gd, utcOffset)
 	period := astro.ToPeriodData(res)
+	roundPeriodData(&period)
 	schema := astro.PeriodSchema
 	meta := astro.NewPeriodMeta()
 	var payload any = period
@@ -1117,6 +1118,45 @@ func handlePeriodData(w http.ResponseWriter, r *http.Request, kind string, asSer
 	w.Header().Set("X-Cache", "MISS")
 	w.WriteHeader(http.StatusOK)
 	w.Write(jsonBytes)
+}
+
+// roundPeriodData округляет долготы и скорости до 4 знаков (0.0001°):
+// для графиков/аспектов это заведомо точнее пикселя, а JSON периода
+// становится вдвое компактнее (в т.ч. после gzip).
+func roundPeriodData(p *astro.PeriodData) {
+	if p == nil {
+		return
+	}
+	const scale = 10000
+	roundLon := func(v float64) float64 {
+		r := math.Mod(math.Round(v*scale)/scale, 360)
+		if r < 0 {
+			r += 360
+		}
+		if r == 0 || r >= 360 {
+			return 0
+		}
+		return r
+	}
+	roundSpeed := func(v float64) float64 {
+		r := math.Round(v*scale) / scale
+		if r == 0 {
+			return 0
+		}
+		return r
+	}
+	for id, arr := range p.Planets {
+		for i, v := range arr {
+			arr[i] = roundLon(v)
+		}
+		p.Planets[id] = arr
+	}
+	for id, arr := range p.Speed {
+		for i, v := range arr {
+			arr[i] = roundSpeed(v)
+		}
+		p.Speed[id] = arr
+	}
 }
 
 // periodSeriesSchema — огибающая /api/v1/period-series.
