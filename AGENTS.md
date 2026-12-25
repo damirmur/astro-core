@@ -10,7 +10,7 @@
 | Путь | Файл |
 |---|---|
 | `GET /api/v1/natal`, `synastry`, `period`, `period-series`, `natal-period`, `returns`, `calendar` | `astro.go` |
-| `GET /api/v1/geo?city=` → `{ok, city, timezone, lat, lon}` | `geo.go` |
+| `GET /api/v1/geo?city=` → `{ok, city, timezone, lat, lon}`; `?q=`, `?lat=&lon=`, `?tz=1&lat=&lon=&time=` | `geo.go`, `geo_search.go`, `geo_timezone.go` |
 | `GET /api/daily` (отдаёт `html/data/daily.json`; `?sign=…` — знаковый прогноз дня) | `daily_file.go` |
 | `GET /api/daily/sign?sign=7&date=…&offset=5&days=1` — whole-sign дома от Солнца, точные и фоновые аспекты | `daily_sign.go` |
 | `GET /api/translate` (прокси Google Translate с кэшем) | `main.go` |
@@ -53,7 +53,9 @@ CGO: `CGO_CFLAGS=-I/home/dmyr/app/src/swisseph_build/include`,
 ## Env
 
 `ASTRO_PORT`, `EPHE_PATH` (сейчас `/home/dmyr/app/data/ephe`),
-`GEO_INDEX_PATH` (`/home/dmyr/app/data/geo/cities.idx`), `CALENDAR_STORE_DIR`
+`GEO_INDEX_PATH` (`/home/dmyr/app/data/geo/cities.idx`), `TIMEZONEDB_API_KEY`
+(ключ TimeZoneDB для `?tz=1`, только env, не логируется), `TIMEZONEDB_URL`
+(подмена адреса для тестов), `CALENDAR_STORE_DIR`
 (по умолчанию `html/data/calendar`), `DAILY_LLM_API_KEY` (ключ поставщика),
 `NOTIFY_KEY`, `SITE_CLOUD_URL` (по умолчанию `http://127.0.0.1:8085`).
 Модели и URL ежедневного прогноза — только `daily.llm.*` (пусто — общие
@@ -118,6 +120,13 @@ site-cloud по loopback `/internal/llm-settings`; env/params-фолбэков �
 Обновление индекса — таймер `a3d-geo-update.timer` (1-е число, 05:10 МСК), скрипт
 `scripts/update-geo.sh` качает `cities1000`, `admin1CodesASCII`, `countryInfo` и
 `alternateNamesV2` и собирает v2.
+
+`GET /api/v1/geo?tz=1&lat=..&lon=..&time=<unix-секунды>` (`geo_timezone.go`) —
+прокси TimeZoneDB для часового пояса точки с карты (клиент больше не держит
+ключ/не ходит на `api.timezonedb.com`). Ответ — `{timezone, country, tzMin, city}`
+(tzMin в конвенции `getTimezoneOffset`, Москва −180); таймаут 3.5 с, LRU-кэш
+24 ч по координатам/времени/адресу апстрима; `400` — некорректные lat/lon/time,
+`502` — апстрим недоступен или вернул ошибку, `503` — нет `TIMEZONEDB_API_KEY`.
 
 ## Ловушки
 
