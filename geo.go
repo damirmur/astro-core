@@ -13,18 +13,24 @@ import (
 
 // GET /api/v1/geo?city=<город> → {ok, city, timezone, lat, lon}.
 // Без города — 400; город не распознан — 404.
+// Тот же путь обслуживает ?q= (поиск), ?lat=&lon= (обратный геокодер)
+// и ?tz=1&lat=&lon=&time= (часовой пояс точки через TimeZoneDB).
 func handleGeo(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "Метод не поддерживается")
 		return
 	}
 	q := r.URL.Query()
-	// Поиск с регионом/страной и обратный геокодер живут на том же точном
-	// location = /api/v1/geo: отдельные пути /api/v1/geo/search и
-	// /api/v1/geo/reverse перехватил бы regex шлюза llm-1c (нужен root на
-	// nginx). Различаем по параметрам: q= — поиск, lat/lon — reverse.
+	// Поиск с регионом/страной, обратный геокодер и часовой пояс точки
+	// живут на том же точном location = /api/v1/geo: отдельные пути
+	// /api/v1/geo/search, /geo/reverse и /geo/tz перехватил бы regex шлюза
+	// llm-1c (нужен root на nginx). Различаем по параметрам.
 	if strings.TrimSpace(q.Get("q")) != "" {
 		handleGeoSearch(w, r)
+		return
+	}
+	if strings.TrimSpace(q.Get("tz")) != "" {
+		handleGeoTimeZone(w, r)
 		return
 	}
 	if strings.TrimSpace(q.Get("lat")) != "" || strings.TrimSpace(q.Get("lon")) != "" {

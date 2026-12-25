@@ -11,7 +11,7 @@ loopback, наружу отдаёт nginx.
 | Путь | Что отдаёт |
 |---|---|
 | `GET /api/v1/natal`, `synastry`, `period`, `period-series`, `natal-period`, `returns`, `calendar` | расчёты карт и периодов |
-| `GET /api/v1/geo?city=` | `{ok, city, timezone, lat, lon}` |
+| `GET /api/v1/geo?city=` | `{ok, city, timezone, lat, lon}`; `?q=`, `?lat=&lon=`, `?tz=1&lat=&lon=&time=` — поиск/обратный геокодер/пояс точки |
 | `GET /api/daily` | готовый текст дня (`daily.json`); `?offset=&date=&lang=` — ленивая генерация дня пояса с кэшем в `html/data/daily/utc_*.json` |
 | `GET /api/translate` | прокси перевода с кэшем |
 | `GET /healthz` | проверка живости |
@@ -39,6 +39,7 @@ go build -o astro-core .
 Запуск: `ASTRO_PORT=127.0.0.1:8084 EPHE_PATH=/path/to/ephe ./astro-core`.
 
 Переменные окружения: `ASTRO_PORT`, `EPHE_PATH`, `GEO_INDEX_PATH`,
+`TIMEZONEDB_API_KEY` (ключ прокси часовых поясов `?tz=1`, не в репозитории),
 `DAILY_LLM_API_KEY`, `NOTIFY_KEY`, `SITE_CLOUD_URL` (по умолчанию
 `http://127.0.0.1:8085`); модели и URL прогноза — только в `bl_site_defaults`
 (`daily.llm.*`, пусто — общие `ai.default.*`), фолбэков в env/коде нет.
