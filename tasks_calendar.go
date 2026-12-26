@@ -675,7 +675,9 @@ func processDailyZones(t fileTask, now time.Time) {
 	jobsByZone := make([][]zoneJob, len(zones))
 	for i, z := range zones {
 		path := dailyZonePath(outPath, z.off)
+		dailyZoneFileMu.Lock()
 		df, have := dailyLoadAndPrune(path, city, z.want)
+		dailyZoneFileMu.Unlock()
 		files[i], haves[i] = df, have
 		shifted := shiftCompactEvents(allUTC, time.UTC, z.loc)
 		byDay := groupEventsByDay(shifted, z.loc)
@@ -756,12 +758,36 @@ func processDailyZones(t fileTask, now time.Time) {
 			if len(files[i].Days) == 0 {
 				return
 			}
-			files[i].UpdatedAt = now.UTC().Format(time.RFC3339)
-			files[i].City = city
-			files[i].TZ = z.loc.String()
-			files[i].UTCOffset = float64(z.off)
-			saveDailyFile(dailyZonePath(outPath, z.off), files[i])
-			log.Printf("Задачи: %s — зона %s: сохранено дней %d", t.ID, dailyZoneFileName(z.off), len(files[i].Days))
+			// Слияние с тем, что могло появиться на диске, пока шёл расчёт
+			// (ленивая генерация дня из /api/daily?offset=… пишет те же файлы
+			// под dailyZoneFileMu): не теряем свежий день и второй язык.
+			path := dailyZonePath(outPath, z.off)
+			dailyZoneFileMu.Lock()
+			df, diskHave := dailyLoadAndPrune(path, city, z.want)
+			for _, d := range z.want {
+				gen, ok := haves[i][d]
+				if !ok {
+					continue
+				}
+				if cur, exists := diskHave[d]; exists {
+					diskHave[d] = dailyMergeDay(cur, gen)
+				} else {
+					diskHave[d] = gen
+				}
+			}
+			dailyBuildDays(df, diskHave, z.want)
+			if len(df.Days) == 0 {
+				dailyZoneFileMu.Unlock()
+				return
+			}
+			df.UpdatedAt = now.UTC().Format(time.RFC3339)
+			df.City = city
+			df.TZ = z.loc.String()
+			df.UTCOffset = float64(z.off)
+			saveDailyFile(path, df)
+			n := len(df.Days)
+			dailyZoneFileMu.Unlock()
+			log.Printf("Задачи: %s — зона %s: сохранено дней %d", t.ID, dailyZoneFileName(z.off), n)
 		}(i, group)
 	}
 	zoneWG.Wait()

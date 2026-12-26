@@ -265,16 +265,10 @@ func generateDailyZoneDay(off int, date, lang string) error {
 	dailyZoneFileMu.Lock()
 	defer dailyZoneFileMu.Unlock()
 	df := loadDailyFile(path, city)
-	// Пока шёл ИИ, мог сгенерироваться второй язык — сохраняем его.
+	// Пока шёл ИИ, мог сгенерироваться второй язык или более свежий день
+	// фоновой мультизонкой — сливаем по дню, не теряя ни то, ни другое.
 	if cur, ok := dailyZoneFindDay(df, date); ok {
-		if lang == "en" {
-			dd.Interpretation = cur.Interpretation
-			if dd.Model == "" {
-				dd.Model = cur.Model
-			}
-		} else {
-			dd.InterpretationEN = cur.InterpretationEN
-		}
+		dd = dailyMergeDay(cur, dd)
 	}
 	replaced := false
 	for i := range df.Days {
@@ -310,6 +304,59 @@ func generateDailyZoneDay(off int, date, lang string) error {
 	df.UTCOffset = float64(off)
 	saveDailyFile(path, df)
 	return nil
+}
+
+// dailyFetchedAfter — запись gen свежее cur по fetched_at (RFC3339).
+func dailyFetchedAfter(gen, cur string) bool {
+	gen, cur = strings.TrimSpace(gen), strings.TrimSpace(cur)
+	if gen == "" {
+		return false
+	}
+	if cur == "" {
+		return true
+	}
+	tg, eg := time.Parse(time.RFC3339, gen)
+	tc, ec := time.Parse(time.RFC3339, cur)
+	if eg == nil && ec == nil {
+		return tg.After(tc)
+	}
+	return gen > cur
+}
+
+// dailyMergeDay объединяет две записи дня одного пояса: база — более свежая
+// по fetched_at, пустые поля (второй язык, текст, события) добираются из
+// другой. Нужно, чтобы фоновая мультизонка и ленивая генерация по запросу
+// не затирали результаты друг друга.
+func dailyMergeDay(cur, gen dailyDay) dailyDay {
+	base, other := cur, gen
+	if dailyFetchedAfter(gen.FetchedAt, cur.FetchedAt) {
+		base, other = gen, cur
+	}
+	if strings.TrimSpace(base.Interpretation) == "" {
+		base.Interpretation = other.Interpretation
+		if base.Model == "" {
+			base.Model = other.Model
+		}
+	}
+	if strings.TrimSpace(base.InterpretationEN) == "" {
+		base.InterpretationEN = other.InterpretationEN
+	}
+	if strings.TrimSpace(base.Text) == "" {
+		base.Text = other.Text
+	}
+	if strings.TrimSpace(base.TextEN) == "" {
+		base.TextEN = other.TextEN
+	}
+	if len(base.Events) == 0 && len(other.Events) > 0 {
+		base.Events = other.Events
+	}
+	if len(base.Context) == 0 && len(other.Context) > 0 {
+		base.Context = other.Context
+	}
+	if len(base.Transits) == 0 && len(other.Transits) > 0 {
+		base.Transits = other.Transits
+	}
+	return base
 }
 
 // pruneDailyZoneFiles — при выключенной фоновой мультизонке чистит старые дни

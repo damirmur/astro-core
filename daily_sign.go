@@ -8,7 +8,7 @@ package main
 // Натальная карта и чат-наложение — отдельный слой; здесь только поле знака.
 //
 // GET /api/daily/sign?sign=7&date=2026-12-20&offset=5&days=1
-// (то же доступно как /api/daily?sign=7&... — без отдельного location в nginx).
+// (то же доступно как /api/daily?sign=7&... — оба пути под тяжёлым слотом).
 
 import (
 	"context"
@@ -624,6 +624,14 @@ func handleDailySign(w http.ResponseWriter, r *http.Request) {
 	for i := 0; i < days; i++ {
 		want = append(want, first.AddDate(0, 0, i).Format("2006-01-02"))
 	}
+
+	// Календарь на дни — тяжёлый CGO-расчёт: тот же семафор, что у
+	// /api/v1/calendar и /api/daily?sign=…; при занятости — 503 + Retry-After.
+	release, ok := heavy.acquire(w)
+	if !ok {
+		return
+	}
+	defer release()
 
 	all, byDay, err := dailyComputeCalendar(want, loc)
 	if err != nil {
