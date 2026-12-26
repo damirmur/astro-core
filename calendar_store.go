@@ -32,7 +32,8 @@ import (
 	"github.com/damirmur/swisseph_build/pkg/astro"
 )
 
-const calendarStoreVersion = "calendar/v1;se=2.10.03"
+// v2: добавлены солнечные и лунные затмения (eclS/eclL).
+const calendarStoreVersion = "calendar/v2;se=2.10.03"
 
 var errCalendarBusy = errors.New("calendar store: расчёт занят")
 

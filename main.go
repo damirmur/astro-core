@@ -40,6 +40,7 @@ func main() {
 	mux.HandleFunc("/api/v1/natal-period", apiGuard(handleNatalPeriod))
 	mux.HandleFunc("/api/v1/returns", apiGuard(handleReturns))
 	mux.HandleFunc("/api/v1/calendar", apiGuard(handleCalendar))
+	mux.HandleFunc("/api/v1/forecast/personal", apiGuard(handleForecastPersonal))
 	mux.HandleFunc("/api/daily", apiGuard(handleDailyFile))
 	mux.HandleFunc("/api/daily/sign", apiGuard(handleDailySign))
 	mux.HandleFunc("/api/daily/text", apiGuard(handleDailyText))
@@ -51,6 +52,8 @@ func main() {
 	go startTaskRunner()
 	// Годовое хранилище календаря: текущий и следующий год, раз в сутки.
 	go startCalendarStore()
+	// Годовой прогноз: факты + ИИ-тексты для /calendar_annual.html.
+	go startForecastRunner()
 
 	addr := Port
 	if v := os.Getenv("ASTRO_PORT"); v != "" {

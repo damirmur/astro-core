@@ -1,0 +1,98 @@
+package main
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/damirmur/swisseph_build/pkg/astro"
+)
+
+func TestForecastPersonalTextsWithStubs(t *testing.T) {
+	if GetEphePath() == "" {
+		t.Skip("нет каталога эфемерид")
+	}
+	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	ctx := context.Background()
+	if err := forecastEnsureFacts(ctx, calc, 2027, true); err != nil {
+		t.Fatal(err)
+	}
+	natal := time.Date(1990, 6, 15, 11, 30, 0, 0, time.UTC)
+	f, err := forecastComputePersonalFacts(ctx, calc, natal, 55.7558, 37.6173, "P", 2027)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldLLM, oldTr := forecastPersonalLLMCall, forecastPersonalTrFn
+	defer func() { forecastPersonalLLMCall, forecastPersonalTrFn = oldLLM, oldTr }()
+	calls := 0
+	forecastPersonalLLMCall = func(prompt string, facts []ForecastFact, monthly bool) (PersonalTextUnit, string, error) {
+		calls++
+		u := PersonalTextUnit{
+			ForecastTextUnit: ForecastTextUnit{
+				Summary: "Персональный текст прогноза на русском языке без markdown и без выдуманных событий.",
+				Advice:  "Спокойный совет на период.",
+			},
+			ResonanceNote: "Внешние транзиты поддерживают внутренние тенденции.",
+		}
+		if !monthly {
+			u.Spheres = map[string]string{"career": "Карьера и дело опираются на факты."}
+		}
+		if len(facts) > 0 {
+			u.Highlights = []ForecastHighlight{{Date: forecastDateYMD(facts[0].Date), Fact: facts[0].ID, Text: "Событие с опорой на факт."}}
+		}
+		return u, "stub", nil
+	}
+	forecastPersonalTrFn = func(u PersonalTextUnit, from, to string) (PersonalTextUnit, error) {
+		u.Summary = "EN: " + u.Summary
+		return u, nil
+	}
+	ru, err := forecastGeneratePersonalTexts(ctx, f, "ru")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 13 {
+		t.Fatalf("вызовов LLM %d, ожидалось 13", calls)
+	}
+	if !forecastUnitComplete(ru.Year.ForecastTextUnit) || len(ru.Months) != 12 || ru.Year.ResonanceNote == "" {
+		t.Fatalf("неполные личные тексты")
+	}
+	en, err := forecastGeneratePersonalTexts(ctx, f, "en")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if en.Lang != "en" || en.Year.Summary[:4] != "EN: " {
+		t.Fatalf("перевод не сработал: %+v", en.Year)
+	}
+}
+
+func TestForecastPersonalSemanticParse(t *testing.T) {
+	reply := `{"summary":"Текст","highlights":[],"resonance_note":"Заметно","semantic":{"score":83,"support":["Карьера","Обучение"],"conflict":["Дом"],"note":"Прогноз знака поддерживает тему роста."}}`
+	u, ok := forecastParsePersonalUnitDraft(reply, nil)
+	if !ok {
+		t.Fatal("не разобрался JSON")
+	}
+	if u.Semantic == nil || u.Semantic.Score != 83 || u.Semantic.Band != "support" || len(u.Semantic.Support) != 2 || u.Semantic.Note == "" {
+		t.Fatalf("semantic: %+v", u.Semantic)
+	}
+	reply2 := `{"summary":"Текст","semantic":{"score":-5,"support":[],"conflict":[],"note":"нет"}}`
+	u2, ok := forecastParsePersonalUnitDraft(reply2, nil)
+	if !ok || u2.Semantic == nil || u2.Semantic.Score != 0 || u2.Semantic.Band != "conflict" {
+		t.Fatalf("кламп: %+v", u2.Semantic)
+	}
+}
+
+func TestForecastPersonalPromptHasSignForecast(t *testing.T) {
+	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	// Без файлов знака sign_forecast = null, промпт всё равно строится.
+	f := &PersonalForecastFacts{Year: 2027, AscSign: 5, SunSign: 2, Months: map[string]PersonalUnitFacts{"1": {}}}
+	p := forecastPersonalYearPrompt(f)
+	if !strings.Contains(p, `"sign_forecast":null`) {
+		t.Fatalf("в промпте нет sign_forecast: %.200s", p)
+	}
+	if !strings.Contains(p, "semantic") {
+		t.Fatal("в промпте нет требования semantic")
+	}
+}

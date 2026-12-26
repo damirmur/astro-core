@@ -938,8 +938,49 @@ func dailyEventLine(e astro.CompactEvent, loc *time.Location, lunarDay int, en b
 			}
 			return fmt.Sprintf("%s %s %s", hhmm, dailyPlanetGlyph(e.Planets[0], lunarDay), dir)
 		}
+	case "eclS", "eclL":
+		kind := dailyEclipseKindRu(e.Aspect, en)
+		if en {
+			if e.Type == "eclS" {
+				return fmt.Sprintf("%s Solar eclipse (%s)", hhmm, kind)
+			}
+			return fmt.Sprintf("%s Lunar eclipse (%s)", hhmm, kind)
+		}
+		body := "Солнечное"
+		if e.Type == "eclL" {
+			body = "Лунное"
+		}
+		return fmt.Sprintf("%s %s затмение (%s)", hhmm, body, kind)
 	}
 	return ""
+}
+
+// dailyEclipseKindRu — вид затмения из поля Aspect события eclS/eclL.
+func dailyEclipseKindRu(kind string, en bool) string {
+	ru := map[string]string{
+		"total":     "полное",
+		"annular":   "кольцеобразное",
+		"hybrid":    "гибридное",
+		"partial":   "частное",
+		"penumbral": "полутеневое",
+	}
+	enNames := map[string]string{
+		"total":     "total",
+		"annular":   "annular",
+		"hybrid":    "hybrid",
+		"partial":   "partial",
+		"penumbral": "penumbral",
+	}
+	if en {
+		if s, ok := enNames[kind]; ok {
+			return s
+		}
+		return kind
+	}
+	if s, ok := ru[kind]; ok {
+		return s
+	}
+	return kind
 }
 
 // dailyTextZoneLabel — подпись пояса в готовом тексте дня: «мск» для Москвы,
@@ -1110,7 +1151,7 @@ func dailyLegend() string {
 		}
 		fmt.Fprintf(&b, "%s=%s", a, dailyAspectRu(a))
 	}
-	b.WriteString("\nТипы событий (t): exA=точный аспект, lunD=лунный день (s=номер дня), chS=смена знака (s=новый знак), noC=Луна без курса, r=смена направления (r: 0 прямое, 1 ретроградное)")
+	b.WriteString("\nТипы событий (t): exA=точный аспект, lunD=лунный день (s=номер дня), chS=смена знака (s=новый знак), noC=Луна без курса, r=смена направления (r: 0 прямое, 1 ретроградное), eclS=солнечное затмение, eclL=лунное затмение (a: total/annular/hybrid/partial/penumbral)")
 	return b.String()
 }
 
@@ -1183,7 +1224,7 @@ func dailyLegendEn() string {
 		}
 		fmt.Fprintf(&b, "%s=%s", a[0], a[1])
 	}
-	b.WriteString("\nEvent types (t): exA=exact aspect, lunD=lunar day (s=day number), chS=sign ingress (s=new sign), noC=void-of-course Moon, r=station change (r: 0 direct, 1 retrograde)")
+	b.WriteString("\nEvent types (t): exA=exact aspect, lunD=lunar day (s=day number), chS=sign ingress (s=new sign), noC=void-of-course Moon, r=station change (r: 0 direct, 1 retrograde), eclS=solar eclipse, eclL=lunar eclipse (a: total/annular/hybrid/partial/penumbral)")
 	return b.String()
 }
 

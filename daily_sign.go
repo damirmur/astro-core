@@ -242,7 +242,19 @@ func dailySignEventFromCompact(e astro.CompactEvent, sunSign int, loc *time.Loca
 		ev.Aspect = ""
 		ev.AspectName = ""
 	}
+	if e.Type == "eclS" || e.Type == "eclL" {
+		ev.AspectName = dailyEclipseNameRu(e.Type, e.Aspect)
+	}
 	return ev
+}
+
+// dailyEclipseNameRu — «полное солнечное затмение» и т.п.
+func dailyEclipseNameRu(typ, kind string) string {
+	body := "солнечное"
+	if typ == "eclL" {
+		body = "лунное"
+	}
+	return dailyEclipseKindRu(kind, false) + " " + body + " затмение"
 }
 
 // dailySignVoidForDay — интервалы Луны без курса, пересекающие сутки.
@@ -534,7 +546,7 @@ func buildDailySignDay(date string, sunSign int, moonSign int, events, all []ast
 	}
 	for _, e := range events {
 		switch e.Type {
-		case "exA", "chS", "r":
+		case "exA", "chS", "r", "eclS", "eclL":
 			day.Exact = append(day.Exact, dailySignEventFromCompact(e, sunSign, loc))
 		}
 		if e.Type == "chS" && len(e.Planets) > 0 && e.Planets[0] == "1" {
