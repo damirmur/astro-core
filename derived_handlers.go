@@ -5,6 +5,7 @@ package main
 // Как и остальные расчёты, закрыты apiGuard и кэшируются по значимым параметрам.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -129,7 +130,11 @@ func resolveDerivedNatal(q url.Values, housesNone bool) (*interactive.GeoData, t
 		}
 		return gd, utcTime, utcOffset, nil
 	}
-	gd, utcTime, err := resolveGeoAndTimeAt(q.Get("city"), date, timeVal, utcOffset)
+	city := strings.TrimSpace(q.Get("city"))
+	if city == "" {
+		return nil, time.Time{}, nil, fmt.Errorf("нужен город (city) или координаты (lat и lon) места рождения")
+	}
+	gd, utcTime, err := resolveGeoAndTimeAt(city, date, timeVal, utcOffset)
 	if err != nil {
 		return nil, time.Time{}, nil, fmt.Errorf("геокодер/время: %w", err)
 	}
@@ -220,43 +225,45 @@ func handlePoints(w http.ResponseWriter, r *http.Request) {
 	if hsys == "" {
 		hsys = "P"
 	}
-	// Дополнительные астероиды: сначала точное положение из JPL Horizons
-	// (эклиптика даты, с возмущениями), при недоступности — кеплеров расчёт
-	// по элементам (встроенная таблица или JPL SBDB).
-	for i := range bodies {
-		if bodies[i].Category != "extra_asteroid" {
-			continue
-		}
-		if lon, speed, ok := resolveHorizonsAsteroid(utcTime, bodies[i].Number); ok {
-			bodies[i].OverrideLon = &lon
-			if speed != 0 {
-				bodies[i].OverrideSpeed = &speed
-			}
-		}
-		if bodies[i].Elements == nil && bodies[i].OverrideLon == nil {
-			a, aerr := resolveAsteroidElements(bodies[i].Number)
-			if aerr != nil {
-				writeJSONError(w, http.StatusBadRequest, aerr.Error())
-				return
-			}
-			bodies[i].Elements = &a
-		}
-		if bodies[i].Name == "" || strings.HasPrefix(bodies[i].Name, "Asteroid ") {
-			if a, ok := astro.BuiltinAsteroid(bodies[i].Number); ok {
-				bodies[i].Name = a.Name
-			} else if bodies[i].Elements != nil {
-				bodies[i].Name = bodies[i].Elements.Name
-			} else if a, aerr := resolveAsteroidElements(bodies[i].Number); aerr == nil {
-				bodies[i].Name = a.Name
-				bodies[i].Elements = &a
-			}
-		}
-	}
 	cacheKey := generateCacheKey("points", q)
 	derivedCachedJSON(w, r, cacheKey, func() (any, error) {
+		ctx := r.Context()
+		reqBodies := append([]astro.PointInfo(nil), bodies...)
+		// Дополнительные астероиды: сначала точное положение из JPL Horizons
+		// (эклиптика даты, с возмущениями), при недоступности — кеплеров расчёт
+		// по элементам (встроенная таблица или JPL SBDB). Внешние запросы идут
+		// только при промахе кэша ответа.
+		for i := range reqBodies {
+			if reqBodies[i].Category != "extra_asteroid" {
+				continue
+			}
+			if lon, speed, ok := resolveHorizonsAsteroid(ctx, utcTime, reqBodies[i].Number); ok {
+				reqBodies[i].OverrideLon = &lon
+				if speed != 0 {
+					reqBodies[i].OverrideSpeed = &speed
+				}
+			}
+			if reqBodies[i].Elements == nil && reqBodies[i].OverrideLon == nil {
+				a, aerr := resolveAsteroidElements(ctx, reqBodies[i].Number)
+				if aerr != nil {
+					return nil, aerr
+				}
+				reqBodies[i].Elements = &a
+			}
+			if reqBodies[i].Name == "" || strings.HasPrefix(reqBodies[i].Name, "Asteroid ") {
+				if a, ok := astro.BuiltinAsteroid(reqBodies[i].Number); ok {
+					reqBodies[i].Name = a.Name
+				} else if reqBodies[i].Elements != nil {
+					reqBodies[i].Name = reqBodies[i].Elements.Name
+				} else if a, aerr := resolveAsteroidElements(ctx, reqBodies[i].Number); aerr == nil {
+					reqBodies[i].Name = a.Name
+					reqBodies[i].Elements = &a
+				}
+			}
+		}
 		calc := astro.NewCalculator(GetEphePath())
 		defer calc.Close()
-		nb, cerr := calc.ComputeNatalWithBodies(r.Context(), utcTime, gd.Latitude, gd.Longitude, hsys, bodies, housePoints,
+		nb, cerr := calc.ComputeNatalWithBodies(ctx, utcTime, gd.Latitude, gd.Longitude, hsys, reqBodies, housePoints,
 			astro.AspectOptions{Orbs: orbs, HouseOrbs: houseOrbs}, housesNone)
 		if cerr != nil {
 			return nil, cerr
@@ -655,6 +662,10 @@ func resolveCompositeInputs(q url.Values) (*compositeInput, *compositeInput, err
 	var gd1, gd2 *interactive.GeoData
 	var t1, t2 time.Time
 	if city1 != "" || city2 != "" {
+		// Один город без второго — ошибка, а не молчаливая подстановка Москвы.
+		if city1 == "" || city2 == "" {
+			return nil, nil, fmt.Errorf("нужны города обоих людей (city1 и city2) либо координаты (lat/lon и lat2/lon2)")
+		}
 		gd1, t1, err = resolveGeoAndTimeAt(city1, date1, time1, off1)
 		if err != nil {
 			return nil, nil, fmt.Errorf("первая карта: %w", err)
@@ -837,23 +848,35 @@ func handleMidpoints(w http.ResponseWriter, r *http.Request) {
 }
 
 // ============================================================================
-// Дополнительные астероиды по номеру: JPL SBDB (с кэшем в памяти)
+// Дополнительные астероиды по номеру: JPL Horizons / SBDB (с кэшем в памяти)
 // ============================================================================
 
-var asteroidElementsCache sync.Map // int -> astro.AsteroidElements
+type asteroidElementCache struct {
+	mu sync.Mutex
+	m  map[int]astro.AsteroidElements
+}
+
+var asteroidElementsCache = asteroidElementCache{m: map[int]astro.AsteroidElements{}}
 
 // resolveAsteroidElements — элементы астероида: встроенная таблица популярных
-// или запрос к JPL Small-Body Database (один раз на номер, кэш в памяти).
-func resolveAsteroidElements(num int) (astro.AsteroidElements, error) {
+// или запрос к JPL Small-Body Database (кэш в памяти, не больше 300 номеров).
+func resolveAsteroidElements(ctx context.Context, num int) (astro.AsteroidElements, error) {
 	if a, ok := astro.BuiltinAsteroid(num); ok {
 		return a, nil
 	}
-	if v, ok := asteroidElementsCache.Load(num); ok {
-		return v.(astro.AsteroidElements), nil
+	asteroidElementsCache.mu.Lock()
+	if a, ok := asteroidElementsCache.m[num]; ok {
+		asteroidElementsCache.mu.Unlock()
+		return a, nil
 	}
-	client := &http.Client{Timeout: 7 * time.Second}
+	asteroidElementsCache.mu.Unlock()
+	client := &http.Client{Timeout: 4 * time.Second}
 	u := fmt.Sprintf("https://ssd-api.jpl.nasa.gov/sbdb.api?sstr=%d&full-prec=1", num)
-	resp, err := client.Get(u)
+	req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if rerr != nil {
+		return astro.AsteroidElements{}, fmt.Errorf("астероид %d: запрос к JPL SBDB: %v", num, rerr)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return astro.AsteroidElements{}, fmt.Errorf("астероид %d: нет связи с JPL SBDB (%v); доступны популярные: eros, psyche, sappho, eris, lilith, amor, diana, urania…", num, err)
 	}
@@ -874,7 +897,7 @@ func resolveAsteroidElements(num int) (astro.AsteroidElements, error) {
 			} `json:"elements"`
 		} `json:"orbit"`
 	}
-	if derr := json.NewDecoder(resp.Body).Decode(&doc); derr != nil {
+	if derr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); derr != nil {
 		return astro.AsteroidElements{}, fmt.Errorf("астероид %d: некорректный ответ JPL SBDB", num)
 	}
 	el := map[string]float64{}
@@ -883,8 +906,7 @@ func resolveAsteroidElements(num int) (astro.AsteroidElements, error) {
 			el[e.Name] = v
 		}
 	}
-	need := []string{"e", "a", "i", "om", "w", "ma", "n"}
-	for _, k := range need {
+	for _, k := range []string{"e", "a", "i", "om", "w", "ma", "n"} {
 		if _, ok := el[k]; !ok {
 			return astro.AsteroidElements{}, fmt.Errorf("астероид %d: в ответе JPL SBDB нет элемента %s", num, k)
 		}
@@ -903,7 +925,17 @@ func resolveAsteroidElements(num int) (astro.AsteroidElements, error) {
 		Number: num, Name: name, Epoch: doc.Orbit.Epoch,
 		E: el["e"], A: el["a"], I: el["i"], Om: el["om"], W: el["w"], Ma: el["ma"], N: el["n"],
 	}
-	asteroidElementsCache.Store(num, a)
+	asteroidElementsCache.mu.Lock()
+	if len(asteroidElementsCache.m) >= 300 {
+		for k := range asteroidElementsCache.m {
+			delete(asteroidElementsCache.m, k)
+			if len(asteroidElementsCache.m) < 200 {
+				break
+			}
+		}
+	}
+	asteroidElementsCache.m[num] = a
+	asteroidElementsCache.mu.Unlock()
 	return a, nil
 }
 
@@ -918,7 +950,7 @@ var horizonsCache = struct {
 // суточная скорость астероида на момент t из JPL Horizons API (QUANTITIES=31,
 // эклиптика даты). При недоступности сети возвращает ok=false — вызывающий
 // использует кеплеров приближённый расчёт.
-func resolveHorizonsAsteroid(t time.Time, num int) (lon, speed float64, ok bool) {
+func resolveHorizonsAsteroid(ctx context.Context, t time.Time, num int) (lon, speed float64, ok bool) {
 	t = t.UTC().Truncate(time.Minute)
 	key := fmt.Sprintf("%d|%d", num, t.Unix())
 	horizonsCache.Lock()
@@ -938,8 +970,12 @@ func resolveHorizonsAsteroid(t time.Time, num int) (lon, speed float64, ok bool)
 	q.Set("STOP_TIME", "'"+t.Add(2*time.Minute).Format("2006-01-02 15:04")+"'")
 	q.Set("STEP_SIZE", "'1 m'")
 	q.Set("QUANTITIES", "'31'")
-	client := &http.Client{Timeout: 8 * time.Second}
-	resp, err := client.Get("https://ssd.jpl.nasa.gov/api/horizons.api?" + q.Encode())
+	client := &http.Client{Timeout: 4 * time.Second}
+	req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, "https://ssd.jpl.nasa.gov/api/horizons.api?"+q.Encode(), nil)
+	if rerr != nil {
+		return 0, 0, false
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, 0, false
 	}
@@ -965,7 +1001,6 @@ func resolveHorizonsAsteroid(t time.Time, num int) (lon, speed float64, ok bool)
 		if len(fields) < 4 {
 			continue
 		}
-		// Поля: дата, время, долгота, широта (…)
 		v, perr := strconv.ParseFloat(fields[2], 64)
 		if perr != nil {
 			continue

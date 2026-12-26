@@ -92,6 +92,10 @@ func TestDerivedHandlersValidation(t *testing.T) {
 		{"composite bad method", handleComposite, "date1=1990-05-15&lat=55.75&lon=37.62&date2=1992-08-20&lat2=48.2&lon2=16.37&utc_offset=3&method=nope"},
 		{"composite no dates", handleComposite, "lat=55.75&lon=37.62"},
 		{"profections bad target", handleProfections, base + "&target_date=2026-99-99"},
+		{"points no place", handlePoints, "date=1990-05-15&time=12:30"},
+		{"progressions no place", handleProgressions, "date=1990-05-15&time=12:30"},
+		{"midpoints no place", handleMidpoints, "date=1990-05-15&time=12:30"},
+		{"composite one city", handleComposite, "date1=1990-05-15&time1=12:30&city1=Москва&date2=1992-08-20&time2=06:00"},
 	}
 	for _, c := range bad {
 		code, _, raw := derivedGet(t, c.h, "/x?"+c.url)
