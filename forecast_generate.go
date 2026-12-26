@@ -165,21 +165,18 @@ func runGenJobs(ctx context.Context, jobs []forecastGenJob) (int, error) {
 			}
 			defer func() { <-sem }()
 			unit, model, err := forecastRunUnit(j.prompt, j.facts, j.monthly)
+			mu.Lock()
+			defer mu.Unlock()
 			if err != nil {
-				mu.Lock()
 				if firstErr == nil {
 					firstErr = fmt.Errorf("%s: %w", j.label, err)
 				}
-				mu.Unlock()
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if firstErr != nil {
 				return
 			}
 			if err := j.apply(unit, model); err != nil {
-				firstErr = err
+				if firstErr == nil {
+					firstErr = err
+				}
 				return
 			}
 			done++
@@ -220,21 +217,18 @@ func runEnJobs(ctx context.Context, jobs []forecastGenJob) (int, error) {
 				return
 			}
 			unit, err := forecastTranslateFn(src, "ru", "en")
+			mu.Lock()
+			defer mu.Unlock()
 			if err != nil {
-				mu.Lock()
 				if firstErr == nil {
 					firstErr = fmt.Errorf("%s: %w", j.label, err)
 				}
-				mu.Unlock()
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if firstErr != nil {
 				return
 			}
 			if err := j.apply(unit, ""); err != nil {
-				firstErr = err
+				if firstErr == nil {
+					firstErr = err
+				}
 				return
 			}
 			done++

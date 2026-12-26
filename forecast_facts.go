@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	forecastFactsVersion = "forecast/v1;se=2.10.03;rules=1"
+	forecastFactsVersion = "forecast/v1;se=2.10.03;rules=2"
 	forecastFactsSchema  = 1
 	forecastPlanetsYear  = "5,6,7,8,9,4,10,12" // Юпитер–Плутон, Марс, узлы, Лилит
 )

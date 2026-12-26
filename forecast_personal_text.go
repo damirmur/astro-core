@@ -459,24 +459,27 @@ func forecastCallPersonalUnitLLM(prompt string, facts []ForecastFact, monthly bo
 	}
 	var lastErr error
 	for _, model := range models {
-		limit := 7000
+		limit := forecastLLMInitialTokens
 		q := prompt
-		for tries := 0; tries < 3; tries++ {
+		for tries := 0; tries < 4; tries++ {
 			reply, err := chatCompleteLLMEx(model, q, limit, 0.6)
 			if err != nil {
 				lastErr = err
 				break
 			}
 			text := strings.TrimSpace(reply.Text)
+			if reply.FinishReason == "length" && limit < forecastLLMMaxTokens {
+				lastErr = fmt.Errorf("%s: ответ обрезан (finish=length, reasoning=%d), поднимаем max_tokens", model, reply.ReasoningTokens)
+				next := limit * 2
+				if next > forecastLLMMaxTokens {
+					next = forecastLLMMaxTokens
+				}
+				limit = next
+				q = prompt
+				continue
+			}
 			if text == "" {
 				lastErr = fmt.Errorf("%s: пустой ответ (finish=%s, reasoning=%d)", model, reply.FinishReason, reply.ReasoningTokens)
-				if reply.FinishReason == "length" && limit < 12000 {
-					limit *= 2
-					if limit > 12000 {
-						limit = 12000
-					}
-					continue
-				}
 				break
 			}
 			u, ok := forecastParsePersonalUnitDraft(text, facts)
@@ -489,7 +492,9 @@ func forecastCallPersonalUnitLLM(prompt string, facts []ForecastFact, monthly bo
 			}
 			lastErr = fmt.Errorf("%s: невалидный JSON персонального прогноза: %s", model, forecastExtractError(text))
 			q = prompt + "\n\nВерни строго корректный JSON по схеме из задания, без markdown и пояснений. Предыдущий ответ не разобрался."
-			limit = 7000
+			if limit < forecastLLMMaxTokens {
+				limit = forecastLLMMaxTokens
+			}
 		}
 	}
 	if lastErr == nil {

@@ -240,8 +240,39 @@ func forecastPromptEvents(facts []ForecastFact) []forecastPromptEvent {
 }
 
 func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
-	out := make([]map[string]any, 0, len(ivs))
+	// Одинаковые конфигурации из разных снимков схлопываем в одну запись
+	// (берём максимальную силу и общий интервал), иначе промпт раздувается.
+	type agg struct {
+		iv ForecastConfigInterval
+	}
+	uniq := map[string]*agg{}
 	for _, iv := range ivs {
+		key := iv.Type + "|" + strings.Join(iv.Planets, ",") + "|" + iv.Apex
+		a, ok := uniq[key]
+		if !ok {
+			uniq[key] = &agg{iv: iv}
+			continue
+		}
+		if iv.Strength > a.iv.Strength {
+			a.iv.Strength = iv.Strength
+		}
+		if iv.From < a.iv.From {
+			a.iv.From = iv.From
+		}
+		if iv.To > a.iv.To {
+			a.iv.To = iv.To
+		}
+	}
+	list := make([]ForecastConfigInterval, 0, len(uniq))
+	for _, a := range uniq {
+		list = append(list, a.iv)
+	}
+	sort.SliceStable(list, func(i, j int) bool { return list[i].Strength > list[j].Strength })
+	if len(list) > 24 {
+		list = list[:24]
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, iv := range list {
 		names := make([]string, 0, len(iv.Planets))
 		for _, p := range iv.Planets {
 			names = append(names, forecastPlanetRuByCode(p))
@@ -461,8 +492,15 @@ func forecastParseMonthDraft(reply string, facts []ForecastFact) (ForecastTextUn
 	return unit, true
 }
 
+// Лимиты ответа reasoning-модели: 6000–8000 токенов уходят в размышления,
+// поэтому на публичный юнит стартуем с 8000 и поднимаем до 16000.
+const (
+	forecastLLMInitialTokens = 8000
+	forecastLLMMaxTokens     = 16000
+)
+
 // forecastCallUnitLLM вызывает модель и разбирает годовой/месячный юнит.
-// Повторяет запрос при невалидном JSON/тексте до 3 раз.
+// Повторяет запрос при обрезанном ответе (finish=length) и невалидном JSON.
 func forecastCallUnitLLM(prompt string, facts []ForecastFact, monthly bool) (ForecastTextUnit, string, error) {
 	models := resolveChatModels()
 	if len(models) == 0 {
@@ -470,24 +508,27 @@ func forecastCallUnitLLM(prompt string, facts []ForecastFact, monthly bool) (For
 	}
 	var lastErr error
 	for _, model := range models {
-		limit := 6000
+		limit := forecastLLMInitialTokens
 		q := prompt
-		for tries := 0; tries < 3; tries++ {
+		for tries := 0; tries < 4; tries++ {
 			reply, err := chatCompleteLLMEx(model, q, limit, 0.6)
 			if err != nil {
 				lastErr = err
 				break
 			}
 			text := strings.TrimSpace(reply.Text)
+			if reply.FinishReason == "length" && limit < forecastLLMMaxTokens {
+				lastErr = fmt.Errorf("%s: ответ обрезан (finish=length, reasoning=%d), поднимаем max_tokens", model, reply.ReasoningTokens)
+				next := limit * 2
+				if next > forecastLLMMaxTokens {
+					next = forecastLLMMaxTokens
+				}
+				limit = next
+				q = prompt
+				continue
+			}
 			if text == "" {
 				lastErr = fmt.Errorf("%s: пустой ответ (finish=%s, reasoning=%d)", model, reply.FinishReason, reply.ReasoningTokens)
-				if reply.FinishReason == "length" && limit < 12000 {
-					limit *= 2
-					if limit > 12000 {
-						limit = 12000
-					}
-					continue
-				}
 				break
 			}
 			var unit ForecastTextUnit
@@ -502,7 +543,11 @@ func forecastCallUnitLLM(prompt string, facts []ForecastFact, monthly bool) (For
 			}
 			lastErr = fmt.Errorf("%s: невалидный JSON прогноза: %s", model, forecastExtractError(text))
 			q = prompt + "\n\nВерни строго корректный JSON по схеме из задания, без markdown и пояснений. Предыдущий ответ не разобрался."
-			limit = 6000
+			// Не сбрасываем лимит вниз: следующий повтор может снова упереться
+			// в размышления reasoning-модели.
+			if limit < forecastLLMMaxTokens {
+				limit = forecastLLMMaxTokens
+			}
 		}
 	}
 	if lastErr == nil {

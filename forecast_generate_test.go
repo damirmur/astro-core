@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,9 +20,9 @@ func TestForecastGenerateTextsWithStubs(t *testing.T) {
 	}
 	oldLLM, oldTr := forecastLLMCall, forecastTranslateFn
 	defer func() { forecastLLMCall, forecastTranslateFn = oldLLM, oldTr }()
-	calls := 0
+	var calls atomic.Int32
 	forecastLLMCall = func(prompt string, facts []ForecastFact, monthly bool) (ForecastTextUnit, string, error) {
-		calls++
+		calls.Add(1)
 		if !strings.Contains(prompt, "2027") {
 			t.Errorf("в промпте нет года")
 		}
@@ -71,9 +72,9 @@ func TestForecastGenerateTextsWithStubs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("сгенерировано/переведено %d за %s, вызовов LLM %d", n, time.Since(start), calls)
-	if calls != 169 {
-		t.Fatalf("вызовов LLM %d, ожидалось 169", calls)
+	t.Logf("сгенерировано/переведено %d за %s, вызовов LLM %d", n, time.Since(start), calls.Load())
+	if calls.Load() != 169 {
+		t.Fatalf("вызовов LLM %d, ожидалось 169", calls.Load())
 	}
 	ru := forecastLoadTexts(2027, "ru")
 	en := forecastLoadTexts(2027, "en")
