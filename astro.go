@@ -160,6 +160,12 @@ var cacheParams = map[string]map[string]bool{
 	"calendar":       setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
 	"translate":      setOf("q", "tl", "sl"),
 	"asc-candidates": setOf("city", "date", "lat", "lon", "utc_offset", "hsys", "step", "place"),
+	"points":         setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "orbs", "house_orbs", "pattern_orbs", "aspects", "house_points", "utc_offset", "bodies"),
+	"profections":    setOf("city", "date", "time", "hsys", "lat", "lon", "utc_offset", "target_date", "years"),
+	"progressions":   setOf("city", "date", "time", "hsys", "lat", "lon", "utc_offset", "target_date", "start", "end", "planets", "aspects", "max_orb", "orbs"),
+	"directions":     setOf("city", "date", "time", "hsys", "lat", "lon", "utc_offset", "target_date", "start", "end", "planets", "aspects", "max_orb", "orbs", "key"),
+	"composite":      setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "lat2", "lon2", "hsys", "method", "max_orb", "orbs", "aspects", "utc_offset", "utc_offset2"),
+	"midpoints":      setOf("city", "date", "time", "hsys", "lat", "lon", "utc_offset", "focus", "orb", "full"),
 }
 
 func setOf(keys ...string) map[string]bool {
