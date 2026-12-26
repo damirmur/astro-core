@@ -1,0 +1,481 @@
+package main
+
+// forecast_generate.go — генерация текстов годового прогноза и фоновый раннер.
+//
+// Порядок: факты года (facts.json + signs/<s>.json) → русские тексты по всем
+// юнитам (общий год, 12 общих месяцев, 12 знаковых годов, 144 знаковых месяца)
+// → английские переводом. Тексты пишутся после каждого юнита, поэтому обрыв
+// процесса не теряет готовое.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/damirmur/swisseph_build/pkg/astro"
+)
+
+var (
+	forecastLLMCall     = forecastCallUnitLLM
+	forecastTranslateFn = forecastTranslateUnit
+	forceForecastTexts  = false
+)
+
+// forecastSubjectGeneral — субъект общего прогноза.
+const forecastSubjectGeneral = "общий прогноз для всех знаков Зодиака (без привязки к знаку и натальной карте)"
+
+func forecastSignSubject(sf *ForecastSignFacts) string {
+	r := forecastPlanetRuByCode(sf.Ruler)
+	if sf.ModernRuler != "" {
+		r += ", современный управитель — " + forecastPlanetRuByCode(sf.ModernRuler)
+	}
+	return fmt.Sprintf("знак %s (whole-sign дома от знака %s, управитель — %s)", sf.Name, sf.Name, r)
+}
+
+func forecastYearPrompt(facts *ForecastFacts, sf *ForecastSignFacts) string {
+	tmpl := forecastReadPrompt("prompts/forecast_year.txt", forecastDefaultYearPrompt)
+	period := fmt.Sprintf("%d год", facts.Year)
+	subject := forecastSubjectGeneral
+	var unit ForecastUnitFacts
+	var configs []ForecastConfigInterval
+	var jones *astro.JonesFigure
+	if sf == nil {
+		unit = facts.General
+		configs = facts.General.Configurations
+		j := facts.Sky.Jones
+		jones = &j
+	} else {
+		unit = sf.Year
+		configs = facts.General.Configurations
+		j := sf.Jones
+		jones = &j
+		subject = forecastSignSubject(sf)
+	}
+	data := forecastPromptData(unit, configs, facts.Sky.Retrogrades, jones)
+	return forecastFillPrompt(tmpl, period, subject, data)
+}
+
+func forecastMonthPrompt(facts *ForecastFacts, sf *ForecastSignFacts, month int) string {
+	tmpl := forecastReadPrompt("prompts/forecast_month.txt", forecastDefaultMonthPrompt)
+	key := strconv.Itoa(month)
+	period := fmt.Sprintf("%s %d", forecastMonthNames[month-1], facts.Year)
+	subject := forecastSubjectGeneral
+	var unit ForecastUnitFacts
+	var configs []ForecastConfigInterval
+	if sf == nil {
+		unit = facts.Months[key]
+		configs = unit.Configurations
+	} else {
+		unit = sf.Months[key]
+		configs = facts.Months[key].Configurations
+		subject = forecastSignSubject(sf)
+	}
+	data := forecastPromptData(unit, configs, nil, nil)
+	return forecastFillPrompt(tmpl, period, subject, data)
+}
+
+// forecastRunUnit — вызов модели (через подменяемую переменную) и нормализация
+// ответа: только известные сферы, ссылки highlights на реальные факты.
+func forecastRunUnit(prompt string, facts []ForecastFact, monthly bool) (ForecastTextUnit, string, error) {
+	unit, model, err := forecastLLMCall(prompt, facts, monthly)
+	if err != nil {
+		return unit, model, err
+	}
+	unit.Summary = strings.TrimSpace(unit.Summary)
+	unit.Advice = strings.TrimSpace(unit.Advice)
+	unit.Highlights = forecastNormalizeHighlights(unit.Highlights, facts)
+	if monthly {
+		unit.Spheres = nil
+		unit.Advice = ""
+	} else {
+		unit.Spheres = forecastCleanSpheres(unit.Spheres)
+	}
+	return unit, model, nil
+}
+
+func forecastUnitComplete(u ForecastTextUnit) bool {
+	return strings.TrimSpace(u.Summary) != ""
+}
+
+// forecastSaveTexts атомарно пишет файл текстов.
+func forecastSaveTexts(year int, f *ForecastTextsFile) error {
+	if f.Signs == nil {
+		f.Signs = map[string]ForecastTextBlock{}
+	}
+	for s := 0; s < 12; s++ {
+		key := strconv.Itoa(s)
+		b := f.Signs[key]
+		if b.Months == nil {
+			b.Months = map[string]ForecastTextUnit{}
+		}
+		f.Signs[key] = b
+	}
+	f.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+	return forecastWriteJSON(forecastTextsPath(year, f.Lang), f)
+}
+
+// forecastSignsAll — загружает все 12 знаковых файлов (для генерации текстов).
+func forecastSignsAll(year int) (map[string]*ForecastSignFacts, error) {
+	out := make(map[string]*ForecastSignFacts, 12)
+	for s := 0; s < 12; s++ {
+		sf, err := forecastLoadSign(year, s)
+		if err != nil {
+			return nil, err
+		}
+		out[strconv.Itoa(s)] = sf
+	}
+	return out, nil
+}
+
+// forecastGenerateTexts — догенерирует отсутствующие тексты года (ru, затем en).
+// Возвращает число сгенерированных/переведённых юнитов.
+type forecastGenJob struct {
+	label   string
+	prompt  string
+	facts   []ForecastFact
+	monthly bool
+	apply   func(unit ForecastTextUnit, model string) error
+}
+
+// runGenJobs — параллельная генерация RU-юнитов (лимит forecastGenConcurrency).
+func runGenJobs(ctx context.Context, jobs []forecastGenJob) (int, error) {
+	if len(jobs) == 0 {
+		return 0, nil
+	}
+	sem := make(chan struct{}, forecastGenConcurrency())
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var firstErr error
+	done := 0
+	for _, j := range jobs {
+		wg.Add(1)
+		go func(j forecastGenJob) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			unit, model, err := forecastRunUnit(j.prompt, j.facts, j.monthly)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", j.label, err)
+				}
+				return
+			}
+			if err := j.apply(unit, model); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
+			done++
+		}(j)
+	}
+	wg.Wait()
+	return done, firstErr
+}
+
+// runEnJobs — параллельный перевод готовых русских юнитов в английские.
+func runEnJobs(ctx context.Context, jobs []forecastGenJob) (int, error) {
+	if len(jobs) == 0 {
+		return 0, nil
+	}
+	sem := make(chan struct{}, forecastGenConcurrency())
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var firstErr error
+	done := 0
+	for _, j := range jobs {
+		wg.Add(1)
+		go func(j forecastGenJob) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			// Для EN в prompt лежит исходный RU-юнит (JSON), факты не нужны.
+			var src ForecastTextUnit
+			if err := json.Unmarshal([]byte(j.prompt), &src); err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", j.label, err)
+				}
+				mu.Unlock()
+				return
+			}
+			unit, err := forecastTranslateFn(src, "ru", "en")
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", j.label, err)
+				}
+				return
+			}
+			if err := j.apply(unit, ""); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
+			done++
+		}(j)
+	}
+	wg.Wait()
+	return done, firstErr
+}
+
+// forecastGenConcurrency — сколько юнитов генерируется/переводится параллельно.
+func forecastGenConcurrency() int {
+	if v := strings.TrimSpace(os.Getenv("FORECAST_LLM_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
+			return n
+		}
+	}
+	return 3
+}
+
+func forecastGenerateTexts(ctx context.Context, year int) (int, error) {
+	facts, err := forecastLoadFacts(year)
+	if err != nil {
+		return 0, err
+	}
+	signs, err := forecastSignsAll(year)
+	if err != nil {
+		return 0, err
+	}
+	changed := 0
+
+	// --- Русские тексты ---
+	ru := forecastLoadTexts(year, "ru")
+	var ruJobs []forecastGenJob
+	if forceForecastTexts || !forecastUnitComplete(ru.General.Year) {
+		ruJobs = append(ruJobs, forecastGenJob{
+			label: fmt.Sprintf("общий год %d", year), prompt: forecastYearPrompt(facts, nil),
+			facts: facts.General.Events, apply: func(u ForecastTextUnit, model string) error {
+				ru.General.Year = u
+				ru.Model = model
+				return forecastSaveTexts(year, ru)
+			},
+		})
+	}
+	for m := 1; m <= 12; m++ {
+		key := strconv.Itoa(m)
+		if !forceForecastTexts && forecastUnitComplete(ru.General.Months[key]) {
+			continue
+		}
+		ruJobs = append(ruJobs, forecastGenJob{
+			label: fmt.Sprintf("общий месяц %d.%d", year, m), prompt: forecastMonthPrompt(facts, nil, m),
+			facts: facts.Months[key].Events, monthly: true, apply: func(u ForecastTextUnit, model string) error {
+				if ru.General.Months == nil {
+					ru.General.Months = map[string]ForecastTextUnit{}
+				}
+				ru.General.Months[key] = u
+				ru.Model = model
+				return forecastSaveTexts(year, ru)
+			},
+		})
+	}
+	for s := 0; s < 12; s++ {
+		skey := strconv.Itoa(s)
+		sf := signs[skey]
+		block := ru.Signs[skey]
+		if block.Months == nil {
+			block.Months = map[string]ForecastTextUnit{}
+		}
+		if forceForecastTexts || !forecastUnitComplete(block.Year) {
+			ruJobs = append(ruJobs, forecastGenJob{
+				label: fmt.Sprintf("знак %d год %d", s, year), prompt: forecastYearPrompt(facts, sf),
+				facts: sf.Year.Events, apply: func(u ForecastTextUnit, model string) error {
+					b := ru.Signs[skey]
+					if b.Months == nil {
+						b.Months = map[string]ForecastTextUnit{}
+					}
+					b.Year = u
+					ru.Signs[skey] = b
+					ru.Model = model
+					return forecastSaveTexts(year, ru)
+				},
+			})
+		}
+		for m := 1; m <= 12; m++ {
+			mkey := strconv.Itoa(m)
+			if !forceForecastTexts && forecastUnitComplete(block.Months[mkey]) {
+				continue
+			}
+			ruJobs = append(ruJobs, forecastGenJob{
+				label: fmt.Sprintf("знак %d месяц %d.%d", s, year, m), prompt: forecastMonthPrompt(facts, sf, m),
+				facts: sf.Months[mkey].Events, monthly: true, apply: func(u ForecastTextUnit, model string) error {
+					b := ru.Signs[skey]
+					if b.Months == nil {
+						b.Months = map[string]ForecastTextUnit{}
+					}
+					b.Months[mkey] = u
+					ru.Signs[skey] = b
+					ru.Model = model
+					return forecastSaveTexts(year, ru)
+				},
+			})
+		}
+	}
+	n, err := runGenJobs(ctx, ruJobs)
+	changed += n
+	if err != nil {
+		return changed, err
+	}
+	if err := ctx.Err(); err != nil {
+		return changed, err
+	}
+
+	// --- Английские тексты переводом ---
+	en := forecastLoadTexts(year, "en")
+	var enJobs []forecastGenJob
+	addEn := func(label string, src ForecastTextUnit, set func(u ForecastTextUnit)) {
+		b, _ := json.Marshal(src)
+		enJobs = append(enJobs, forecastGenJob{
+			label: label, prompt: string(b),
+			apply: func(u ForecastTextUnit, _ string) error {
+				set(u)
+				return forecastSaveTexts(year, en)
+			},
+		})
+	}
+	if forceForecastTexts || !forecastUnitComplete(en.General.Year) {
+		addEn(fmt.Sprintf("перевод общего года %d", year), ru.General.Year, func(u ForecastTextUnit) {
+			en.General.Year = u
+		})
+	}
+	for m := 1; m <= 12; m++ {
+		key := strconv.Itoa(m)
+		if !forceForecastTexts && forecastUnitComplete(en.General.Months[key]) {
+			continue
+		}
+		addEn(fmt.Sprintf("перевод общего месяца %d.%d", year, m), ru.General.Months[key], func(u ForecastTextUnit) {
+			if en.General.Months == nil {
+				en.General.Months = map[string]ForecastTextUnit{}
+			}
+			en.General.Months[key] = u
+		})
+	}
+	for s := 0; s < 12; s++ {
+		skey := strconv.Itoa(s)
+		rblock := ru.Signs[skey]
+		eblock := en.Signs[skey]
+		if eblock.Months == nil {
+			eblock.Months = map[string]ForecastTextUnit{}
+		}
+		if forceForecastTexts || !forecastUnitComplete(eblock.Year) {
+			addEn(fmt.Sprintf("перевод знака %d год %d", s, year), rblock.Year, func(u ForecastTextUnit) {
+				b := en.Signs[skey]
+				if b.Months == nil {
+					b.Months = map[string]ForecastTextUnit{}
+				}
+				b.Year = u
+				en.Signs[skey] = b
+			})
+		}
+		for m := 1; m <= 12; m++ {
+			mkey := strconv.Itoa(m)
+			if !forceForecastTexts && forecastUnitComplete(eblock.Months[mkey]) {
+				continue
+			}
+			addEn(fmt.Sprintf("перевод знака %d месяца %d.%d", s, year, m), rblock.Months[mkey], func(u ForecastTextUnit) {
+				b := en.Signs[skey]
+				if b.Months == nil {
+					b.Months = map[string]ForecastTextUnit{}
+				}
+				b.Months[mkey] = u
+				en.Signs[skey] = b
+			})
+		}
+	}
+	n, err = runEnJobs(ctx, enJobs)
+	changed += n
+	if err != nil {
+		return changed, err
+	}
+	return changed, nil
+}
+
+var forecastRunMu sync.Mutex
+
+// startForecastRunner — фоновый прогрев годового прогноза: текущий год сразу
+// после старта, следующий — в декабре; раз в час проверка недостающих юнитов.
+func startForecastRunner() {
+	if os.Getenv("FORECAST_DISABLED") == "1" {
+		return
+	}
+	go func() {
+		if os.Getenv("RUN_FORECAST_ONCE") == "1" {
+			runForecastOnce()
+			return
+		}
+		time.Sleep(20 * time.Second)
+		runForecastOnce()
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for range ticker.C {
+			runForecastOnce()
+		}
+	}()
+}
+
+func forecastRunYears(now time.Time) []int {
+	if now.Month() == time.December {
+		// В декабре сначала готовим наступающий год, затем догоняем текущий.
+		return []int{now.Year() + 1, now.Year()}
+	}
+	return []int{now.Year()}
+}
+
+func runForecastOnce() {
+	if !forecastRunMu.TryLock() {
+		return
+	}
+	defer forecastRunMu.Unlock()
+	now := time.Now()
+	for _, year := range forecastRunYears(now) {
+		calc := astro.NewCalculator(GetEphePath())
+		err := forecastEnsureFacts(context.Background(), calc, year, false)
+		calc.Close()
+		if err != nil {
+			log.Printf("Прогноз %d: расчёт фактов не удался: %v", year, err)
+			continue
+		}
+		n, err := forecastGenerateTexts(context.Background(), year)
+		if err != nil {
+			log.Printf("Прогноз %d: генерация текстов прервана (готово %d): %v", year, n, err)
+			continue
+		}
+		if n > 0 {
+			log.Printf("Прогноз %d: готово юнитов текста: %d", year, n)
+		}
+	}
+}
+
+// forecastSortMonths — ключи месяцев по порядку (для детерминированных тестов/логов).
+func forecastSortMonths(m map[string]ForecastTextUnit) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, _ := strconv.Atoi(keys[i])
+		b, _ := strconv.Atoi(keys[j])
+		return a < b
+	})
+	return keys
+}

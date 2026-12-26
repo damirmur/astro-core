@@ -1,0 +1,652 @@
+package main
+
+// forecast_text.go — слой ИИ-текстов годового прогноза.
+//
+// Тексты хранятся отдельно от фактов: texts.ru.json и texts.en.json рядом с
+// facts.json. Каждый юнит — годовой (summary, highlights, spheres, advice)
+// или месячный (summary, highlights). Английский получается переводом
+// русского через тот же сервис, что и /api/translate.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/damirmur/swisseph_build/pkg/astro"
+)
+
+const (
+	forecastTextsSchema = 1
+	forecastSpheres     = "career,love,money,health,home,growth"
+)
+
+var forecastSphereKeys = []string{"career", "love", "money", "health", "home", "growth"}
+
+// ForecastHighlight — ключевой момент со ссылкой на факт.
+type ForecastHighlight struct {
+	Date string `json:"date"`
+	Fact string `json:"fact,omitempty"`
+	Text string `json:"text"`
+}
+
+// ForecastTextUnit — текст одного юнита.
+type ForecastTextUnit struct {
+	Summary    string              `json:"summary,omitempty"`
+	Highlights []ForecastHighlight `json:"highlights,omitempty"`
+	Spheres    map[string]string   `json:"spheres,omitempty"`
+	Advice     string              `json:"advice,omitempty"`
+}
+
+// ForecastTextBlock — годовой юнит и 12 месячных.
+type ForecastTextBlock struct {
+	Year   ForecastTextUnit            `json:"year"`
+	Months map[string]ForecastTextUnit `json:"months"`
+}
+
+// ForecastTextsFile — файл текстов одного языка.
+type ForecastTextsFile struct {
+	Schema      int                          `json:"schema"`
+	Version     string                       `json:"version"`
+	Year        int                          `json:"year"`
+	Lang        string                       `json:"lang"`
+	GeneratedAt string                       `json:"generated_at"`
+	Model       string                       `json:"model,omitempty"`
+	General     ForecastTextBlock            `json:"general"`
+	Signs       map[string]ForecastTextBlock `json:"signs,omitempty"`
+}
+
+func forecastTextsPath(year int, lang string) string {
+	return filepath.Join(forecastYearDir(year), "texts."+lang+".json")
+}
+
+func forecastNewTextsFile(year int, lang string) *ForecastTextsFile {
+	return &ForecastTextsFile{
+		Schema:  forecastTextsSchema,
+		Version: forecastFactsVersion,
+		Year:    year,
+		Lang:    lang,
+		General: ForecastTextBlock{Months: map[string]ForecastTextUnit{}},
+		Signs:   map[string]ForecastTextBlock{},
+	}
+}
+
+func forecastLoadTexts(year int, lang string) *ForecastTextsFile {
+	data, err := os.ReadFile(forecastTextsPath(year, lang))
+	if err == nil {
+		var f ForecastTextsFile
+		if json.Unmarshal(data, &f) == nil && f.Year == year && f.Lang == lang && f.Version == forecastFactsVersion {
+			if f.General.Months == nil {
+				f.General.Months = map[string]ForecastTextUnit{}
+			}
+			if f.Signs == nil {
+				f.Signs = map[string]ForecastTextBlock{}
+			}
+			return &f
+		}
+	}
+	return forecastNewTextsFile(year, lang)
+}
+
+// forecastPromptEvent — компактное событие для промпта (человекочитаемо).
+type forecastPromptEvent struct {
+	ID     string  `json:"id"`
+	Date   string  `json:"date"`
+	Type   string  `json:"type"`
+	Planet string  `json:"planet,omitempty"`
+	Sign   string  `json:"sign,omitempty"`
+	House  int     `json:"house,omitempty"`
+	Houses []int   `json:"houses,omitempty"`
+	Aspect string  `json:"aspect,omitempty"`
+	Kind   string  `json:"kind,omitempty"`
+	Degree int     `json:"degree,omitempty"`
+	Apex   string  `json:"apex,omitempty"`
+	Force  float64 `json:"force,omitempty"`
+}
+
+func forecastPlanetRuByCode(p string) string {
+	if p == "" {
+		return ""
+	}
+	if ru := astro.GetPlanetRu(p); ru != p {
+		return ru
+	}
+	// Имена из patterns.go (Sun, Moon, ...) -> код -> русское имя.
+	for code, en := range astro.PlanetDict {
+		if strings.EqualFold(en, p) {
+			return astro.GetPlanetRu(code)
+		}
+	}
+	return p
+}
+
+func forecastEventTypeRu(t string) string {
+	switch t {
+	case "eclipse_solar":
+		return "солнечное затмение"
+	case "eclipse_lunar":
+		return "лунное затмение"
+	case "station":
+		return "станция"
+	case "ingress":
+		return "ингрессия"
+	case "lunation_new":
+		return "новолуние"
+	case "lunation_full":
+		return "полнолуние"
+	case "lunation_quarter":
+		return "четверть Луны"
+	case "aspect":
+		return "точный аспект"
+	case "config":
+		return "конфигурация"
+	case "house_ingress":
+		return "вход в дом"
+	}
+	return t
+}
+
+func forecastConfigTypeRu(t string) string {
+	switch t {
+	case "stellium":
+		return "стеллиум"
+	case "t_square":
+		return "тау-квадрат"
+	case "grand_trine":
+		return "большой трин"
+	case "grand_cross":
+		return "большой крест"
+	case "kite":
+		return "кайт"
+	case "yod":
+		return "йод"
+	}
+	return t
+}
+
+func forecastConfigTypeEn(t string) string {
+	switch t {
+	case "stellium":
+		return "stellium"
+	case "t_square":
+		return "T-square"
+	case "grand_trine":
+		return "grand trine"
+	case "grand_cross":
+		return "grand cross"
+	case "kite":
+		return "kite"
+	case "yod":
+		return "yod"
+	}
+	return t
+}
+
+func forecastFactToPrompt(f ForecastFact) forecastPromptEvent {
+	pe := forecastPromptEvent{
+		ID:     f.ID,
+		Date:   forecastDateYMD(f.Date),
+		Type:   forecastEventTypeRu(f.Type),
+		Planet: forecastPlanetRuByCode(f.Planet),
+		Aspect: f.Aspect,
+		Kind:   f.Kind,
+		House:  f.House,
+		Houses: f.Houses,
+		Force:  f.Strength,
+	}
+	if f.Sign != nil && *f.Sign >= 0 && *f.Sign < 12 {
+		pe.Sign = astro.GetSignRu(*f.Sign)
+	}
+	if len(f.Degrees) > 0 {
+		pe.Degree = ((f.Degrees[0] % 360) + 360) % 360 % 30
+	}
+	if f.Type == "aspect" && f.Aspect != "" {
+		pe.Aspect = dailyAspectRu(f.Aspect)
+	}
+	if f.Type == "station" && f.Kind != "" {
+		if f.Kind == "R" {
+			pe.Kind = "переход в ретроградность"
+		} else if f.Kind == "D" {
+			pe.Kind = "переход в директность"
+		}
+	}
+	if f.Type == "eclipse_solar" || f.Type == "eclipse_lunar" {
+		pe.Kind = dailyEclipseKindRu(f.Kind, false) + " " + forecastEventTypeRu(f.Type)
+	}
+	if strings.HasPrefix(f.Type, "lunation") {
+		pe.Kind = forecastEventTypeRu(f.Type)
+	}
+	if f.Type == "config" {
+		pe.Type = forecastConfigTypeRu(f.Kind)
+		pe.Planet = ""
+		pe.Apex = forecastPlanetRuByCode(f.Apex)
+	}
+	return pe
+}
+
+func forecastPromptEvents(facts []ForecastFact) []forecastPromptEvent {
+	out := make([]forecastPromptEvent, 0, len(facts))
+	for _, f := range facts {
+		out = append(out, forecastFactToPrompt(f))
+	}
+	return out
+}
+
+func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
+	// Одинаковые конфигурации из разных снимков схлопываем в одну запись
+	// (берём максимальную силу и общий интервал), иначе промпт раздувается.
+	type agg struct {
+		iv ForecastConfigInterval
+	}
+	uniq := map[string]*agg{}
+	for _, iv := range ivs {
+		key := iv.Type + "|" + strings.Join(iv.Planets, ",") + "|" + iv.Apex
+		a, ok := uniq[key]
+		if !ok {
+			uniq[key] = &agg{iv: iv}
+			continue
+		}
+		if iv.Strength > a.iv.Strength {
+			a.iv.Strength = iv.Strength
+		}
+		if iv.From < a.iv.From {
+			a.iv.From = iv.From
+		}
+		if iv.To > a.iv.To {
+			a.iv.To = iv.To
+		}
+	}
+	list := make([]ForecastConfigInterval, 0, len(uniq))
+	for _, a := range uniq {
+		list = append(list, a.iv)
+	}
+	sort.SliceStable(list, func(i, j int) bool { return list[i].Strength > list[j].Strength })
+	if len(list) > 24 {
+		list = list[:24]
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, iv := range list {
+		names := make([]string, 0, len(iv.Planets))
+		for _, p := range iv.Planets {
+			names = append(names, forecastPlanetRuByCode(p))
+		}
+		m := map[string]any{
+			"type":     forecastConfigTypeRu(iv.Type),
+			"planets":  names,
+			"from":     forecastDateYMD(iv.From),
+			"to":       forecastDateYMD(iv.To),
+			"strength": iv.Strength,
+		}
+		if iv.Apex != "" {
+			m["apex"] = forecastPlanetRuByCode(iv.Apex)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func forecastPromptEmphasis(e []ForecastEmphasis) []map[string]any {
+	if len(e) > 6 {
+		e = e[:6]
+	}
+	out := make([]map[string]any, 0, len(e))
+	for _, x := range e {
+		out = append(out, map[string]any{"house": x.House, "score": x.Score})
+	}
+	return out
+}
+
+func forecastPromptRulers(r []ForecastRuler) []map[string]any {
+	out := make([]map[string]any, 0, len(r))
+	for _, x := range r {
+		out = append(out, map[string]any{
+			"planet": forecastPlanetRuByCode(x.Planet),
+			"sign":   astro.GetSignRu(x.Sign),
+			"house":  x.House,
+			"weight": x.Weight,
+		})
+	}
+	return out
+}
+
+func forecastPromptJones(j astro.JonesFigure) map[string]any {
+	m := map[string]any{"type": j.Type, "span": j.Span, "gap": j.Gap}
+	if j.Base != "" {
+		m["base"] = j.Base
+	}
+	if j.Handle != "" {
+		m["handle"] = forecastPlanetRuByCode(j.Handle)
+	}
+	return m
+}
+
+func forecastPromptRetrogrades(rs []ForecastRetrograde) []map[string]any {
+	out := make([]map[string]any, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, map[string]any{
+			"planet": forecastPlanetRuByCode(r.Planet),
+			"from":   forecastDateYMD(r.From),
+			"to":     forecastDateYMD(r.To),
+		})
+	}
+	return out
+}
+
+// forecastPromptData — payload для промпта: единый JSON с полями юнита.
+func forecastPromptData(unit ForecastUnitFacts, configs []ForecastConfigInterval, retros []ForecastRetrograde, jones *astro.JonesFigure) string {
+	payload := map[string]any{
+		"events": forecastPromptEvents(unit.Events),
+	}
+	if len(configs) > 0 {
+		payload["configurations"] = forecastPromptConfigs(configs)
+	}
+	if len(unit.Emphasis) > 0 {
+		payload["emphasis"] = forecastPromptEmphasis(unit.Emphasis)
+	}
+	if len(unit.Rulers) > 0 {
+		payload["rulers"] = forecastPromptRulers(unit.Rulers)
+	}
+	if jones != nil {
+		payload["jones"] = forecastPromptJones(*jones)
+	}
+	if len(retros) > 0 {
+		payload["retrogrades"] = forecastPromptRetrogrades(retros)
+	}
+	b, _ := json.Marshal(payload)
+	return string(b)
+}
+
+// forecastDefaultYearPrompt — запасной промпт, если нет prompts/forecast_year.txt.
+const forecastDefaultYearPrompt = `Ты — опытный астролог. Составь прогноз на {{PERIOD}} для {{SUBJECT}}.
+Данные (факты): {{DATA}}
+Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
+{"summary":"1–2 абзаца, 400–900 символов","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"120–350 символов"}
+Правила: highlights — 3–6 самых важных событий, fact — id из списка событий, дата совпадает с событием; spheres — только те сферы (career, love, money, health, home, growth), для которых в фактах есть основания; если оснований нет — не включай сферу. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+
+const forecastDefaultMonthPrompt = `Ты — опытный астролог. Составь прогноз на {{PERIOD}} для {{SUBJECT}}.
+Данные (факты месяца): {{DATA}}
+Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
+{"summary":"250–700 символов","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}]}
+Правила: highlights — 2–4 ключевых события, fact — id из списка событий, дата совпадает с событием. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+
+func forecastReadPrompt(file, fallback string) string {
+	if data, err := os.ReadFile(file); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		return string(data)
+	}
+	return fallback
+}
+
+func forecastFillPrompt(tmpl, period, subject, data string) string {
+	out := strings.ReplaceAll(tmpl, "{{PERIOD}}", period)
+	out = strings.ReplaceAll(out, "{{SUBJECT}}", subject)
+	out = strings.ReplaceAll(out, "{{DATA}}", data)
+	return out
+}
+
+// forecastJSONObject вырезает первый JSON-объект из ответа модели.
+func forecastJSONObject(s string) (string, bool) {
+	i := strings.Index(s, "{")
+	j := strings.LastIndex(s, "}")
+	if i < 0 || j <= i {
+		return "", false
+	}
+	return s[i : j+1], true
+}
+
+// forecastExtractError — короткая причина, если ответ модели не JSON.
+func forecastExtractError(s string) string {
+	if len(s) > 120 {
+		return s[:120]
+	}
+	return s
+}
+
+// forecastAllowedSpheres — оставляет только известные сферы и непустые строки.
+func forecastCleanSpheres(in map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, k := range forecastSphereKeys {
+		if v := strings.TrimSpace(in[k]); v != "" {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// forecastNormalizeHighlights — проверяет ссылки на факты и даты.
+func forecastNormalizeHighlights(hs []ForecastHighlight, facts []ForecastFact) []ForecastHighlight {
+	byID := make(map[string]ForecastFact, len(facts))
+	byDate := map[string]bool{}
+	for _, f := range facts {
+		byID[f.ID] = f
+		byDate[forecastDateYMD(f.Date)] = true
+	}
+	out := make([]ForecastHighlight, 0, len(hs))
+	for _, h := range hs {
+		h.Text = strings.TrimSpace(h.Text)
+		h.Fact = strings.TrimSpace(h.Fact)
+		h.Date = strings.TrimSpace(h.Date)
+		if h.Text == "" {
+			continue
+		}
+		if f, ok := byID[h.Fact]; ok {
+			h.Date = forecastDateYMD(f.Date)
+			out = append(out, h)
+			continue
+		}
+		// Модель могла указать не id, а дату события — это допустимо.
+		if h.Date != "" && byDate[h.Date[:minInt(len(h.Date), 10)]] {
+			h.Date = h.Date[:10]
+			h.Fact = ""
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// forecastParseYearDraft разбирает ответ модели на годовой юнит.
+func forecastParseYearDraft(reply string, facts []ForecastFact) (ForecastTextUnit, bool) {
+	raw, ok := forecastJSONObject(reply)
+	if !ok {
+		return ForecastTextUnit{}, false
+	}
+	var d ForecastTextUnit
+	if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		return ForecastTextUnit{}, false
+	}
+	d.Summary = strings.TrimSpace(d.Summary)
+	d.Advice = strings.TrimSpace(d.Advice)
+	d.Spheres = forecastCleanSpheres(d.Spheres)
+	d.Highlights = forecastNormalizeHighlights(d.Highlights, facts)
+	if d.Summary == "" {
+		return ForecastTextUnit{}, false
+	}
+	return d, true
+}
+
+// forecastParseMonthDraft разбирает ответ модели на месячный юнит.
+func forecastParseMonthDraft(reply string, facts []ForecastFact) (ForecastTextUnit, bool) {
+	unit, ok := forecastParseYearDraft(reply, facts)
+	if !ok {
+		return ForecastTextUnit{}, false
+	}
+	// У месяца только summary и highlights.
+	unit.Spheres = nil
+	unit.Advice = ""
+	return unit, true
+}
+
+// Лимиты ответа reasoning-модели: 6000–8000 токенов уходят в размышления,
+// поэтому на публичный юнит стартуем с 8000 и поднимаем до 16000.
+const (
+	forecastLLMInitialTokens = 8000
+	forecastLLMMaxTokens     = 16000
+)
+
+// forecastCallUnitLLM вызывает модель и разбирает годовой/месячный юнит.
+// Повторяет запрос при обрезанном ответе (finish=length) и невалидном JSON.
+func forecastCallUnitLLM(prompt string, facts []ForecastFact, monthly bool) (ForecastTextUnit, string, error) {
+	models := resolveChatModels()
+	if len(models) == 0 {
+		return ForecastTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
+	}
+	var lastErr error
+	for _, model := range models {
+		limit := forecastLLMInitialTokens
+		q := prompt
+		for tries := 0; tries < 4; tries++ {
+			reply, err := chatCompleteLLMEx(model, q, limit, 0.6)
+			if err != nil {
+				lastErr = err
+				break
+			}
+			text := strings.TrimSpace(reply.Text)
+			if reply.FinishReason == "length" && limit < forecastLLMMaxTokens {
+				lastErr = fmt.Errorf("%s: ответ обрезан (finish=length, reasoning=%d), поднимаем max_tokens", model, reply.ReasoningTokens)
+				next := limit * 2
+				if next > forecastLLMMaxTokens {
+					next = forecastLLMMaxTokens
+				}
+				limit = next
+				q = prompt
+				continue
+			}
+			if text == "" {
+				lastErr = fmt.Errorf("%s: пустой ответ (finish=%s, reasoning=%d)", model, reply.FinishReason, reply.ReasoningTokens)
+				break
+			}
+			var unit ForecastTextUnit
+			var ok bool
+			if monthly {
+				unit, ok = forecastParseMonthDraft(text, facts)
+			} else {
+				unit, ok = forecastParseYearDraft(text, facts)
+			}
+			if ok {
+				return unit, model, nil
+			}
+			lastErr = fmt.Errorf("%s: невалидный JSON прогноза: %s", model, forecastExtractError(text))
+			q = prompt + "\n\nВерни строго корректный JSON по схеме из задания, без markdown и пояснений. Предыдущий ответ не разобрался."
+			// Не сбрасываем лимит вниз: следующий повтор может снова упереться
+			// в размышления reasoning-модели.
+			if limit < forecastLLMMaxTokens {
+				limit = forecastLLMMaxTokens
+			}
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("все модели недоступны")
+	}
+	return ForecastTextUnit{}, "", lastErr
+}
+
+// forecastEnsureFacts вычисляет и сохраняет факты года, если файлов нет или
+// версия устарела. force — пересчитать всегда. Возвращает путь к facts.json
+// после успешного сохранения/проверки.
+func forecastEnsureFacts(ctx context.Context, calc *astro.Calculator, year int, force bool) error {
+	if !force {
+		if facts, err := forecastLoadFacts(year); err == nil && facts.Year == year {
+			if _, errSigns := os.Stat(forecastSignPath(year, 11)); errSigns == nil {
+				return nil
+			}
+		}
+	}
+	facts, signs, err := forecastComputeFacts(ctx, calc, year)
+	if err != nil {
+		return err
+	}
+	return forecastWriteFacts(facts, signs)
+}
+
+// forecastTranslateText переводит строку через тот же публичный сервис,
+// что использует /api/translate (clients5.google.com).
+func forecastTranslateText(text, from, to string) (string, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", nil
+	}
+	u := fmt.Sprintf("https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=%s&tl=%s&q=%s",
+		url.QueryEscape(from), url.QueryEscape(to), url.QueryEscape(text))
+	client := &http.Client{Timeout: 25 * time.Second}
+	resp, err := client.Get(u)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("translate: HTTP %d", resp.StatusCode)
+	}
+	var raw []any
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return "", fmt.Errorf("translate: ответ не JSON: %w", err)
+	}
+	if len(raw) == 0 {
+		return "", fmt.Errorf("translate: пустой ответ")
+	}
+	switch v := raw[0].(type) {
+	case string:
+		return v, nil
+	case []any:
+		if len(v) > 0 {
+			if s, ok := v[0].(string); ok {
+				return s, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("translate: неожиданный формат ответа")
+}
+
+// forecastTranslateUnit переводит все поля юнита RU -> EN.
+func forecastTranslateUnit(unit ForecastTextUnit, from, to string) (ForecastTextUnit, error) {
+	out := ForecastTextUnit{}
+	var err error
+	if unit.Summary != "" {
+		if out.Summary, err = forecastTranslateText(unit.Summary, from, to); err != nil {
+			return out, err
+		}
+	}
+	if unit.Advice != "" {
+		if out.Advice, err = forecastTranslateText(unit.Advice, from, to); err != nil {
+			return out, err
+		}
+	}
+	if len(unit.Spheres) > 0 {
+		out.Spheres = map[string]string{}
+		keys := make([]string, 0, len(unit.Spheres))
+		for k := range unit.Spheres {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			tr, e := forecastTranslateText(unit.Spheres[k], from, to)
+			if e != nil {
+				return out, e
+			}
+			out.Spheres[k] = tr
+		}
+	}
+	for _, h := range unit.Highlights {
+		tr, e := forecastTranslateText(h.Text, from, to)
+		if e != nil {
+			return out, e
+		}
+		out.Highlights = append(out.Highlights, ForecastHighlight{Date: h.Date, Fact: h.Fact, Text: tr})
+	}
+	return out, nil
+}

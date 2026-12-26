@@ -12,6 +12,7 @@
 | `GET /api/v1/natal`, `synastry`, `period`, `period-series`, `natal-period`, `returns`, `calendar` | `astro.go` |
 | `GET /api/v1/geo?city=` → `{ok, city, timezone, lat, lon}`; `?q=`, `?lat=&lon=`, `?tz=1&lat=&lon=&time=` | `geo.go`, `geo_search.go`, `geo_timezone.go` |
 | `GET /api/daily` (отдаёт `html/data/daily.json`; `?sign=…` — знаковый прогноз дня) | `daily_file.go` |
+| `GET /api/v1/forecast/personal?year=&date=&time=&lat=&lon=&city=&hsys=&lang=&with_text=` — личный годовой прогноз (факты + ИИ-тексты) | `forecast_personal.go`, `forecast_personal_text.go`, `forecast_http.go` |
 | `GET /api/daily/sign?sign=7&date=…&offset=5&days=1` — whole-sign дома от Солнца, точные и фоновые аспекты | `daily_sign.go` |
 | `GET /api/translate` (прокси Google Translate с кэшем) | `main.go` |
 | `GET /healthz` | `main.go` |
@@ -151,3 +152,10 @@ site-cloud по loopback `/internal/llm-settings`; env/params-фолбэков �
   Репозиторий публичный: <https://github.com/damirmur/astro-core>.
 - Секреты в репозиторий не попадают: env и ключи — в `/home/dmyr/app/services/astro-core/*.env` (600).
   Новые зависимости от SE-кода должны оставаться AGPL-совместимыми.
+
+## Годовой прогноз (26.12.2026)
+
+`forecast_facts.go` / `forecast_text.go` / `forecast_generate.go`: статика
+`html/data/forecast/<год>/` (факты, знаки, тексты ru/en) и фоновый раннер
+`startForecastRunner` (текущий год, в декабре — следующий; `RUN_FORECAST_ONCE=1`,
+`FORECAST_DISABLED=1`). Подробности — `docs/agents/forecast.md` сайта.

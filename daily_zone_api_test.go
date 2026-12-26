@@ -139,3 +139,23 @@ func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestDailyMergeDayKeepsNewerAndOtherLang(t *testing.T) {
+	cur := dailyDay{
+		Date: "2026-12-27", Interpretation: "свежий RU", Model: "m1",
+		FetchedAt: "2026-12-27T10:00:00Z", Text: "текст",
+	}
+	gen := dailyDay{
+		Date: "2026-12-27", InterpretationEN: "fresh EN", Interpretation: "старый RU",
+		FetchedAt: "2026-12-27T09:00:00Z", TextEN: "text en",
+	}
+	got := dailyMergeDay(cur, gen)
+	if got.Interpretation != "свежий RU" || got.InterpretationEN != "fresh EN" || got.TextEN != "text en" || got.Text != "текст" {
+		t.Fatalf("слияние потеряло данные: %+v", got)
+	}
+	// Обратный порядок: свежее — gen, но RU из cur не должен теряться.
+	got = dailyMergeDay(gen, cur)
+	if got.Interpretation != "свежий RU" || got.InterpretationEN != "fresh EN" || got.Model != "m1" {
+		t.Fatalf("слияние выбрало неверную базу: %+v", got)
+	}
+}

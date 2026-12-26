@@ -215,3 +215,29 @@ func TestHandleDailySignMultiDayOffsets(t *testing.T) {
 		}
 	}
 }
+
+func TestHandleDailySignHeavyBusy(t *testing.T) {
+	t.Setenv("EPHE_PATH", testEphePath(t))
+	var releases []func()
+	for {
+		r, ok := heavy.tryAcquire()
+		if !ok {
+			break
+		}
+		releases = append(releases, r)
+	}
+	defer func() {
+		for _, r := range releases {
+			r()
+		}
+	}()
+	req := httptest.NewRequest(http.MethodGet, "/api/daily/sign?sign=7&date=2026-12-20&offset=5", nil)
+	w := httptest.NewRecorder()
+	handleDailySign(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("при занятом heavy-слоте код %d, ожидался 503: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After=%q", w.Header().Get("Retry-After"))
+	}
+}

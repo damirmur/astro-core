@@ -1,0 +1,647 @@
+package main
+
+// forecast_personal_text.go — тексты личного годового прогноза (RU и EN).
+//
+// Годовой юнит и 12 помесячных генерируются отдельными вызовами LLM по
+// фактам личной карты (транзиты, дома, окна резонанса). EN — переводом RU.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/damirmur/swisseph_build/pkg/astro"
+)
+
+const (
+	personalTextsSchema = 1
+)
+
+// PersonalTextUnit — текст юнита личного прогноза.
+type PersonalTextUnit struct {
+	ForecastTextUnit
+	ResonanceNote string                     `json:"resonance_note,omitempty"`
+	Semantic      *ForecastSemanticResonance `json:"semantic,omitempty"`
+}
+
+// PersonalTextFile — тексты личного прогноза одного языка.
+type PersonalTextFile struct {
+	Schema      int                         `json:"schema"`
+	Version     string                      `json:"version"`
+	TargetYear  int                         `json:"target_year"`
+	Lang        string                      `json:"lang"`
+	ChartHash   string                      `json:"chart_hash"`
+	GeneratedAt string                      `json:"generated_at"`
+	Model       string                      `json:"model,omitempty"`
+	Year        PersonalTextUnit            `json:"year"`
+	Months      map[string]PersonalTextUnit `json:"months"`
+}
+
+func forecastPointRuName(key string) string {
+	switch key {
+	case "sun":
+		return "Солнце"
+	case "moon":
+		return "Луна"
+	case "mercury":
+		return "Меркурий"
+	case "venus":
+		return "Венера"
+	case "mars":
+		return "Марс"
+	case "jupiter":
+		return "Юпитер"
+	case "saturn":
+		return "Сатурн"
+	case "uranus":
+		return "Уран"
+	case "neptune":
+		return "Нептун"
+	case "pluto":
+		return "Плутон"
+	case "node":
+		return "Узел"
+	case "lilith":
+		return "Лилит"
+	case "asc":
+		return "Асцендент"
+	case "dsc":
+		return "Десцендент"
+	case "mc":
+		return "MC (середина неба)"
+	case "ic":
+		return "IC (основа неба)"
+	}
+	return key
+}
+
+func forecastHouseThemeRu(h int) string {
+	switch h {
+	case 1:
+		return "я, тело, инициатива"
+	case 2:
+		return "деньги, ресурсы, ценности"
+	case 3:
+		return "общение, обучение, ближние связи"
+	case 4:
+		return "дом, семья, корни"
+	case 5:
+		return "творчество, любовь, дети"
+	case 6:
+		return "работа, здоровье, рутина"
+	case 7:
+		return "партнёрство, брак, договоры"
+	case 8:
+		return "общие ресурсы, кризисы, трансформация"
+	case 9:
+		return "мировоззрение, дальние поездки, обучение"
+	case 10:
+		return "карьера, статус, цель"
+	case 11:
+		return "друзья, сообщества, планы"
+	case 12:
+		return "уединение, подсознание, завершение"
+	}
+	return ""
+}
+
+func forecastPersonalPromptEvents(events []ForecastFact) []map[string]any {
+	out := make([]map[string]any, 0, len(events))
+	for _, f := range events {
+		pe := forecastFactToPrompt(f)
+		m := map[string]any{
+			"id":   pe.ID,
+			"date": pe.Date,
+			"type": pe.Type,
+		}
+		if pe.Planet != "" {
+			m["planet"] = pe.Planet
+		}
+		if pe.Sign != "" {
+			m["sign"] = pe.Sign
+		}
+		if pe.House > 0 {
+			m["house"] = pe.House
+			m["house_theme"] = forecastHouseThemeRu(pe.House)
+		}
+		if pe.Aspect != "" {
+			m["aspect"] = pe.Aspect
+		}
+		if pe.Kind != "" {
+			m["kind"] = pe.Kind
+		}
+		if pe.Degree > 0 {
+			m["degree"] = pe.Degree
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func forecastAspectRuAngle(angle float64) string {
+	switch int(angle) {
+	case 0:
+		return "соединение (0°)"
+	case 60:
+		return "секстиль (60°)"
+	case 90:
+		return "квадрат (90°)"
+	case 120:
+		return "трин (120°)"
+	case 180:
+		return "оппозиция (180°)"
+	}
+	return fmt.Sprintf("%.0f°", angle)
+}
+
+func forecastResonancePrompt(res ForecastResonance) map[string]any {
+	wins := make([]map[string]any, 0, len(res.Windows))
+	for _, w := range res.Windows {
+		hits := make([]map[string]any, 0, len(w.Hits))
+		hs := append([]ForecastResonanceHit(nil), w.Hits...)
+		// Для промпта — не больше 8 самых сильных попаданий окна.
+		if len(hs) > 8 {
+			sortHits := func(i, j int) bool { return hs[i].Score > hs[j].Score }
+			for a := 1; a < len(hs); a++ {
+				for b := a; b > 0 && sortHits(b, b-1); b-- {
+					hs[b], hs[b-1] = hs[b-1], hs[b]
+				}
+			}
+			hs = hs[:8]
+		}
+		for _, h := range hs {
+			hm := map[string]any{
+				"date":   forecastDateYMD(h.Exact),
+				"planet": forecastPlanetRuByCode(h.Planet),
+				"target": forecastPointRuName(h.Target),
+				"aspect": forecastAspectRuAngle(h.Aspect),
+				"orb":    h.Orb,
+				"score":  h.Score,
+			}
+			if h.Moon {
+				hm["moon"] = true
+			}
+			hits = append(hits, hm)
+		}
+		m := map[string]any{
+			"from":  w.From,
+			"to":    w.To,
+			"score": w.Score,
+			"band":  w.Band,
+			"hits":  hits,
+		}
+		if w.Config != "" {
+			m["config"] = forecastConfigTypeRu(w.Config)
+		}
+		wins = append(wins, m)
+	}
+	return map[string]any{
+		"score":   res.Score,
+		"band":    res.Band,
+		"windows": wins,
+	}
+}
+
+func forecastPersonalNatalPrompt(f *PersonalForecastFacts) map[string]any {
+	pts := make([]map[string]any, 0, len(f.Points))
+	for _, p := range f.Points {
+		pts = append(pts, map[string]any{
+			"point":   forecastPointRuName(p.Key),
+			"sign":    astro.GetSignRu(p.Sign),
+			"degree":  round2(p.Degree),
+			"house":   p.House,
+			"cluster": p.Cluster,
+		})
+	}
+	cls := make([]map[string]any, 0, len(f.Clusters))
+	for _, c := range f.Clusters {
+		members := make([]string, 0, len(c.Members))
+		for _, key := range c.Members {
+			members = append(members, forecastPointRuName(key))
+		}
+		m := map[string]any{"members": members, "weight": c.Weight}
+		if len(c.Configs) > 0 {
+			cfgs := make([]string, 0, len(c.Configs))
+			for _, ct := range c.Configs {
+				cfgs = append(cfgs, forecastConfigTypeRu(ct))
+			}
+			m["configs"] = cfgs
+		}
+		cls = append(cls, m)
+	}
+	natalCfg := make([]map[string]any, 0, len(f.Patterns.Natal.Configurations))
+	for _, c := range f.Patterns.Natal.Configurations {
+		names := make([]string, 0, len(c.Planets))
+		for _, p := range c.Planets {
+			names = append(names, forecastPlanetRuByCode(p))
+		}
+		m := map[string]any{"type": forecastConfigTypeRu(c.Type), "planets": names, "strength": c.Strength}
+		if c.Apex != "" {
+			m["apex"] = forecastPlanetRuByCode(c.Apex)
+		}
+		natalCfg = append(natalCfg, m)
+	}
+	return map[string]any{
+		"asc_sign":  astro.GetSignRu(f.AscSign),
+		"sun_sign":  astro.GetSignRu(f.SunSign),
+		"moon_sign": astro.GetSignRu(f.MoonSign),
+		"points":    pts,
+		"clusters":  cls,
+		"jones":     forecastPromptJones(f.Patterns.Natal.Jones),
+		"patterns":  natalCfg,
+	}
+}
+
+// forecastPersonalAnchorSign — знак-якорь для смыслового сравнения: Asc, иначе Солнце.
+func forecastPersonalAnchorSign(f *PersonalForecastFacts) int {
+	if f.AscSign >= 0 && f.AscSign < 12 {
+		return f.AscSign
+	}
+	if f.SunSign >= 0 && f.SunSign < 12 {
+		return f.SunSign
+	}
+	return 0
+}
+
+// forecastSignForecastPrompt — публичный прогноз знака-якоря (RU) для
+// второстепенного смыслового сравнения; nil, если тексты знака ещё не готовы.
+func forecastSignForecastPrompt(f *PersonalForecastFacts, month int) map[string]any {
+	sign := forecastPersonalAnchorSign(f)
+	t := forecastLoadTexts(f.Year, "ru")
+	block, ok := t.Signs[strconv.Itoa(sign)]
+	if !ok {
+		return nil
+	}
+	var unit ForecastTextUnit
+	if month <= 0 {
+		unit = block.Year
+	} else {
+		unit = block.Months[strconv.Itoa(month)]
+	}
+	if strings.TrimSpace(unit.Summary) == "" {
+		return nil
+	}
+	m := map[string]any{
+		"sign":    astro.GetSignRu(sign),
+		"summary": unit.Summary,
+	}
+	if len(unit.Spheres) > 0 {
+		m["spheres"] = unit.Spheres
+	}
+	if len(unit.Highlights) > 0 {
+		hs := make([]map[string]string, 0, len(unit.Highlights))
+		for _, h := range unit.Highlights {
+			hs = append(hs, map[string]string{"date": h.Date, "text": h.Text})
+		}
+		m["highlights"] = hs
+	}
+	return m
+}
+
+func forecastPersonalYearPrompt(f *PersonalForecastFacts) string {
+	tmpl := forecastReadPrompt("prompts/forecast_personal_year.txt", forecastDefaultPersonalYearPrompt)
+	payload := map[string]any{
+		"year":          f.Year,
+		"natal":         forecastPersonalNatalPrompt(f),
+		"events":        forecastPersonalPromptEvents(f.Annual.Events),
+		"resonance":     forecastResonancePrompt(f.Annual.Resonance),
+		"sign_forecast": forecastSignForecastPrompt(f, 0),
+	}
+	b, _ := json.Marshal(payload)
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз по натальной карте", string(b))
+}
+
+func forecastPersonalMonthPrompt(f *PersonalForecastFacts, m int) string {
+	tmpl := forecastReadPrompt("prompts/forecast_personal_month.txt", forecastDefaultPersonalMonthPrompt)
+	key := strconv.Itoa(m)
+	mu := f.Months[key]
+	payload := map[string]any{
+		"year":             f.Year,
+		"month":            m,
+		"natal":            forecastPersonalNatalPrompt(f),
+		"events":           forecastPersonalPromptEvents(mu.Events),
+		"resonance":        forecastResonancePrompt(mu.Resonance),
+		"transit_patterns": forecastPersonalPromptConfigs(mu.TransitPatterns),
+		"sign_forecast":    forecastSignForecastPrompt(f, m),
+	}
+	b, _ := json.Marshal(payload)
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз по натальной карте", string(b))
+}
+
+func forecastPersonalPromptConfigs(cs []astro.Configuration) []map[string]any {
+	out := make([]map[string]any, 0, len(cs))
+	for _, c := range cs {
+		names := make([]string, 0, len(c.Planets))
+		for _, p := range c.Planets {
+			names = append(names, forecastPlanetRuByCode(p))
+		}
+		m := map[string]any{"type": forecastConfigTypeRu(c.Type), "planets": names, "strength": c.Strength}
+		if c.Apex != "" {
+			m["apex"] = forecastPlanetRuByCode(c.Apex)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+const forecastDefaultPersonalYearPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по натальной карте.
+Факты (JSON): натал (точки, кластеры, фигуры, конфигурации), события года, окна резонанса (транзитные планеты к натальным точкам с оценкой силы).
+{{DATA}}
+
+Требования к формату: верни ТОЛЬКО корректный JSON без markdown и пояснений:
+{"summary":"1–2 абзаца, 400–900 символов — главная тема года для этого человека","highlights":[{"date":"YYYY-MM-DD","fact":"id события из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"120–350 символов","resonance_note":"80–250 символов — как внутренние тенденции поддерживаются внешними транзитами, со ссылкой на самые сильные окна резонанса","semantic":{"score":0,"support":["..."],"conflict":["..."],"note":"60–200 символов — насколько публичный прогноз знака-якоря поддерживает или спорит с личными тенденциями"}}
+Правила: highlights — 3–6 событий, fact — id из events, дата совпадает; spheres — только те сферы из career, love, money, health, home, growth, для которых есть основания (150–450 символов); semantic — смысловое сравнение с sign_forecast: score 0–100 (100 — полное согласие тем), support/conflict — 1–3 коротких пункта со ссылкой на темы, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON, не выдумывай; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
+
+const forecastDefaultPersonalMonthPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по натальной карте.
+Факты месяца (JSON): натал, события месяца, окна резонанса, транзитные конфигурации.
+{{DATA}}
+
+Требования к формату: верни ТОЛЬКО корректный JSON без markdown и пояснений:
+{"summary":"250–700 символов — тема месяца","highlights":[{"date":"YYYY-MM-DD","fact":"id события из списка","text":"80–250 символов"}],"resonance_note":"60–200 символов — насколько внешние транзиты поддерживают внутренние тенденции в этом месяце","semantic":{"score":0,"support":["..."],"conflict":["..."],"note":"60–200 символов — сравнение с публичным прогнозом знака-якоря"}}
+Правила: highlights — 2–4 события, fact — id из events, дата совпадает; semantic — сравнение с sign_forecast: score 0–100, support/conflict — 1–3 коротких пункта, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
+
+// forecastParsePersonalUnitDraft разбирает ответ модели в PersonalTextUnit.
+func forecastParsePersonalUnitDraft(reply string, facts []ForecastFact) (PersonalTextUnit, bool) {
+	raw, ok := forecastJSONObject(reply)
+	if !ok {
+		return PersonalTextUnit{}, false
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &rawMap); err != nil {
+		return PersonalTextUnit{}, false
+	}
+	var u ForecastTextUnit
+	if err := json.Unmarshal([]byte(raw), &u); err != nil {
+		return PersonalTextUnit{}, false
+	}
+	u.Summary = strings.TrimSpace(u.Summary)
+	u.Advice = strings.TrimSpace(u.Advice)
+	u.Spheres = forecastCleanSpheres(u.Spheres)
+	u.Highlights = forecastNormalizeHighlights(u.Highlights, facts)
+	if u.Summary == "" {
+		return PersonalTextUnit{}, false
+	}
+	pt := PersonalTextUnit{ForecastTextUnit: u}
+	if v, ok := rawMap["resonance_note"]; ok {
+		_ = json.Unmarshal(v, &pt.ResonanceNote)
+		pt.ResonanceNote = strings.TrimSpace(pt.ResonanceNote)
+	}
+	if v, ok := rawMap["semantic"]; ok && len(v) > 0 && string(v) != "null" {
+		var sem struct {
+			Score    int      `json:"score"`
+			Support  []string `json:"support"`
+			Conflict []string `json:"conflict"`
+			Note     string   `json:"note"`
+		}
+		if json.Unmarshal(v, &sem) == nil {
+			sem.Score = forecastClampScore(sem.Score)
+			sem.Note = strings.TrimSpace(sem.Note)
+			sem.Support = forecastTrimStrings(sem.Support, 4)
+			sem.Conflict = forecastTrimStrings(sem.Conflict, 4)
+			pt.Semantic = &ForecastSemanticResonance{
+				Score: sem.Score, Band: forecastSemanticBand(sem.Score),
+				Support: sem.Support, Conflict: sem.Conflict, Note: sem.Note,
+			}
+		}
+	}
+	return pt, true
+}
+
+func forecastClampScore(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func forecastTrimStrings(in []string, max int) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		out = append(out, s)
+		if len(out) >= max {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// forecastSemanticBand — полоса смыслового резонанса по score 0–100.
+func forecastSemanticBand(score int) string {
+	switch {
+	case score >= 70:
+		return "support"
+	case score >= 45:
+		return "neutral"
+	default:
+		return "conflict"
+	}
+}
+
+// forecastCallPersonalUnitLLM — вызов модели для личного юнита.
+func forecastCallPersonalUnitLLM(prompt string, facts []ForecastFact, monthly bool) (PersonalTextUnit, string, error) {
+	models := resolveChatModels()
+	if len(models) == 0 {
+		return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
+	}
+	var lastErr error
+	for _, model := range models {
+		limit := forecastLLMInitialTokens
+		q := prompt
+		for tries := 0; tries < 4; tries++ {
+			reply, err := chatCompleteLLMEx(model, q, limit, 0.6)
+			if err != nil {
+				lastErr = err
+				break
+			}
+			text := strings.TrimSpace(reply.Text)
+			if reply.FinishReason == "length" && limit < forecastLLMMaxTokens {
+				lastErr = fmt.Errorf("%s: ответ обрезан (finish=length, reasoning=%d), поднимаем max_tokens", model, reply.ReasoningTokens)
+				next := limit * 2
+				if next > forecastLLMMaxTokens {
+					next = forecastLLMMaxTokens
+				}
+				limit = next
+				q = prompt
+				continue
+			}
+			if text == "" {
+				lastErr = fmt.Errorf("%s: пустой ответ (finish=%s, reasoning=%d)", model, reply.FinishReason, reply.ReasoningTokens)
+				break
+			}
+			u, ok := forecastParsePersonalUnitDraft(text, facts)
+			if ok {
+				if monthly {
+					u.Spheres = nil
+					u.Advice = ""
+				}
+				return u, model, nil
+			}
+			lastErr = fmt.Errorf("%s: невалидный JSON персонального прогноза: %s", model, forecastExtractError(text))
+			q = prompt + "\n\nВерни строго корректный JSON по схеме из задания, без markdown и пояснений. Предыдущий ответ не разобрался."
+			if limit < forecastLLMMaxTokens {
+				limit = forecastLLMMaxTokens
+			}
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("все модели недоступны")
+	}
+	return PersonalTextUnit{}, "", lastErr
+}
+
+func forecastTranslatePersonalUnit(u PersonalTextUnit, from, to string) (PersonalTextUnit, error) {
+	base, err := forecastTranslateUnit(u.ForecastTextUnit, from, to)
+	if err != nil {
+		return PersonalTextUnit{}, err
+	}
+	out := PersonalTextUnit{ForecastTextUnit: base}
+	if strings.TrimSpace(u.ResonanceNote) != "" {
+		out.ResonanceNote, err = forecastTranslateText(u.ResonanceNote, from, to)
+		if err != nil {
+			return out, err
+		}
+	}
+	if u.Semantic != nil {
+		sem := &ForecastSemanticResonance{Score: u.Semantic.Score, Band: u.Semantic.Band}
+		if sem.Note, err = forecastTranslateText(u.Semantic.Note, from, to); err != nil {
+			return out, err
+		}
+		for _, s := range u.Semantic.Support {
+			tr, e := forecastTranslateText(s, from, to)
+			if e != nil {
+				return out, e
+			}
+			sem.Support = append(sem.Support, tr)
+		}
+		for _, s := range u.Semantic.Conflict {
+			tr, e := forecastTranslateText(s, from, to)
+			if e != nil {
+				return out, e
+			}
+			sem.Conflict = append(sem.Conflict, tr)
+		}
+		out.Semantic = sem
+	}
+	return out, nil
+}
+
+// Переменные для подмены в тестах.
+var (
+	forecastPersonalLLMCall = forecastCallPersonalUnitLLM
+	forecastPersonalTrFn    = forecastTranslatePersonalUnit
+)
+
+// forecastGeneratePersonalTexts — генерирует личные тексты года.
+// Сначала русские (год + 12 месяцев), затем при lang=en перевод.
+func forecastGeneratePersonalTexts(ctx context.Context, f *PersonalForecastFacts, lang string) (*PersonalTextFile, error) {
+	if lang != "en" {
+		lang = "ru"
+	}
+	ru := &PersonalTextFile{
+		Schema:     personalTextsSchema,
+		Version:    personalFactsVersion,
+		TargetYear: f.Year,
+		Lang:       "ru",
+		ChartHash:  f.ChartHash,
+		Months:     map[string]PersonalTextUnit{},
+	}
+	// Год и 12 месяцев — параллельно, не больше 3 запросов к LLM сразу.
+	type job struct {
+		month int // 0 — год
+	}
+	jobs := make(chan job, 13)
+	for m := 1; m <= 12; m++ {
+		jobs <- job{month: m}
+	}
+	jobs <- job{month: 0}
+	close(jobs)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	yearModel := ""
+	for w := 0; w < 3; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				mu.Lock()
+				stop := firstErr != nil || ctx.Err() != nil
+				mu.Unlock()
+				if stop {
+					continue
+				}
+				var u PersonalTextUnit
+				var model string
+				var err error
+				if j.month == 0 {
+					u, model, err = forecastPersonalLLMCall(forecastPersonalYearPrompt(f), f.Annual.Events, false)
+				} else {
+					key := strconv.Itoa(j.month)
+					u, _, err = forecastPersonalLLMCall(forecastPersonalMonthPrompt(f, j.month), f.Months[key].Events, true)
+				}
+				mu.Lock()
+				if err != nil {
+					if firstErr == nil {
+						if j.month == 0 {
+							firstErr = fmt.Errorf("личный год %d: %w", f.Year, err)
+						} else {
+							firstErr = fmt.Errorf("личный месяц %d: %w", j.month, err)
+						}
+					}
+				} else if j.month == 0 {
+					ru.Year = u
+					yearModel = model
+				} else {
+					ru.Months[strconv.Itoa(j.month)] = u
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	ru.Model = yearModel
+	ru.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+	if lang == "ru" {
+		return ru, nil
+	}
+	en := &PersonalTextFile{
+		Schema:     personalTextsSchema,
+		Version:    personalFactsVersion,
+		TargetYear: f.Year,
+		Lang:       "en",
+		ChartHash:  f.ChartHash,
+		Months:     map[string]PersonalTextUnit{},
+		Model:      "translate",
+	}
+	var err error
+	if en.Year, err = forecastPersonalTrFn(ru.Year, "ru", "en"); err != nil {
+		return nil, err
+	}
+	for m := 1; m <= 12; m++ {
+		key := strconv.Itoa(m)
+		u, err := forecastPersonalTrFn(ru.Months[key], "ru", "en")
+		if err != nil {
+			return nil, err
+		}
+		en.Months[key] = u
+	}
+	en.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+	return en, nil
+}

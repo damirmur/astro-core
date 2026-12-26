@@ -675,7 +675,9 @@ func processDailyZones(t fileTask, now time.Time) {
 	jobsByZone := make([][]zoneJob, len(zones))
 	for i, z := range zones {
 		path := dailyZonePath(outPath, z.off)
+		dailyZoneFileMu.Lock()
 		df, have := dailyLoadAndPrune(path, city, z.want)
+		dailyZoneFileMu.Unlock()
 		files[i], haves[i] = df, have
 		shifted := shiftCompactEvents(allUTC, time.UTC, z.loc)
 		byDay := groupEventsByDay(shifted, z.loc)
@@ -756,12 +758,36 @@ func processDailyZones(t fileTask, now time.Time) {
 			if len(files[i].Days) == 0 {
 				return
 			}
-			files[i].UpdatedAt = now.UTC().Format(time.RFC3339)
-			files[i].City = city
-			files[i].TZ = z.loc.String()
-			files[i].UTCOffset = float64(z.off)
-			saveDailyFile(dailyZonePath(outPath, z.off), files[i])
-			log.Printf("Задачи: %s — зона %s: сохранено дней %d", t.ID, dailyZoneFileName(z.off), len(files[i].Days))
+			// Слияние с тем, что могло появиться на диске, пока шёл расчёт
+			// (ленивая генерация дня из /api/daily?offset=… пишет те же файлы
+			// под dailyZoneFileMu): не теряем свежий день и второй язык.
+			path := dailyZonePath(outPath, z.off)
+			dailyZoneFileMu.Lock()
+			df, diskHave := dailyLoadAndPrune(path, city, z.want)
+			for _, d := range z.want {
+				gen, ok := haves[i][d]
+				if !ok {
+					continue
+				}
+				if cur, exists := diskHave[d]; exists {
+					diskHave[d] = dailyMergeDay(cur, gen)
+				} else {
+					diskHave[d] = gen
+				}
+			}
+			dailyBuildDays(df, diskHave, z.want)
+			if len(df.Days) == 0 {
+				dailyZoneFileMu.Unlock()
+				return
+			}
+			df.UpdatedAt = now.UTC().Format(time.RFC3339)
+			df.City = city
+			df.TZ = z.loc.String()
+			df.UTCOffset = float64(z.off)
+			saveDailyFile(path, df)
+			n := len(df.Days)
+			dailyZoneFileMu.Unlock()
+			log.Printf("Задачи: %s — зона %s: сохранено дней %d", t.ID, dailyZoneFileName(z.off), n)
 		}(i, group)
 	}
 	zoneWG.Wait()
@@ -938,8 +964,49 @@ func dailyEventLine(e astro.CompactEvent, loc *time.Location, lunarDay int, en b
 			}
 			return fmt.Sprintf("%s %s %s", hhmm, dailyPlanetGlyph(e.Planets[0], lunarDay), dir)
 		}
+	case "eclS", "eclL":
+		kind := dailyEclipseKindRu(e.Aspect, en)
+		if en {
+			if e.Type == "eclS" {
+				return fmt.Sprintf("%s Solar eclipse (%s)", hhmm, kind)
+			}
+			return fmt.Sprintf("%s Lunar eclipse (%s)", hhmm, kind)
+		}
+		body := "Солнечное"
+		if e.Type == "eclL" {
+			body = "Лунное"
+		}
+		return fmt.Sprintf("%s %s затмение (%s)", hhmm, body, kind)
 	}
 	return ""
+}
+
+// dailyEclipseKindRu — вид затмения из поля Aspect события eclS/eclL.
+func dailyEclipseKindRu(kind string, en bool) string {
+	ru := map[string]string{
+		"total":     "полное",
+		"annular":   "кольцеобразное",
+		"hybrid":    "гибридное",
+		"partial":   "частное",
+		"penumbral": "полутеневое",
+	}
+	enNames := map[string]string{
+		"total":     "total",
+		"annular":   "annular",
+		"hybrid":    "hybrid",
+		"partial":   "partial",
+		"penumbral": "penumbral",
+	}
+	if en {
+		if s, ok := enNames[kind]; ok {
+			return s
+		}
+		return kind
+	}
+	if s, ok := ru[kind]; ok {
+		return s
+	}
+	return kind
 }
 
 // dailyTextZoneLabel — подпись пояса в готовом тексте дня: «мск» для Москвы,
@@ -1110,7 +1177,7 @@ func dailyLegend() string {
 		}
 		fmt.Fprintf(&b, "%s=%s", a, dailyAspectRu(a))
 	}
-	b.WriteString("\nТипы событий (t): exA=точный аспект, lunD=лунный день (s=номер дня), chS=смена знака (s=новый знак), noC=Луна без курса, r=смена направления (r: 0 прямое, 1 ретроградное)")
+	b.WriteString("\nТипы событий (t): exA=точный аспект, lunD=лунный день (s=номер дня), chS=смена знака (s=новый знак), noC=Луна без курса, r=смена направления (r: 0 прямое, 1 ретроградное), eclS=солнечное затмение, eclL=лунное затмение (a: total/annular/hybrid/partial/penumbral)")
 	return b.String()
 }
 
@@ -1183,7 +1250,7 @@ func dailyLegendEn() string {
 		}
 		fmt.Fprintf(&b, "%s=%s", a[0], a[1])
 	}
-	b.WriteString("\nEvent types (t): exA=exact aspect, lunD=lunar day (s=day number), chS=sign ingress (s=new sign), noC=void-of-course Moon, r=station change (r: 0 direct, 1 retrograde)")
+	b.WriteString("\nEvent types (t): exA=exact aspect, lunD=lunar day (s=day number), chS=sign ingress (s=new sign), noC=void-of-course Moon, r=station change (r: 0 direct, 1 retrograde), eclS=solar eclipse, eclL=lunar eclipse (a: total/annular/hybrid/partial/penumbral)")
 	return b.String()
 }
 
