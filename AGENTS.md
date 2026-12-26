@@ -10,6 +10,7 @@
 | Путь | Файл |
 |---|---|
 | `GET /api/v1/natal`, `synastry`, `period`, `period-series`, `natal-period`, `returns`, `calendar` | `astro.go` |
+| `GET /api/v1/points`, `profections`, `progressions`, `directions`, `composite`, `midpoints` — условные методы (малые тела/жребии, профекции, вторичные прогрессии, дирекции, композит/Дэвисон, средние точки) | `derived_handlers.go` |
 | `GET /api/v1/geo?city=` → `{ok, city, timezone, lat, lon}`; `?q=`, `?lat=&lon=`, `?tz=1&lat=&lon=&time=` | `geo.go`, `geo_search.go`, `geo_timezone.go` |
 | `GET /api/daily` (отдаёт `html/data/daily.json`; `?sign=…` — знаковый прогноз дня) | `daily_file.go` |
 | `GET /api/v1/forecast/personal?year=&date=&time=&lat=&lon=&city=&hsys=&lang=&with_text=` — личный годовой прогноз (факты + ИИ-тексты) | `forecast_personal.go`, `forecast_personal_text.go`, `forecast_http.go` |
