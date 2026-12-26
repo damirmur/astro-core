@@ -56,6 +56,7 @@ type ForecastConfigInterval struct {
 	From     string   `json:"from"`
 	To       string   `json:"to"`
 	Houses   []int    `json:"houses,omitempty"`
+	Signs    []int    `json:"signs,omitempty"` // знаки участников (0-11), порядок как Planets
 }
 
 // ForecastEmphasis — вклад дома в акцент знакового прогноза.
@@ -374,6 +375,22 @@ func forecastConfigKey(c astro.Configuration) string {
 	return c.Type + "|" + strings.Join(ps, ",") + "|" + c.Apex
 }
 
+// forecastSignIndexByName переводит английское имя знака из patterns.go в 0-11.
+func forecastSignIndexByName(name string) (int, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, false
+	}
+	for k, v := range astro.SignDict {
+		if strings.EqualFold(v, name) {
+			if n, err := strconv.Atoi(k); err == nil && n >= 0 && n < 12 {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
 // forecastComputeSky считает снимки, Jones, конфигурации и ретрограды.
 func forecastComputeSky(calc *astro.Calculator, year int, events []astro.CalendarEvent) (ForecastSkyFacts, []ForecastConfigInterval, error) {
 	sky := ForecastSkyFacts{}
@@ -392,6 +409,10 @@ func forecastComputeSky(calc *astro.Calculator, year int, events []astro.Calenda
 	first := true
 	for _, st := range snapTimes {
 		positions := calc.PlanetPositions(st, ids)
+		posByID := make(map[int]astro.PlanetPoint, len(positions))
+		for _, p := range positions {
+			posByID[p.ID] = p
+		}
 		set := astro.DetectPatternsWithOrbs(positions, nil)
 		if first {
 			sky.Jones = set.Jones
@@ -404,13 +425,24 @@ func forecastComputeSky(calc *astro.Calculator, year int, events []astro.Calenda
 		for _, c := range set.Configurations {
 			key := forecastConfigKey(c)
 			cur[key] = true
+			cfgSigns := make([]int, len(c.Planets))
+			for i, name := range c.Planets {
+				if id, ok := forecastPlanetEnglishToID(name); ok {
+					if p, ok := posByID[id]; ok {
+						cfgSigns[i] = int(p.Longitude/30) % 12
+					}
+				}
+			}
 			if a, ok := active[key]; ok {
 				a.iv.To = dateStr
 				if c.Strength > a.iv.Strength {
 					a.iv.Strength = c.Strength
 				}
+				if len(a.iv.Signs) == 0 && len(cfgSigns) > 0 {
+					a.iv.Signs = cfgSigns
+				}
 				if c.Sign != "" && a.iv.Sign == nil {
-					if sg, err := strconv.Atoi(strings.TrimSpace(c.Sign)); err == nil && sg >= 0 && sg < 12 {
+					if sg, ok := forecastSignIndexByName(c.Sign); ok {
 						a.iv.Sign = intPtrForecast(sg)
 					}
 				}
@@ -422,9 +454,10 @@ func forecastComputeSky(calc *astro.Calculator, year int, events []astro.Calenda
 					Strength: c.Strength,
 					From:     dateStr,
 					To:       dateStr,
+					Signs:    cfgSigns,
 				}
 				if c.Sign != "" {
-					if sg, err := strconv.Atoi(strings.TrimSpace(c.Sign)); err == nil && sg >= 0 && sg < 12 {
+					if sg, ok := forecastSignIndexByName(c.Sign); ok {
 						iv.Sign = intPtrForecast(sg)
 					}
 				}
@@ -519,6 +552,10 @@ func forecastUnitEvents(used map[string]bool, events []astro.CalendarEvent, from
 			continue
 		}
 		f := forecastBuildFactFromCalendar(used, e)
+		if f.Type == "aspect" && len(f.Planets) == 2 && (f.Planets[0] == "1" || f.Planets[1] == "1") {
+			// Точные аспекты Луны к планетам — шум; лунации уже отдельные типы.
+			continue
+		}
 		out = append(out, f)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Date < out[j].Date })
@@ -726,10 +763,10 @@ func forecastComputeFacts(ctx context.Context, calc *astro.Calculator, year int)
 	yearEnd := time.Date(year+1, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	yearEvents := forecastUnitEvents(used, events, yearStart, yearEnd)
-	// Конфигурации как факты (для акцента домов и текстов).
+	// Конфигурации как факты (для акцента домов); без дублирования yearEvents.
 	configFacts := forecastConfigFacts(allConfigs)
-	configFacts = append(configFacts, yearEvents...)
-	configFacts = forecastSortFacts(configFacts)
+	yearAllFacts := append(append([]ForecastFact{}, yearEvents...), configFacts...)
+	yearAllFacts = forecastSortFacts(yearAllFacts)
 
 	facts := &ForecastFacts{
 		Schema:     forecastFactsSchema,
@@ -741,7 +778,6 @@ func forecastComputeFacts(ctx context.Context, calc *astro.Calculator, year int)
 			Label:          fmt.Sprintf("%d год", year),
 			Events:         forecastYearKeyEvents(yearEvents),
 			Configurations: allConfigs,
-			Emphasis:       forecastEmphasis(configFacts, -1, "", ""),
 		},
 		Months: map[string]ForecastUnitFacts{},
 	}
@@ -758,34 +794,20 @@ func forecastComputeFacts(ctx context.Context, calc *astro.Calculator, year int)
 		mStart := time.Date(year, time.Month(m), 1, 0, 0, 0, 0, time.UTC)
 		mEnd := mStart.AddDate(0, 1, 0)
 		mKey := strconv.Itoa(m)
-		mKinds := forecastUnitEvents(used, events, mStart, mEnd)
-		mEvents := make([]ForecastFact, 0, len(mKinds))
-		for _, f := range mKinds {
-			if f.Type == "aspect" {
-				// Точные аспекты без Луны — в факты месяца.
-				mEvents = append(mEvents, f)
-				continue
-			}
-			mEvents = append(mEvents, f)
-		}
+		mEvents := forecastUnitEvents(used, events, mStart, mEnd)
 		mConfigs := forecastFilterConfigsByWindow(allConfigs, mStart, mEnd)
-		mFactsForEmphasis := append([]ForecastFact{}, mEvents...)
-		mFactsForEmphasis = append(mFactsForEmphasis, forecastConfigFacts(mConfigs)...)
 		facts.Months[mKey] = ForecastUnitFacts{
 			Label:          fmt.Sprintf("%s %d", forecastMonthNames[m-1], year),
 			Events:         mEvents,
 			Configurations: mConfigs,
-			Emphasis:       forecastEmphasis(mFactsForEmphasis, -1, "", ""),
 		}
 	}
 
 	// Знаковые юниты.
-	yearFactsForSignBase := append([]ForecastFact{}, yearEvents...)
-	yearFactsForSignBase = append(yearFactsForSignBase, configFacts...)
 	for s := 0; s < 12; s++ {
 		r := forecastSignRulers[s]
 		asc := s
-		yf := forecastApplyHousesForSign(yearFactsForSignBase, asc)
+		yf := forecastApplyHousesForSign(yearAllFacts, asc)
 		// Rulers на середину года и по месяцам.
 		yr := forecastRulersAt(calc, time.Date(year, 7, 1, 12, 0, 0, 0, time.UTC), asc)
 		yearUnit := ForecastUnitFacts{
@@ -810,7 +832,7 @@ func forecastComputeFacts(ctx context.Context, calc *astro.Calculator, year int)
 			mEvents := forecastApplyHousesForSign(facts.Months[mKey].Events, asc)
 			mConfigs := forecastFilterConfigsByWindow(allConfigs, mStart, mEnd)
 			mForEmphasis := append([]ForecastFact{}, mEvents...)
-			mForEmphasis = append(mForEmphasis, forecastConfigFacts(mConfigs)...)
+			mForEmphasis = append(mForEmphasis, forecastApplyHousesForSign(forecastConfigFacts(mConfigs), asc)...)
 			sf.Months[mKey] = ForecastUnitFacts{
 				Label:    fmt.Sprintf("%s — %s %d", forecastSignNames[s], forecastMonthNames[m-1], year),
 				Events:   mEvents,
@@ -829,7 +851,7 @@ func forecastYearKeyEvents(events []ForecastFact) []ForecastFact {
 	out := make([]ForecastFact, 0, len(events))
 	for _, f := range events {
 		switch f.Type {
-		case "eclipse_solar", "eclipse_lunar", "station", "ingress", "lunation_new", "lunation_full", "config":
+		case "eclipse_solar", "eclipse_lunar", "station", "ingress", "lunation_new", "lunation_full":
 			out = append(out, f)
 		}
 	}
@@ -851,19 +873,38 @@ func forecastFilterConfigsByWindow(ivs []ForecastConfigInterval, from, to time.T
 }
 
 // forecastConfigFacts превращает интервалы конфигураций в факты для акцента домов.
+// Участники переводятся в коды планет; долготы — середины знаков из Signs,
+// чтобы forecastApplyHousesForSign посчитал дома.
 func forecastConfigFacts(ivs []ForecastConfigInterval) []ForecastFact {
 	out := make([]ForecastFact, 0, len(ivs))
 	for _, iv := range ivs {
-		out = append(out, ForecastFact{
+		f := ForecastFact{
 			ID:       "config-" + iv.Type + "-" + iv.From + "-" + strings.Join(iv.Planets, "-"),
 			Date:     iv.From,
 			Type:     "config",
-			Planets:  iv.Planets,
 			Apex:     iv.Apex,
 			Kind:     iv.Type,
 			Sign:     iv.Sign,
 			Strength: iv.Strength,
-		})
+		}
+		for i, name := range iv.Planets {
+			id, ok := forecastPlanetEnglishToID(name)
+			if !ok {
+				f.Planets = append(f.Planets, name)
+				continue
+			}
+			f.Planets = append(f.Planets, strconv.Itoa(id))
+			if len(iv.Signs) > i && iv.Signs[i] >= 0 && iv.Signs[i] < 12 {
+				f.Degrees = append(f.Degrees, iv.Signs[i]*30+15)
+			}
+		}
+		if len(f.Planets) > 0 {
+			f.Planet = f.Planets[0]
+		}
+		if f.Sign == nil && len(iv.Signs) > 0 && iv.Signs[0] >= 0 && iv.Signs[0] < 12 {
+			f.Sign = intPtrForecast(iv.Signs[0])
+		}
+		out = append(out, f)
 	}
 	return out
 }

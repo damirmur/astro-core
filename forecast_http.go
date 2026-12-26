@@ -18,7 +18,15 @@ import (
 	"github.com/damirmur/swisseph_build/pkg/interactive"
 )
 
+// forecastPersonalTimeout — сколько пишет ответ ручка личного прогноза:
+// внутри идут ИИ-вызовы (год + 12 месяцев), поэтому штатный WriteTimeout
+// сервера (120 с) для неё мал.
+const forecastPersonalTimeout = 360 * time.Second
+
 func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(forecastPersonalTimeout))
+	}
 	q := r.URL.Query()
 	date := strings.TrimSpace(q.Get("date"))
 	timeVal := strings.TrimSpace(q.Get("time"))
@@ -41,6 +49,18 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		year = y
+	}
+	if _, perr := time.Parse("2006-01-02", date); perr != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid date format. Expected YYYY-MM-DD")
+		return
+	}
+	if _, perr := time.Parse("15:04", timeVal); perr != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid time format. Expected HH:MM")
+		return
+	}
+	if len([]rune(hsys)) != 1 || astro.HouseDict[hsys] == "" {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Неизвестная система домов: %q", hsys))
+		return
 	}
 	lang := strings.ToLower(strings.TrimSpace(q.Get("lang")))
 	if lang != "en" {
@@ -68,6 +88,10 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "Invalid lat/lon")
 			return
 		}
+		if latF < -90 || latF > 90 || lonF < -180 || lonF > 180 {
+			writeJSONError(w, http.StatusBadRequest, "lat/lon вне диапазона")
+			return
+		}
 		utcTime, err = time.Parse("2006-01-02 15:04", date+" "+timeVal)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "Invalid date/time format. Expected YYYY-MM-DD HH:MM")
@@ -84,6 +108,10 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 		city := strings.TrimSpace(q.Get("city"))
 		if city == "" {
 			writeJSONError(w, http.StatusBadRequest, "Parameter 'city' or 'lat'+'lon' is required")
+			return
+		}
+		if len([]rune(city)) > 200 {
+			writeJSONError(w, http.StatusBadRequest, "Слишком длинное название города")
 			return
 		}
 		gd, utcTime, err = resolveGeoAndTimeAt(city, date, timeVal, utcOffset)
@@ -104,7 +132,12 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 
 	calc := astro.NewCalculator(GetEphePath())
 	defer calc.Close()
+	release, ok := heavy.acquire(w)
+	if !ok {
+		return
+	}
 	facts, err := forecastComputePersonalFacts(r.Context(), calc, utcTime.UTC(), gd.Latitude, gd.Longitude, hsys, year)
+	release()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Personal forecast calculation error: %v", err))
 		return

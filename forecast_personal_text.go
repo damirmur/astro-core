@@ -277,7 +277,7 @@ func forecastSignForecastPrompt(f *PersonalForecastFacts, month int) map[string]
 		return nil
 	}
 	var unit ForecastTextUnit
-	if month <= 1 {
+	if month <= 0 {
 		unit = block.Year
 	} else {
 		unit = block.Months[strconv.Itoa(month)]

@@ -64,4 +64,43 @@ func TestForecastComputeFactsSmoke(t *testing.T) {
 	if !hasHouse {
 		t.Fatal("у знаковых фактов нет домов")
 	}
+
+	// Регрессии ревью: без аспектов Луны и без дублей событий у знака.
+	for _, f := range got.General.Events {
+		if f.Type == "aspect" && len(f.Planets) == 2 && (f.Planets[0] == "1" || f.Planets[1] == "1") {
+			t.Fatalf("аспект Луны в общих фактах: %+v", f)
+		}
+	}
+	for m, mu := range got.Months {
+		for _, f := range mu.Events {
+			if f.Type == "aspect" && len(f.Planets) == 2 && (f.Planets[0] == "1" || f.Planets[1] == "1") {
+				t.Fatalf("аспект Луны в фактах месяца %s: %+v", m, f)
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for _, f := range sg.Year.Events {
+		if seen[f.ID] {
+			t.Fatalf("дубль события в знаковых фактах: %s", f.ID)
+		}
+		seen[f.ID] = true
+	}
+	cfgWithSigns, cfgWithSign := 0, 0
+	for _, iv := range got.General.Configurations {
+		if len(iv.Signs) == len(iv.Planets) && len(iv.Signs) > 0 {
+			cfgWithSigns++
+		}
+		if iv.Sign != nil {
+			cfgWithSign++
+		}
+	}
+	if cfgWithSigns == 0 || cfgWithSign == 0 {
+		t.Fatalf("у конфигураций не заполнены знаки: signs=%d sign=%d", cfgWithSigns, cfgWithSign)
+	}
+	if len(sg.Year.Emphasis) == 0 {
+		t.Fatal("у знака нет акцентов домов")
+	}
+	if len(got.General.Emphasis) != 0 {
+		t.Fatal("у общего прогноза не должно быть домов-акцентов")
+	}
 }
