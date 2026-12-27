@@ -66,7 +66,7 @@ func forecastYearPromptEx(facts *ForecastFacts, sf *ForecastSignFacts, opts Fore
 		jones = &j
 		subject = forecastSignSubject(sf)
 	}
-	data := forecastPromptData(unit, configs, facts.General.NamedAspects, facts.Sky.Retrogrades, jones)
+	data := forecastPromptData(unit, forecastPromptKeyConfigs(configs), forecastPromptKeyNamedAspects(facts.General.NamedAspects), facts.Sky.Retrogrades, jones)
 	return forecastFillPrompt(tmpl, period, subject, data) + opts.extraPrompt()
 }
 
