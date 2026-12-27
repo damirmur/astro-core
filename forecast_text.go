@@ -147,7 +147,7 @@ func forecastConfigTypeRu(t string) string {
 	case "t_square":
 		return "тау-квадрат"
 	case "grand_trine":
-		return "большой трин"
+		return "большой тригон"
 	case "grand_cross":
 		return "большой крест"
 	case "kite":
@@ -156,26 +156,18 @@ func forecastConfigTypeRu(t string) string {
 		return "йод"
 	case "minor_trine":
 		return "малый тригон"
-	}
-	return t
-}
-
-func forecastConfigTypeEn(t string) string {
-	switch t {
-	case "stellium":
-		return "stellium"
-	case "t_square":
-		return "T-square"
-	case "grand_trine":
-		return "grand trine"
-	case "grand_cross":
-		return "grand cross"
-	case "kite":
-		return "kite"
-	case "yod":
-		return "yod"
-	case "minor_trine":
-		return "minor grand trine"
+	case "cradle":
+		return "колыбель"
+	case "grand_sextile":
+		return "звезда Давида (большой секстиль)"
+	case "thor_hammer":
+		return "секира"
+	case "boomerang":
+		return "бумеранг"
+	case "mystic_rectangle":
+		return "мистический прямоугольник"
+	case "dart":
+		return "дротик"
 	}
 	return t
 }
@@ -252,29 +244,54 @@ func forecastConfigIsMajor(iv ForecastConfigInterval) bool {
 	return true
 }
 
+func forecastConfigSlowCount(iv ForecastConfigInterval) int {
+	n := 0
+	for _, p := range iv.Planets {
+		if forecastConfigSlowPlanet(p) {
+			n++
+		}
+	}
+	return n
+}
+
+// forecastConfigPriority: 0 — ключевая (только медленные), 1 — редкая
+// конфигурация из справочника с медленными планетами, 2 — остальные.
+func forecastConfigPriority(iv ForecastConfigInterval) int {
+	if forecastConfigIsMajor(iv) {
+		return 0
+	}
+	switch iv.Type {
+	case forecastConfigTypeCradle, forecastConfigTypeGrandSextile, forecastConfigTypeThorHammer,
+		forecastConfigTypeBoomerang, forecastConfigTypeMysticRectangle:
+		if forecastConfigSlowCount(iv) >= 1 {
+			return 1
+		}
+	}
+	return 2
+}
+
 func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
-	// Ключевые (только медленные планеты) оставляем отдельными интервалами:
-	// у них бывают разрывы и разные пики. Остальные схлопываем по ключу,
-	// чтобы лунные конфигурации не раздували промпт.
+	// Ключевые конфигурации оставляем отдельными интервалами (у них бывают
+	// разрывы и разные пики). Остальные схлопываем по ключу до сильнейшего
+	// интервала: склеивать разрывные периоды нельзя.
 	type agg struct {
-		iv    ForecastConfigInterval
-		major bool
+		iv       ForecastConfigInterval
+		priority int
 	}
 	uniq := map[string]*agg{}
 	list := make([]*agg, 0, len(ivs))
 	for _, iv := range ivs {
-		if forecastConfigIsMajor(iv) {
-			list = append(list, &agg{iv: iv, major: true})
+		p := forecastConfigPriority(iv)
+		if p == 0 {
+			list = append(list, &agg{iv: iv, priority: 0})
 			continue
 		}
 		key := forecastConfigIntervalKey(iv)
 		a, ok := uniq[key]
 		if !ok {
-			uniq[key] = &agg{iv: iv}
+			uniq[key] = &agg{iv: iv, priority: p}
 			continue
 		}
-		// Оставляем самый сильный интервал ключа: склеивать разрывные
-		// интервалы в один период нельзя (модель получит ложные даты).
 		if iv.Strength > a.iv.Strength {
 			a.iv = iv
 		}
@@ -283,8 +300,8 @@ func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
 		list = append(list, a)
 	}
 	sort.SliceStable(list, func(i, j int) bool {
-		if list[i].major != list[j].major {
-			return list[i].major
+		if list[i].priority != list[j].priority {
+			return list[i].priority < list[j].priority
 		}
 		if list[i].iv.Strength != list[j].iv.Strength {
 			return list[i].iv.Strength > list[j].iv.Strength
@@ -294,8 +311,8 @@ func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
 		}
 		return forecastConfigIntervalKey(list[i].iv) < forecastConfigIntervalKey(list[j].iv)
 	})
-	if len(list) > 24 {
-		list = list[:24]
+	if len(list) > 28 {
+		list = list[:28]
 	}
 	out := make([]map[string]any, 0, len(list))
 	for _, a := range list {
@@ -317,8 +334,71 @@ func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
 		if iv.Peak != "" {
 			m["peak"] = forecastDateYMD(iv.Peak)
 		}
-		if a.major {
+		if iv.MoonTriggered {
+			m["moon_triggered"] = true
+		}
+		if a.priority == 0 {
 			m["major"] = true
+		} else if a.priority == 1 {
+			m["key"] = true
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func forecastPromptNamedAspects(ivs []ForecastNamedAspect) []map[string]any {
+	if len(ivs) == 0 {
+		return nil
+	}
+	list := make([]ForecastNamedAspect, len(ivs))
+	copy(list, ivs)
+	// Сначала пары с медленными планетами (Юпитер–Плутон), затем по силе.
+	sort.SliceStable(list, func(i, j int) bool {
+		si, sj := 0, 0
+		for _, p := range list[i].Pair {
+			if forecastConfigSlowPlanet(p) {
+				si++
+			}
+		}
+		for _, p := range list[j].Pair {
+			if forecastConfigSlowPlanet(p) {
+				sj++
+			}
+		}
+		if si != sj {
+			return si > sj
+		}
+		if list[i].Strength != list[j].Strength {
+			return list[i].Strength > list[j].Strength
+		}
+		if list[i].From != list[j].From {
+			return list[i].From < list[j].From
+		}
+		return forecastNamedAspectKey(list[i]) < forecastNamedAspectKey(list[j])
+	})
+	if len(list) > 40 {
+		list = list[:40]
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, na := range list {
+		pair := make([]string, 0, len(na.Pair))
+		for _, p := range na.Pair {
+			pair = append(pair, forecastPlanetRuByCode(p))
+		}
+		m := map[string]any{
+			"pair":     pair,
+			"name":     forecastNamedAspectName(na.Pair),
+			"aspect":   forecastNamedAspectRu(na.Aspect),
+			"from":     forecastDateYMD(na.From),
+			"to":       forecastDateYMD(na.To),
+			"strength": na.Strength,
+		}
+		if na.Peak != "" {
+			m["peak"] = forecastDateYMD(na.Peak)
+		}
+		if na.MoonTriggered {
+			m["moon_triggered"] = true
 		}
 		out = append(out, m)
 	}
@@ -372,13 +452,70 @@ func forecastPromptRetrogrades(rs []ForecastRetrograde) []map[string]any {
 	return out
 }
 
+func forecastClipConfigsToWindow(ivs []ForecastConfigInterval, from, to time.Time) []ForecastConfigInterval {
+	fromD := from.Format("2006-01-02")
+	lastD := to.AddDate(0, 0, -1).Format("2006-01-02")
+	out := make([]ForecastConfigInterval, 0, len(ivs))
+	for _, iv := range ivs {
+		dFrom, dTo := forecastDateYMD(iv.From), forecastDateYMD(iv.To)
+		if dFrom > lastD || dTo < fromD {
+			continue
+		}
+		cp := iv
+		if dFrom < fromD {
+			cp.From = fromD + "T00:00:00Z"
+		}
+		if dTo > lastD {
+			cp.To = lastD + "T00:00:00Z"
+		}
+		if cp.Peak != "" {
+			p := forecastDateYMD(cp.Peak)
+			if p < fromD || p > lastD {
+				cp.Peak = ""
+			}
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+func forecastClipNamedAspectsToWindow(ivs []ForecastNamedAspect, from, to time.Time) []ForecastNamedAspect {
+	fromD := from.Format("2006-01-02")
+	lastD := to.AddDate(0, 0, -1).Format("2006-01-02")
+	out := make([]ForecastNamedAspect, 0, len(ivs))
+	for _, iv := range ivs {
+		dFrom, dTo := forecastDateYMD(iv.From), forecastDateYMD(iv.To)
+		if dFrom > lastD || dTo < fromD {
+			continue
+		}
+		cp := iv
+		if dFrom < fromD {
+			cp.From = fromD + "T00:00:00Z"
+		}
+		if dTo > lastD {
+			cp.To = lastD + "T00:00:00Z"
+		}
+		if cp.Peak != "" {
+			p := forecastDateYMD(cp.Peak)
+			if p < fromD || p > lastD {
+				cp.Peak = ""
+			}
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
 // forecastPromptData — payload для промпта: единый JSON с полями юнита.
-func forecastPromptData(unit ForecastUnitFacts, configs []ForecastConfigInterval, retros []ForecastRetrograde, jones *astro.JonesFigure) string {
+func forecastPromptData(unit ForecastUnitFacts, configs []ForecastConfigInterval, named []ForecastNamedAspect, retros []ForecastRetrograde, jones *astro.JonesFigure) string {
 	payload := map[string]any{
 		"events": forecastPromptEvents(unit.Events),
 	}
 	if len(configs) > 0 {
 		payload["configurations"] = forecastPromptConfigs(configs)
+	}
+	if len(named) > 0 {
+		payload["named_aspects"] = forecastPromptNamedAspects(named)
 	}
 	if len(unit.Emphasis) > 0 {
 		payload["emphasis"] = forecastPromptEmphasis(unit.Emphasis)
@@ -401,13 +538,13 @@ const forecastDefaultYearPrompt = `Ты — опытный астролог. С�
 Данные (факты): {{DATA}}
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
 {"summary":"1–2 абзаца, 400–900 символов","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"120–350 символов"}
-Правила: highlights — 3–6 самых важных событий, fact — id из списка событий, дата совпадает с событием; точная дата — пик или начало влияния, в тексте описывай его как период («вблизи даты», «в эти дни», «с этого момента») и не пиши, что событие только в этот день; если в configurations есть major-конфигурации (малый тригон, большой трин, тау-квадрат, кайт, йод, стеллиум, крест из медленных планет), назови 1–2 главные в summary с периодом from–to и пиком peak; spheres — только те сферы (career, love, money, health, home, growth), для которых в фактах есть основания; если оснований нет — не включай сферу. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+Правила: highlights — 3–6 самых важных событий, fact — id из списка событий, дата совпадает с событием; точная дата — пик или начало влияния, в тексте описывай его как период («вблизи даты», «в эти дни», «с этого момента») и не пиши, что событие только в этот день; если в configurations/named_aspects есть конфигурации и именные аспекты с moon_triggered (в т.ч. колыбель, звезда Давида, секира, бумеранг, мистический прямоугольник, дротик, малый тригон; аспект королей, миллионеров и др.), назови 1–2 главные в summary с периодом from–to и пиком peak; spheres — только те сферы (career, love, money, health, home, growth), для которых в фактах есть основания; если оснований нет — не включай сферу. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
 
 const forecastDefaultMonthPrompt = `Ты — опытный астролог. Составь прогноз на {{PERIOD}} для {{SUBJECT}}.
 Данные (факты месяца): {{DATA}}
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
 {"summary":"250–700 символов","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}]}
-Правила: highlights — 2–4 ключевых события, fact — id из списка событий, дата совпадает с событием; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; если в configurations есть major-конфигурации, упомяни главную с периодом from–to и пиком peak. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+Правила: highlights — 2–4 ключевых события, fact — id из списка событий, дата совпадает с событием; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; если в configurations/named_aspects есть активированные Луной конфигурации и именные аспекты, упомяни главные с периодом from–to и пиком peak. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
 
 func forecastReadPrompt(file, fallback string) string {
 	if data, err := os.ReadFile(file); err == nil && len(bytes.TrimSpace(data)) > 0 {
