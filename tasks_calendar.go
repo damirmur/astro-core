@@ -1382,9 +1382,12 @@ func resolveChatModels() []string {
 // reasoning-токенов нужны, чтобы отличить настоящий ответ от пустого,
 // в котором reasoning-модель съела весь max_tokens.
 type llmReply struct {
-	Text            string
-	FinishReason    string
-	ReasoningTokens int
+	Text             string
+	FinishReason     string
+	ReasoningTokens  int
+	PromptTokens     int
+	CompletionTokens int
+	CachedTokens     int
 }
 
 // chatCompleteLLM — POST chat/completions напрямую у поставщика (без стрима).
@@ -1396,6 +1399,15 @@ func chatCompleteLLM(model, prompt string, maxTokens int, temp float64) (string,
 }
 
 func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmReply, error) {
+	return chatCompleteLLMExCtx(context.Background(), model, prompt, maxTokens, temp)
+}
+
+// chatCompleteLLMExCtx — тот же вызов с отменой запроса контекстом (обрыв
+// клиента/таймаут фоновой генерации останавливает ожидание ответа).
+func chatCompleteLLMExCtx(ctx context.Context, model, prompt string, maxTokens int, temp float64) (llmReply, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key := dailyKey()
 	if key == "" {
 		return llmReply{}, fmt.Errorf("не задан DAILY_LLM_API_KEY")
@@ -1414,7 +1426,7 @@ func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmRe
 		"temperature": temp,
 		"stream":      false,
 	})
-	req, err := http.NewRequest(http.MethodPost, llmURL(baseURL, "/chat/completions"), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, llmURL(baseURL, "/chat/completions"), bytes.NewReader(body))
 	if err != nil {
 		return llmReply{}, err
 	}
@@ -1438,6 +1450,11 @@ func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmRe
 			} `json:"message"`
 		} `json:"choices"`
 		Usage struct {
+			PromptTokens        int `json:"prompt_tokens"`
+			CompletionTokens    int `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
 			CompletionTokensDetails struct {
 				ReasoningTokens int `json:"reasoning_tokens"`
 			} `json:"completion_tokens_details"`
@@ -1450,9 +1467,12 @@ func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmRe
 		return llmReply{}, fmt.Errorf("%s: пустые choices", model)
 	}
 	return llmReply{
-		Text:            parsed.Choices[0].Message.Content,
-		FinishReason:    parsed.Choices[0].FinishReason,
-		ReasoningTokens: parsed.Usage.CompletionTokensDetails.ReasoningTokens,
+		Text:             parsed.Choices[0].Message.Content,
+		FinishReason:     parsed.Choices[0].FinishReason,
+		ReasoningTokens:  parsed.Usage.CompletionTokensDetails.ReasoningTokens,
+		PromptTokens:     parsed.Usage.PromptTokens,
+		CompletionTokens: parsed.Usage.CompletionTokens,
+		CachedTokens:     parsed.Usage.PromptTokensDetails.CachedTokens,
 	}, nil
 }
 
