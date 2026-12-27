@@ -15,9 +15,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/damirmur/swisseph_build/pkg/astro"
 )
@@ -850,6 +852,45 @@ func forecastEnsureFacts(ctx context.Context, calc *astro.Calculator, year int, 
 	return forecastWriteFacts(facts, signs)
 }
 
+// forecastPreTranslate подставляет канонические английские термины прогноза
+// перед Google Translate: иначе «секира» превращается в axe/axis (путается с
+// осью дома), а «вершина» — в top/vertex. Замены действуют только RU→EN.
+func forecastPreTranslate(text, from, to string) string {
+	if strings.ToLower(from) != "ru" || strings.ToLower(to) != "en" {
+		return text
+	}
+	out := text
+	for _, rep := range forecastRuEnTerms {
+		out = rep.re.ReplaceAllStringFunc(out, func(m string) string {
+			if r := []rune(m); len(r) > 0 && unicode.IsUpper(r[0]) {
+				return strings.ToUpper(rep.en[:1]) + rep.en[1:]
+			}
+			return rep.en
+		})
+	}
+	return out
+}
+
+var forecastRuEnTerms = []struct {
+	re *regexp.Regexp
+	en string
+}{
+	{regexp.MustCompile(`(?i)секир(?:а|ы|у|е|ой|ою|ам|ами|ах)?`), "Thor's Hammer"},
+	{regexp.MustCompile(`(?i)вершин(?:а|ы|у|е|ой|ою|ам|ами|ах)?`), "apex"},
+	{regexp.MustCompile(`(?i)мал(?:ый|ые|ого|ому|ым|ом) тригон(?:ы|а|у|ом|е)?`), "minor grand trine"},
+	{regexp.MustCompile(`(?i)больш(?:ой|ие|ого|ому|им|ом) тригон(?:ы|а|у|ом|е)?`), "grand trine"},
+	{regexp.MustCompile(`(?i)тау-квадрат(?:а|у|ом|е|ы|ов)?`), "T-square"},
+	{regexp.MustCompile(`(?i)мистическ(?:ий|ие|ого|ому|им|ом) прямоугольник(?:а|у|ом|е|и|ов)?`), "mystic rectangle"},
+	{regexp.MustCompile(`(?i)звезд[аы] Давид(?:а|ы|ой|у)?`), "Star of David"},
+	{regexp.MustCompile(`(?i)больш(?:ой|ие|ого|ому|им|ом) крест(?:а|у|ом|е|ы|ов)?`), "grand cross"},
+	{regexp.MustCompile(`(?i)колыбел(?:ь|и|ей|ям|ями|ях|ью)?`), "cradle"},
+	{regexp.MustCompile(`(?i)бумеранг(?:а|у|ом|е|и|ов)?`), "boomerang"},
+	{regexp.MustCompile(`(?i)дротик(?:а|у|ом|е|и|ов)?`), "dart"},
+	{regexp.MustCompile(`(?i)кайт(?:а|у|ом|е|ы|ов)?`), "kite"},
+	{regexp.MustCompile(`(?i)йод(?:а|у|ом|е|ы|ов)?`), "Yod"},
+	{regexp.MustCompile(`(?i)стеллиум(?:а|у|ом|е|ы|ов)?`), "stellium"},
+}
+
 // forecastTranslateText переводит строку через тот же публичный сервис,
 // что использует /api/translate (clients5.google.com).
 func forecastTranslateText(text, from, to string) (string, error) {
@@ -857,6 +898,7 @@ func forecastTranslateText(text, from, to string) (string, error) {
 	if text == "" {
 		return "", nil
 	}
+	text = forecastPreTranslate(text, from, to)
 	u := fmt.Sprintf("https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=%s&tl=%s&q=%s",
 		url.QueryEscape(from), url.QueryEscape(to), url.QueryEscape(text))
 	client := &http.Client{Timeout: 25 * time.Second}

@@ -233,6 +233,22 @@ func TestForecastPersonalPopularPromptHasConditionalMeaning(t *testing.T) {
 	}
 }
 
+func TestForecastPreTranslateTerms(t *testing.T) {
+	in := "Секиры требуют сил, секира с вершиной Венера; малый тригон и мистический прямоугольник; оси Рака и Козерога."
+	out := forecastPreTranslate(in, "ru", "en")
+	for _, want := range []string{"Thor's Hammer", "apex", "minor grand trine", "mystic rectangle", "оси Рака"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("в предпереводе нет %q: %s", want, out)
+		}
+	}
+	if strings.Contains(out, "Секир") || strings.Contains(out, "вершин") {
+		t.Fatalf("термины не заменены: %s", out)
+	}
+	if got := forecastPreTranslate(in, "en", "ru"); got != in {
+		t.Fatalf("для не-RU→EN текст изменён: %s", got)
+	}
+}
+
 func positionsFromLon(lons map[int]float64) []astro.PlanetPoint {
 	out := make([]astro.PlanetPoint, 0, len(lons))
 	for id, lon := range lons {
