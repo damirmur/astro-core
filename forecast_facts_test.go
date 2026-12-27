@@ -86,13 +86,28 @@ func TestForecastComputeFactsSmoke(t *testing.T) {
 		seen[f.ID] = true
 	}
 	cfgWithSigns, cfgWithSign := 0, 0
+	minorEarly, minorLate := false, false
 	for _, iv := range got.General.Configurations {
+		if iv.Peak == "" {
+			t.Fatalf("у конфигурации нет пика: %+v", iv)
+		}
 		if len(iv.Signs) == len(iv.Planets) && len(iv.Signs) > 0 {
 			cfgWithSigns++
 		}
 		if iv.Sign != nil {
 			cfgWithSign++
 		}
+		if iv.Type == forecastConfigTypeMinorTrine && iv.Apex == "Neptune" && len(iv.Planets) == 3 {
+			if iv.From < "2027-01-01" {
+				minorEarly = true
+			}
+			if iv.To > "2028-01-01" {
+				minorLate = true
+			}
+		}
+	}
+	if !minorEarly || !minorLate {
+		t.Fatalf("малый тригон Уран–Нептун–Плутон не выходит за границы 2027: early=%v late=%v", minorEarly, minorLate)
 	}
 	if cfgWithSigns == 0 || cfgWithSign == 0 {
 		t.Fatalf("у конфигураций не заполнены знаки: signs=%d sign=%d", cfgWithSigns, cfgWithSign)

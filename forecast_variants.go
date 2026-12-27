@@ -132,13 +132,27 @@ func forecastTextsPathDefault(year int, lang string) string {
 	return forecastTextsPathVariant(year, lang, ForecastVariant{Style: "astro", School: "free"})
 }
 
+// forecastLegacyTextVersion — версии текстов, созданные на старых правилах
+// фактов: читаем без принудительной платной перегенерации.
+func forecastLegacyTextVersion(v string) bool {
+	switch v {
+	case "forecast/v1;se=2.10.03;rules=1", "forecast/v1;se=2.10.03;rules=2":
+		return true
+	}
+	return false
+}
+
+func forecastTextVersionOK(v string) bool {
+	return v == forecastFactsVersion || forecastLegacyTextVersion(v)
+}
+
 // forecastLoadTextsVariant читает файл текстов варианта (пустой файл при отсутствии).
 func forecastLoadTextsVariant(year int, lang string, v ForecastVariant) *ForecastTextsFile {
 	v = forecastNormalizeVariant(v.Style, v.School)
 	data, err := os.ReadFile(forecastTextsPathVariant(year, lang, v))
 	if err == nil {
 		var f ForecastTextsFile
-		if json.Unmarshal(data, &f) == nil && f.Year == year && f.Lang == lang && f.Version == forecastFactsVersion {
+		if json.Unmarshal(data, &f) == nil && f.Year == year && f.Lang == lang && forecastTextVersionOK(f.Version) {
 			if f.General.Months == nil {
 				f.General.Months = map[string]ForecastTextUnit{}
 			}
@@ -176,6 +190,7 @@ func forecastSaveTextsVariant(year int, f *ForecastTextsFile, v ForecastVariant)
 	}
 	f.Style = v.Style
 	f.School = v.School
+	f.Version = forecastFactsVersion
 	f.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
 	return forecastWriteJSON(forecastTextsPathVariant(year, f.Lang, v), f)
 }
