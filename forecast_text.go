@@ -154,6 +154,8 @@ func forecastConfigTypeRu(t string) string {
 		return "кайт"
 	case "yod":
 		return "йод"
+	case "minor_trine":
+		return "малый тригон"
 	}
 	return t
 }
@@ -172,6 +174,8 @@ func forecastConfigTypeEn(t string) string {
 		return "kite"
 	case "yod":
 		return "yod"
+	case "minor_trine":
+		return "minor grand trine"
 	}
 	return t
 }
@@ -226,40 +230,76 @@ func forecastPromptEvents(facts []ForecastFact) []forecastPromptEvent {
 	return out
 }
 
+// forecastConfigSlowPlanet — внешние/медленные планеты: конфигурации только
+// из них считаются ключевыми (малый тригон, йод, тау-квадрат и т.п.).
+func forecastConfigSlowPlanet(name string) bool {
+	switch name {
+	case "Jupiter", "Saturn", "Uranus", "Neptune", "Pluto":
+		return true
+	}
+	return false
+}
+
+func forecastConfigIsMajor(iv ForecastConfigInterval) bool {
+	if len(iv.Planets) < 3 {
+		return false
+	}
+	for _, p := range iv.Planets {
+		if !forecastConfigSlowPlanet(p) {
+			return false
+		}
+	}
+	return true
+}
+
 func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
-	// Одинаковые конфигурации из разных снимков схлопываем в одну запись
-	// (берём максимальную силу и общий интервал), иначе промпт раздувается.
+	// Ключевые (только медленные планеты) оставляем отдельными интервалами:
+	// у них бывают разрывы и разные пики. Остальные схлопываем по ключу,
+	// чтобы лунные конфигурации не раздували промпт.
 	type agg struct {
-		iv ForecastConfigInterval
+		iv    ForecastConfigInterval
+		major bool
 	}
 	uniq := map[string]*agg{}
+	list := make([]*agg, 0, len(ivs))
 	for _, iv := range ivs {
-		key := iv.Type + "|" + strings.Join(iv.Planets, ",") + "|" + iv.Apex
+		if forecastConfigIsMajor(iv) {
+			list = append(list, &agg{iv: iv, major: true})
+			continue
+		}
+		key := forecastConfigIntervalKey(iv)
 		a, ok := uniq[key]
 		if !ok {
 			uniq[key] = &agg{iv: iv}
 			continue
 		}
+		// Оставляем самый сильный интервал ключа: склеивать разрывные
+		// интервалы в один период нельзя (модель получит ложные даты).
 		if iv.Strength > a.iv.Strength {
-			a.iv.Strength = iv.Strength
-		}
-		if iv.From < a.iv.From {
-			a.iv.From = iv.From
-		}
-		if iv.To > a.iv.To {
-			a.iv.To = iv.To
+			a.iv = iv
 		}
 	}
-	list := make([]ForecastConfigInterval, 0, len(uniq))
 	for _, a := range uniq {
-		list = append(list, a.iv)
+		list = append(list, a)
 	}
-	sort.SliceStable(list, func(i, j int) bool { return list[i].Strength > list[j].Strength })
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].major != list[j].major {
+			return list[i].major
+		}
+		if list[i].iv.Strength != list[j].iv.Strength {
+			return list[i].iv.Strength > list[j].iv.Strength
+		}
+		if list[i].iv.From != list[j].iv.From {
+			return list[i].iv.From < list[j].iv.From
+		}
+		return forecastConfigIntervalKey(list[i].iv) < forecastConfigIntervalKey(list[j].iv)
+	})
 	if len(list) > 24 {
 		list = list[:24]
 	}
 	out := make([]map[string]any, 0, len(list))
-	for _, iv := range list {
+	for _, a := range list {
+		iv := a.iv
 		names := make([]string, 0, len(iv.Planets))
 		for _, p := range iv.Planets {
 			names = append(names, forecastPlanetRuByCode(p))
@@ -273,6 +313,12 @@ func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
 		}
 		if iv.Apex != "" {
 			m["apex"] = forecastPlanetRuByCode(iv.Apex)
+		}
+		if iv.Peak != "" {
+			m["peak"] = forecastDateYMD(iv.Peak)
+		}
+		if a.major {
+			m["major"] = true
 		}
 		out = append(out, m)
 	}
@@ -355,13 +401,13 @@ const forecastDefaultYearPrompt = `Ты — опытный астролог. С�
 Данные (факты): {{DATA}}
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
 {"summary":"1–2 абзаца, 400–900 символов","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"120–350 символов"}
-Правила: highlights — 3–6 самых важных событий, fact — id из списка событий, дата совпадает с событием; точная дата — пик или начало влияния, в тексте описывай его как период («вблизи даты», «в эти дни», «с этого момента») и не пиши, что событие только в этот день; spheres — только те сферы (career, love, money, health, home, growth), для которых в фактах есть основания; если оснований нет — не включай сферу. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+Правила: highlights — 3–6 самых важных событий, fact — id из списка событий, дата совпадает с событием; точная дата — пик или начало влияния, в тексте описывай его как период («вблизи даты», «в эти дни», «с этого момента») и не пиши, что событие только в этот день; если в configurations есть major-конфигурации (малый тригон, большой трин, тау-квадрат, кайт, йод, стеллиум, крест из медленных планет), назови 1–2 главные в summary с периодом from–to и пиком peak; spheres — только те сферы (career, love, money, health, home, growth), для которых в фактах есть основания; если оснований нет — не включай сферу. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
 
 const forecastDefaultMonthPrompt = `Ты — опытный астролог. Составь прогноз на {{PERIOD}} для {{SUBJECT}}.
 Данные (факты месяца): {{DATA}}
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
 {"summary":"250–700 символов","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}]}
-Правила: highlights — 2–4 ключевых события, fact — id из списка событий, дата совпадает с событием; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+Правила: highlights — 2–4 ключевых события, fact — id из списка событий, дата совпадает с событием; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; если в configurations есть major-конфигурации, упомяни главную с периодом from–to и пиком peak. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
 
 func forecastReadPrompt(file, fallback string) string {
 	if data, err := os.ReadFile(file); err == nil && len(bytes.TrimSpace(data)) > 0 {

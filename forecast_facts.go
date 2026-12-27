@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	forecastFactsVersion = "forecast/v1;se=2.10.03;rules=2"
+	forecastFactsVersion = "forecast/v1;se=2.10.03;rules=3"
 	forecastFactsSchema  = 1
 	forecastPlanetsYear  = "5,6,7,8,9,4,10,12" // Юпитер–Плутон, Марс, узлы, Лилит
 )
@@ -46,7 +46,8 @@ type ForecastFact struct {
 	Apex     string   `json:"apex,omitempty"`
 }
 
-// ForecastConfigInterval — конфигурация, державшаяся от снимка к снимку.
+// ForecastConfigInterval — конфигурация: период (может выходить за год),
+// пик силы и знаки участников.
 type ForecastConfigInterval struct {
 	Type     string   `json:"type"`
 	Planets  []string `json:"planets"`
@@ -55,6 +56,7 @@ type ForecastConfigInterval struct {
 	Strength float64  `json:"strength"`
 	From     string   `json:"from"`
 	To       string   `json:"to"`
+	Peak     string   `json:"peak,omitempty"`
 	Houses   []int    `json:"houses,omitempty"`
 	Signs    []int    `json:"signs,omitempty"` // знаки участников (0-11), порядок как Planets
 }
@@ -391,102 +393,17 @@ func forecastSignIndexByName(name string) (int, bool) {
 	return 0, false
 }
 
-// forecastComputeSky считает снимки, Jones, конфигурации и ретрограды.
+// forecastComputeSky считает Jones на 1 января, конфигурации за год
+// (ежедневные интервалы с пиком и продолжением через границы года) и ретрограды.
 func forecastComputeSky(calc *astro.Calculator, year int, events []astro.CalendarEvent) (ForecastSkyFacts, []ForecastConfigInterval, error) {
 	sky := ForecastSkyFacts{}
 	ids := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
-	snapTimes := forecastSnapshots(year, events)
-	if len(snapTimes) == 0 {
-		return sky, nil, fmt.Errorf("нет снимков для %d", year)
-	}
-	type activeInterval struct {
-		idx int
-		iv  ForecastConfigInterval
-	}
-	active := map[string]*activeInterval{}
-	var done []ForecastConfigInterval
-	snapshotsJones := map[string]int{}
-	first := true
-	for _, st := range snapTimes {
-		positions := calc.PlanetPositions(st, ids)
-		posByID := make(map[int]astro.PlanetPoint, len(positions))
-		for _, p := range positions {
-			posByID[p.ID] = p
-		}
-		set := astro.DetectPatternsWithOrbs(positions, nil)
-		if first {
-			sky.Jones = set.Jones
-			sky.SnapshotAt = st.Format(time.RFC3339)
-			first = false
-		}
-		snapshotsJones[set.Jones.Type]++
-		dateStr := st.Format(time.RFC3339)
-		cur := map[string]bool{}
-		for _, c := range set.Configurations {
-			key := forecastConfigKey(c)
-			cur[key] = true
-			cfgSigns := make([]int, len(c.Planets))
-			for i, name := range c.Planets {
-				if id, ok := forecastPlanetEnglishToID(name); ok {
-					if p, ok := posByID[id]; ok {
-						cfgSigns[i] = int(p.Longitude/30) % 12
-					}
-				}
-			}
-			if a, ok := active[key]; ok {
-				a.iv.To = dateStr
-				if c.Strength > a.iv.Strength {
-					a.iv.Strength = c.Strength
-				}
-				if len(a.iv.Signs) == 0 && len(cfgSigns) > 0 {
-					a.iv.Signs = cfgSigns
-				}
-				if c.Sign != "" && a.iv.Sign == nil {
-					if sg, ok := forecastSignIndexByName(c.Sign); ok {
-						a.iv.Sign = intPtrForecast(sg)
-					}
-				}
-			} else {
-				iv := ForecastConfigInterval{
-					Type:     c.Type,
-					Planets:  append([]string(nil), c.Planets...),
-					Apex:     c.Apex,
-					Strength: c.Strength,
-					From:     dateStr,
-					To:       dateStr,
-					Signs:    cfgSigns,
-				}
-				if c.Sign != "" {
-					if sg, ok := forecastSignIndexByName(c.Sign); ok {
-						iv.Sign = intPtrForecast(sg)
-					}
-				}
-				active[key] = &activeInterval{idx: len(done), iv: iv}
-			}
-		}
-		// Закрываем конфигурации, которых нет в текущем снимке.
-		for key, a := range active {
-			if !cur[key] {
-				done = append(done, a.iv)
-				delete(active, key)
-			}
-		}
-	}
-	// Оставшиеся на последнем снимке — до конца года.
-	yearEnd := time.Date(year+1, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
-	for _, a := range active {
-		a.iv.To = yearEnd
-		done = append(done, a.iv)
-	}
-	// Сортируем интервалы по началу и силе.
-	sort.SliceStable(done, func(i, j int) bool {
-		if done[i].From != done[j].From {
-			return done[i].From < done[j].From
-		}
-		return done[i].Strength > done[j].Strength
-	})
+	yearStart := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
+	positions := calc.PlanetPositions(yearStart, ids)
+	sky.Jones = astro.DetectPatternsWithOrbs(positions, nil).Jones
+	sky.SnapshotAt = yearStart.Format(time.RFC3339)
 	sky.Retrogrades = forecastRetrogrades(year, events)
-	return sky, done, nil
+	return sky, forecastComputeConfigIntervals(calc, year), nil
 }
 
 // forecastRetrogrades склеивает станции R/D в периоды ретроградности.
@@ -716,24 +633,6 @@ func forecastRulersAt(calc *astro.Calculator, t time.Time, asc int) []ForecastRu
 			House:  astro.WholeSignHouse(sign, asc),
 			Weight: weight,
 		})
-	}
-	return out
-}
-
-// forecastConfigIntervalsForSign — те же интервалы конфигураций, но с домами
-// участников относительно знака asc.
-func forecastConfigIntervalsForSign(ivs []ForecastConfigInterval, asc int) []ForecastConfigInterval {
-	out := make([]ForecastConfigInterval, 0, len(ivs))
-	// Имена планет в Configuration — английские (из patterns.go), а у нас
-	// идентификаторы id; для домов нужны знаки. Позиции даёт снимок, поэтому
-	// для знакового юнита дома конфигураций считаются по текущему снимку в
-	// forecastSignConfigHouses (см. ниже).
-	for _, iv := range ivs {
-		n := iv
-		if n.Planets != nil {
-			n.Planets = append([]string(nil), iv.Planets...)
-		}
-		out = append(out, n)
 	}
 	return out
 }
