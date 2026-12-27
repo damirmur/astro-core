@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ func TestForecastGenerateTextsWithStubs(t *testing.T) {
 	oldLLM, oldTr := forecastLLMCall, forecastTranslateFn
 	defer func() { forecastLLMCall, forecastTranslateFn = oldLLM, oldTr }()
 	var calls atomic.Int32
-	forecastLLMCall = func(prompt string, facts []ForecastFact, monthly bool) (ForecastTextUnit, string, error) {
+	forecastLLMCall = func(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (ForecastTextUnit, string, error) {
 		calls.Add(1)
 		if !strings.Contains(prompt, "2027") {
 			t.Errorf("в промпте нет года")
@@ -89,5 +90,73 @@ func TestForecastGenerateTextsWithStubs(t *testing.T) {
 	}
 	if ru.General.Year.Highlights[0].Fact == "" {
 		t.Fatal("ссылка на факт не сохранилась")
+	}
+}
+
+func TestForecastVariantPopularAndSchool(t *testing.T) {
+	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	ctx := context.Background()
+	if err := forecastEnsureFacts(ctx, calc, 2027, true); err != nil {
+		t.Fatal(err)
+	}
+	oldLLM, oldTr := forecastLLMCall, forecastTranslateFn
+	defer func() { forecastLLMCall, forecastTranslateFn = oldLLM, oldTr }()
+	var seenPromptMu sync.Mutex
+	var seenPrompt string
+	forecastLLMCall = func(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (ForecastTextUnit, string, error) {
+		seenPromptMu.Lock()
+		if seenPrompt == "" {
+			seenPrompt = prompt
+		}
+		seenPromptMu.Unlock()
+		usage.addReply("stub-model", llmReply{PromptTokens: 100, CompletionTokens: 50, CachedTokens: 10})
+		u := ForecastTextUnit{Summary: "Простой популярный текст без астрологических терминов на весь период."}
+		if len(facts) > 0 {
+			u.Highlights = []ForecastHighlight{{Date: forecastDateYMD(facts[0].Date), Fact: facts[0].ID, Text: "Событие периода."}}
+		}
+		if !monthly {
+			u.Spheres = map[string]string{"career": "Работа и дела."}
+			u.Advice = "Совет."
+		}
+		return u, "stub-model", nil
+	}
+	forecastTranslateFn = func(u ForecastTextUnit, from, to string) (ForecastTextUnit, error) {
+		out := u
+		out.Summary = "EN: " + u.Summary
+		return out, nil
+	}
+	v := ForecastVariant{Style: "popular", School: "liz_greene"}
+	forceForecastTexts = true
+	defer func() { forceForecastTexts = false }()
+	n, usage, err := forecastGenerateTextsEx(ctx, 2027, v, ForecastPromptOptions{
+		Variant: v, PersonaPrompt: "Используй гуманистический подход Лиз Грин.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 338 {
+		t.Fatalf("юнитов %d, ожидалось 338 (169 ru + 169 en)", n)
+	}
+	seenPromptMu.Lock()
+	gotPrompt := seenPrompt
+	seenPromptMu.Unlock()
+	if !strings.Contains(gotPrompt, "СТИЛЬ ПОПУЛЯРНЫЙ") || !strings.Contains(gotPrompt, "Лиз Грин") {
+		t.Fatalf("в промпте нет стиля/школы: %.300s", gotPrompt)
+	}
+	if usage.In == 0 || usage.Out == 0 {
+		t.Fatalf("расход не учтён: %+v", usage)
+	}
+	if !forecastFileHasCompleteVariant(2027, "ru", v) || !forecastFileHasCompleteVariant(2027, "en", v) {
+		t.Fatal("файлы варианта неполные")
+	}
+	path := forecastTextsPathVariant(2027, "en", v)
+	if !strings.Contains(path, "texts.popular.liz_greene.en.json") {
+		t.Fatalf("путь варианта: %s", path)
+	}
+	// Дефолтные пути не ломаются.
+	if !strings.Contains(forecastTextsPathVariant(2027, "ru", ForecastVariant{Style: "astro", School: "free"}), "texts.ru.json") {
+		t.Fatal("дефолтный путь текстов изменился")
 	}
 }

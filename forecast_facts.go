@@ -919,20 +919,32 @@ func forecastSortFacts(facts []ForecastFact) []ForecastFact {
 	return facts
 }
 
-// forecastWriteJSON атомарно пишет компактный JSON-файл (tmp + rename).
+// forecastWriteJSON атомарно пишет компактный JSON-файл (уникальный tmp +
+// rename): фиксированный path.tmp ломался при параллельной записи.
 func forecastWriteJSON(path string, v any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	_ = tmp.Chmod(0o644)
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // forecastWriteFacts пишет facts.json, манифест знаков и файл каждого знака.

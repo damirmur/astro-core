@@ -21,7 +21,7 @@ import (
 // forecastPersonalTimeout — сколько пишет ответ ручка личного прогноза:
 // внутри идут ИИ-вызовы (год + 12 месяцев), поэтому штатный WriteTimeout
 // сервера (120 с) для неё мал.
-const forecastPersonalTimeout = 360 * time.Second
+const forecastPersonalTimeout = 16 * time.Minute
 
 func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 	if rc := http.NewResponseController(w); rc != nil {
@@ -65,6 +65,11 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 	lang := strings.ToLower(strings.TrimSpace(q.Get("lang")))
 	if lang != "en" {
 		lang = "ru"
+	}
+	variant := forecastNormalizeVariant(q.Get("style"), q.Get("school"))
+	promptOpts := ForecastPromptOptions{
+		Variant:       variant,
+		PersonaPrompt: strings.TrimSpace(q.Get("persona")),
 	}
 	withText := true
 	if v := strings.TrimSpace(q.Get("with_text")); v == "0" || v == "false" {
@@ -122,12 +127,16 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cacheKey := generateCacheKey("forecast-personal", q)
-	if cachedData, found := cache.Get(cacheKey); found {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Cache", "HIT")
-		w.WriteHeader(http.StatusOK)
-		w.Write(cachedData)
-		return
+	// Ответ с ИИ-текстом не кэшируем: каждая платная генерация должна
+	// возвращать свежий расход токенов (иначе списание было бы повторным).
+	if !withText {
+		if cachedData, found := cache.Get(cacheKey); found {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Cache", "HIT")
+			w.WriteHeader(http.StatusOK)
+			w.Write(cachedData)
+			return
+		}
 	}
 
 	calc := astro.NewCalculator(GetEphePath())
@@ -146,8 +155,9 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 		facts.ChartHash = forecastPersonalHash(utcTime, gd.Latitude, gd.Longitude, hsys)
 	}
 	var text *PersonalTextFile
+	var usage *forecastUsage
 	if withText {
-		text, err = forecastGeneratePersonalTexts(r.Context(), facts, lang)
+		text, usage, err = forecastGeneratePersonalTextsEx(r.Context(), facts, lang, promptOpts)
 		if err != nil {
 			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("Personal forecast text error: %v", err))
 			return
@@ -157,8 +167,13 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 	if text != nil {
 		resp["data"].(map[string]any)["text"] = text
 	}
+	if usage != nil {
+		resp["data"].(map[string]any)["usage"] = usage.Map()
+	}
 	jsonBytes, _ := json.Marshal(resp)
-	cache.Set(cacheKey, jsonBytes, 30*time.Minute)
+	if !withText {
+		cache.Set(cacheKey, jsonBytes, 30*time.Minute)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Cache", "MISS")
 	w.WriteHeader(http.StatusOK)

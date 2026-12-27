@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -57,14 +56,12 @@ type ForecastTextsFile struct {
 	Version     string                       `json:"version"`
 	Year        int                          `json:"year"`
 	Lang        string                       `json:"lang"`
+	Style       string                       `json:"style,omitempty"`
+	School      string                       `json:"school,omitempty"`
 	GeneratedAt string                       `json:"generated_at"`
 	Model       string                       `json:"model,omitempty"`
 	General     ForecastTextBlock            `json:"general"`
 	Signs       map[string]ForecastTextBlock `json:"signs,omitempty"`
-}
-
-func forecastTextsPath(year int, lang string) string {
-	return filepath.Join(forecastYearDir(year), "texts."+lang+".json")
 }
 
 func forecastNewTextsFile(year int, lang string) *ForecastTextsFile {
@@ -73,26 +70,16 @@ func forecastNewTextsFile(year int, lang string) *ForecastTextsFile {
 		Version: forecastFactsVersion,
 		Year:    year,
 		Lang:    lang,
+		Style:   "astro",
+		School:  "free",
 		General: ForecastTextBlock{Months: map[string]ForecastTextUnit{}},
 		Signs:   map[string]ForecastTextBlock{},
 	}
 }
 
+// forecastLoadTexts — тексты дефолтного варианта (стиль astro, школа free).
 func forecastLoadTexts(year int, lang string) *ForecastTextsFile {
-	data, err := os.ReadFile(forecastTextsPath(year, lang))
-	if err == nil {
-		var f ForecastTextsFile
-		if json.Unmarshal(data, &f) == nil && f.Year == year && f.Lang == lang && f.Version == forecastFactsVersion {
-			if f.General.Months == nil {
-				f.General.Months = map[string]ForecastTextUnit{}
-			}
-			if f.Signs == nil {
-				f.Signs = map[string]ForecastTextBlock{}
-			}
-			return &f
-		}
-	}
-	return forecastNewTextsFile(year, lang)
+	return forecastLoadTextsVariant(year, lang, ForecastVariant{Style: "astro", School: "free"})
 }
 
 // forecastPromptEvent — компактное событие для промпта (человекочитаемо).
@@ -501,7 +488,7 @@ const (
 
 // forecastCallUnitLLM вызывает модель и разбирает годовой/месячный юнит.
 // Повторяет запрос при обрезанном ответе (finish=length) и невалидном JSON.
-func forecastCallUnitLLM(prompt string, facts []ForecastFact, monthly bool) (ForecastTextUnit, string, error) {
+func forecastCallUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (ForecastTextUnit, string, error) {
 	models := resolveChatModels()
 	if len(models) == 0 {
 		return ForecastTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
@@ -511,11 +498,15 @@ func forecastCallUnitLLM(prompt string, facts []ForecastFact, monthly bool) (For
 		limit := forecastLLMInitialTokens
 		q := prompt
 		for tries := 0; tries < 4; tries++ {
-			reply, err := chatCompleteLLMEx(model, q, limit, 0.6)
+			if err := ctx.Err(); err != nil {
+				return ForecastTextUnit{}, "", err
+			}
+			reply, err := chatCompleteLLMExCtx(ctx, model, q, limit, 0.6)
 			if err != nil {
 				lastErr = err
 				break
 			}
+			usage.addReply(model, reply)
 			text := strings.TrimSpace(reply.Text)
 			if reply.FinishReason == "length" && limit < forecastLLMMaxTokens {
 				lastErr = fmt.Errorf("%s: ответ обрезан (finish=length, reasoning=%d), поднимаем max_tokens", model, reply.ReasoningTokens)

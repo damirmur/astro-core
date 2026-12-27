@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,9 +28,9 @@ func TestForecastPersonalTextsWithStubs(t *testing.T) {
 	}
 	oldLLM, oldTr := forecastPersonalLLMCall, forecastPersonalTrFn
 	defer func() { forecastPersonalLLMCall, forecastPersonalTrFn = oldLLM, oldTr }()
-	calls := 0
-	forecastPersonalLLMCall = func(prompt string, facts []ForecastFact, monthly bool) (PersonalTextUnit, string, error) {
-		calls++
+	var calls atomic.Int32
+	forecastPersonalLLMCall = func(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (PersonalTextUnit, string, error) {
+		calls.Add(1)
 		u := PersonalTextUnit{
 			ForecastTextUnit: ForecastTextUnit{
 				Summary: "Персональный текст прогноза на русском языке без markdown и без выдуманных событий.",
@@ -53,8 +54,8 @@ func TestForecastPersonalTextsWithStubs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 13 {
-		t.Fatalf("вызовов LLM %d, ожидалось 13", calls)
+	if calls.Load() != 13 {
+		t.Fatalf("вызовов LLM %d, ожидалось 13", calls.Load())
 	}
 	if !forecastUnitComplete(ru.Year.ForecastTextUnit) || len(ru.Months) != 12 || ru.Year.ResonanceNote == "" {
 		t.Fatalf("неполные личные тексты")

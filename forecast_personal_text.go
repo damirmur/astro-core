@@ -41,6 +41,10 @@ type PersonalTextFile struct {
 	Months      map[string]PersonalTextUnit `json:"months"`
 }
 
+func forecastPersonalUnitComplete(u PersonalTextUnit) bool {
+	return strings.TrimSpace(u.Summary) != ""
+}
+
 func forecastPointRuName(key string) string {
 	switch key {
 	case "sun":
@@ -303,6 +307,14 @@ func forecastSignForecastPrompt(f *PersonalForecastFacts, month int) map[string]
 }
 
 func forecastPersonalYearPrompt(f *PersonalForecastFacts) string {
+	return forecastPersonalYearPromptEx(f, ForecastPromptOptions{Variant: ForecastVariant{Style: "astro", School: "free"}})
+}
+
+func forecastPersonalMonthPrompt(f *PersonalForecastFacts, m int) string {
+	return forecastPersonalMonthPromptEx(f, m, ForecastPromptOptions{Variant: ForecastVariant{Style: "astro", School: "free"}})
+}
+
+func forecastPersonalYearPromptEx(f *PersonalForecastFacts, opts ForecastPromptOptions) string {
 	tmpl := forecastReadPrompt("prompts/forecast_personal_year.txt", forecastDefaultPersonalYearPrompt)
 	payload := map[string]any{
 		"year":          f.Year,
@@ -312,10 +324,10 @@ func forecastPersonalYearPrompt(f *PersonalForecastFacts) string {
 		"sign_forecast": forecastSignForecastPrompt(f, 0),
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз по натальной карте", string(b))
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз по натальной карте", string(b)) + opts.extraPrompt()
 }
 
-func forecastPersonalMonthPrompt(f *PersonalForecastFacts, m int) string {
+func forecastPersonalMonthPromptEx(f *PersonalForecastFacts, m int, opts ForecastPromptOptions) string {
 	tmpl := forecastReadPrompt("prompts/forecast_personal_month.txt", forecastDefaultPersonalMonthPrompt)
 	key := strconv.Itoa(m)
 	mu := f.Months[key]
@@ -329,7 +341,7 @@ func forecastPersonalMonthPrompt(f *PersonalForecastFacts, m int) string {
 		"sign_forecast":    forecastSignForecastPrompt(f, m),
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз по натальной карте", string(b))
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз по натальной карте", string(b)) + opts.extraPrompt()
 }
 
 func forecastPersonalPromptConfigs(cs []astro.Configuration) []map[string]any {
@@ -452,7 +464,7 @@ func forecastSemanticBand(score int) string {
 }
 
 // forecastCallPersonalUnitLLM — вызов модели для личного юнита.
-func forecastCallPersonalUnitLLM(prompt string, facts []ForecastFact, monthly bool) (PersonalTextUnit, string, error) {
+func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (PersonalTextUnit, string, error) {
 	models := resolveChatModels()
 	if len(models) == 0 {
 		return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
@@ -462,11 +474,15 @@ func forecastCallPersonalUnitLLM(prompt string, facts []ForecastFact, monthly bo
 		limit := forecastLLMInitialTokens
 		q := prompt
 		for tries := 0; tries < 4; tries++ {
-			reply, err := chatCompleteLLMEx(model, q, limit, 0.6)
+			if err := ctx.Err(); err != nil {
+				return PersonalTextUnit{}, "", err
+			}
+			reply, err := chatCompleteLLMExCtx(ctx, model, q, limit, 0.6)
 			if err != nil {
 				lastErr = err
 				break
 			}
+			usage.addReply(model, reply)
 			text := strings.TrimSpace(reply.Text)
 			if reply.FinishReason == "length" && limit < forecastLLMMaxTokens {
 				lastErr = fmt.Errorf("%s: ответ обрезан (finish=length, reasoning=%d), поднимаем max_tokens", model, reply.ReasoningTokens)
@@ -545,12 +561,21 @@ var (
 	forecastPersonalTrFn    = forecastTranslatePersonalUnit
 )
 
-// forecastGeneratePersonalTexts — генерирует личные тексты года.
-// Сначала русские (год + 12 месяцев), затем при lang=en перевод.
+// forecastGeneratePersonalTexts — генерирует личные тексты года (дефолтный вариант).
 func forecastGeneratePersonalTexts(ctx context.Context, f *PersonalForecastFacts, lang string) (*PersonalTextFile, error) {
+	t, _, err := forecastGeneratePersonalTextsEx(ctx, f, lang, ForecastPromptOptions{Variant: ForecastVariant{Style: "astro", School: "free"}})
+	return t, err
+}
+
+// forecastGeneratePersonalTextsEx — генерирует личные тексты года с учётом
+// стиля/школы. Сначала русские (год + 12 месяцев), затем при lang=en перевод.
+// Возвращает расход токенов LLM для списания с баланса ИИ.
+func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFacts, lang string, opts ForecastPromptOptions) (*PersonalTextFile, *forecastUsage, error) {
 	if lang != "en" {
 		lang = "ru"
 	}
+	opts.Variant = forecastNormalizeVariant(opts.Variant.Style, opts.Variant.School)
+	usage := &forecastUsage{}
 	ru := &PersonalTextFile{
 		Schema:     personalTextsSchema,
 		Version:    personalFactsVersion,
@@ -588,10 +613,10 @@ func forecastGeneratePersonalTexts(ctx context.Context, f *PersonalForecastFacts
 				var model string
 				var err error
 				if j.month == 0 {
-					u, model, err = forecastPersonalLLMCall(forecastPersonalYearPrompt(f), f.Annual.Events, false)
+					u, model, err = forecastPersonalLLMCall(ctx, forecastPersonalYearPromptEx(f, opts), f.Annual.Events, false, usage)
 				} else {
 					key := strconv.Itoa(j.month)
-					u, _, err = forecastPersonalLLMCall(forecastPersonalMonthPrompt(f, j.month), f.Months[key].Events, true)
+					u, _, err = forecastPersonalLLMCall(ctx, forecastPersonalMonthPromptEx(f, j.month, opts), f.Months[key].Events, true, usage)
 				}
 				mu.Lock()
 				if err != nil {
@@ -614,12 +639,23 @@ func forecastGeneratePersonalTexts(ctx context.Context, f *PersonalForecastFacts
 	}
 	wg.Wait()
 	if firstErr != nil {
-		return nil, firstErr
+		return nil, usage, firstErr
+	}
+	if ctx.Err() != nil {
+		return nil, usage, ctx.Err()
+	}
+	if strings.TrimSpace(ru.Year.Summary) == "" {
+		return nil, usage, fmt.Errorf("личный год %d не сгенерирован", f.Year)
+	}
+	for m := 1; m <= 12; m++ {
+		if !forecastPersonalUnitComplete(ru.Months[strconv.Itoa(m)]) {
+			return nil, usage, fmt.Errorf("личный месяц %d не сгенерирован", m)
+		}
 	}
 	ru.Model = yearModel
 	ru.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
 	if lang == "ru" {
-		return ru, nil
+		return ru, usage, nil
 	}
 	en := &PersonalTextFile{
 		Schema:     personalTextsSchema,
@@ -632,16 +668,16 @@ func forecastGeneratePersonalTexts(ctx context.Context, f *PersonalForecastFacts
 	}
 	var err error
 	if en.Year, err = forecastPersonalTrFn(ru.Year, "ru", "en"); err != nil {
-		return nil, err
+		return nil, usage, err
 	}
 	for m := 1; m <= 12; m++ {
 		key := strconv.Itoa(m)
 		u, err := forecastPersonalTrFn(ru.Months[key], "ru", "en")
 		if err != nil {
-			return nil, err
+			return nil, usage, err
 		}
 		en.Months[key] = u
 	}
 	en.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
-	return en, nil
+	return en, usage, nil
 }
