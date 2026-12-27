@@ -61,7 +61,7 @@ func TestForecastPromptConfigs(t *testing.T) {
 		{
 			Type: "minor_trine", Planets: []string{"Uranus", "Neptune", "Pluto"}, Apex: "Neptune",
 			From: "2026-04-15T00:00:00Z", To: "2027-09-03T00:00:00Z",
-			Peak: "2026-07-18T00:00:00Z", Strength: 0.97,
+			Peak: "2026-07-18T00:00:00Z", Strength: 0.97, MoonTriggered: true,
 		},
 		{
 			Type: "t_square", Planets: []string{"Sun", "Mars", "Saturn"}, Apex: "Mars",
@@ -81,7 +81,7 @@ func TestForecastPromptConfigs(t *testing.T) {
 	if out[0]["type"] != "малый тригон" || out[0]["major"] != true || out[0]["peak"] != "2026-07-18" {
 		t.Fatalf("major-конфигурация не первая/без пика: %+v", out[0])
 	}
-	if out[0]["apex"] != "Нептун" || out[0]["from"] != "2026-04-15" || out[0]["to"] != "2027-09-03" {
+	if out[0]["moon_triggered"] != true || out[0]["apex"] != "Нептун" || out[0]["from"] != "2026-04-15" || out[0]["to"] != "2027-09-03" {
 		t.Fatalf("неверные поля major: %+v", out[0])
 	}
 	// Разрывные интервалы одного ключа не склеиваются: остаётся сильнейший.
