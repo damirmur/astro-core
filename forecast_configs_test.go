@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -87,6 +88,148 @@ func TestForecastPromptConfigs(t *testing.T) {
 	// Разрывные интервалы одного ключа не склеиваются: остаётся сильнейший.
 	if out[1]["from"] != "2027-06-01" || out[1]["to"] != "2027-06-05" || out[1]["peak"] != "2027-06-02" {
 		t.Fatalf("интервалы одного ключа склеены: %+v", out[1])
+	}
+}
+
+func TestForecastPromptConfigsKeepsKeyIntervals(t *testing.T) {
+	ivs := []ForecastConfigInterval{
+		{
+			Type: "cradle", Planets: []string{"Venus", "Uranus", "Neptune", "Pluto"},
+			From: "2027-01-08T00:00:00Z", To: "2027-01-13T00:00:00Z",
+			Peak: "2027-01-10T00:00:00Z", Strength: 0.3, MoonTriggered: true,
+		},
+		{
+			Type: "cradle", Planets: []string{"Venus", "Uranus", "Neptune", "Pluto"},
+			From: "2027-08-01T00:00:00Z", To: "2027-08-04T00:00:00Z",
+			Peak: "2027-08-02T00:00:00Z", Strength: 0.34, MoonTriggered: true,
+		},
+		{
+			Type: "thor_hammer", Planets: []string{"Venus", "Mars", "Uranus"},
+			From: "2027-02-16T00:00:00Z", To: "2027-02-19T00:00:00Z",
+			Peak: "2027-02-18T00:00:00Z", Strength: 0.9, MoonTriggered: true,
+		},
+	}
+	out := forecastPromptConfigs(ivs)
+	if len(out) != 3 {
+		t.Fatalf("ключевые интервалы схлопнуты: %d, %+v", len(out), out)
+	}
+	for _, c := range out {
+		if c["key"] != true {
+			t.Fatalf("нет пометки key: %+v", c)
+		}
+		if mn, _ := c["meaning"].(string); mn == "" {
+			t.Fatalf("нет смысла конфигурации: %+v", c)
+		}
+	}
+}
+
+func TestForecastPromptNamedAspectsKeyAndMeaning(t *testing.T) {
+	ivs := []ForecastNamedAspect{
+		{Pair: []string{"Venus", "Mars"}, Aspect: "trine", From: "2027-02-05T00:00:00Z", To: "2027-02-12T00:00:00Z", Strength: 0.9, MoonTriggered: true},
+		{Pair: []string{"Jupiter", "Saturn"}, Aspect: "trine", From: "2027-03-04T00:00:00Z", To: "2027-08-13T00:00:00Z", Strength: 0.4, MoonTriggered: true},
+	}
+	out := forecastPromptNamedAspects(ivs)
+	if len(out) != 2 {
+		t.Fatalf("именных аспектов %d: %+v", len(out), out)
+	}
+	if out[0]["key"] != true || out[0]["pair"].([]string)[0] != "Юпитер" {
+		t.Fatalf("ключевой именной аспект не первый: %+v", out[0])
+	}
+	if mn, _ := out[0]["meaning"].(string); mn == "" || !strings.Contains(mn, "структур") {
+		t.Fatalf("нет смысла именного аспекта: %+v", out[0])
+	}
+	if _, has := out[1]["key"]; has {
+		t.Fatalf("Венера–Марс не должна быть ключевой парой: %+v", out[1])
+	}
+}
+
+func TestForecastPromptPopularInterpretsConfigs(t *testing.T) {
+	opts := ForecastPromptOptions{Variant: ForecastVariant{Style: "popular", School: "free"}}
+	p := forecastYearPromptEx(&ForecastFacts{Year: 2027}, nil, opts)
+	for _, want := range []string{"major", "key", "meaning"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("в популярном промпте нет %q", want)
+		}
+	}
+	extra := opts.extraPrompt()
+	for _, want := range []string{"СТИЛЬ ПОПУЛЯРНЫЙ", "поле meaning", "малый тригон", "Не упоминай планеты", "Если в JSON есть поле meaning", "не выдумывай"} {
+		if !strings.Contains(extra, want) {
+			t.Fatalf("в popular extraPrompt нет %q", want)
+		}
+	}
+	for _, tmpl := range []string{forecastDefaultYearPrompt, forecastDefaultMonthPrompt} {
+		if !strings.Contains(tmpl, "major/key") || !strings.Contains(tmpl, "meaning") {
+			t.Fatal("запасной промпт не требует интерпретации ключевых конфигураций")
+		}
+	}
+}
+
+func TestForecastPromptKeyConfigsMatchesMainList(t *testing.T) {
+	ivs := []ForecastConfigInterval{
+		// Длительный major — попадает.
+		{Type: "minor_trine", Planets: []string{"Uranus", "Neptune", "Pluto"}, From: "2026-04-15T00:00:00Z", To: "2027-09-03T00:00:00Z", MoonTriggered: true},
+		// Короткая однодневная колыбель с Луной — как в UI, не попадает.
+		{Type: "cradle", Planets: []string{"Moon", "Uranus", "Neptune", "Pluto"}, From: "2027-01-04T00:00:00Z", To: "2027-01-04T00:00:00Z", MoonTriggered: true},
+		// Без активации Луной — не попадает.
+		{Type: "cradle", Planets: []string{"Venus", "Uranus", "Neptune", "Pluto"}, From: "2027-01-08T00:00:00Z", To: "2027-01-13T00:00:00Z"},
+		// Редкая с медленной и Луной, 2+ дней — попадает.
+		{Type: "cradle", Planets: []string{"Venus", "Uranus", "Neptune", "Pluto"}, From: "2027-01-08T00:00:00Z", To: "2027-01-13T00:00:00Z", MoonTriggered: true},
+	}
+	out := forecastPromptKeyConfigs(ivs)
+	if len(out) != 2 {
+		t.Fatalf("ключевых конфигураций %d, ожидалось 2: %+v", len(out), out)
+	}
+	named := forecastPromptKeyNamedAspects([]ForecastNamedAspect{
+		{Pair: []string{"Jupiter", "Saturn"}, Aspect: "trine", From: "2027-03-04T00:00:00Z", To: "2027-08-13T00:00:00Z", MoonTriggered: true},
+		{Pair: []string{"Jupiter", "Saturn"}, Aspect: "square", From: "2027-03-04T00:00:00Z", To: "2027-08-13T00:00:00Z"},
+		{Pair: []string{"Venus", "Mars"}, Aspect: "trine", From: "2027-02-05T00:00:00Z", To: "2027-02-12T00:00:00Z", MoonTriggered: true},
+	})
+	if len(named) != 1 || forecastNamedAspectPairKey(named[0].Pair) != "Jupiter-Saturn" {
+		t.Fatalf("ключевые именные аспекты: %+v", named)
+	}
+}
+
+func TestForecastYearPromptPayloadKeyOnly(t *testing.T) {
+	facts := &ForecastFacts{Year: 2027}
+	facts.General.Configurations = []ForecastConfigInterval{
+		{Type: "minor_trine", Planets: []string{"Uranus", "Neptune", "Pluto"}, Apex: "Neptune", From: "2026-04-15T00:00:00Z", To: "2027-09-03T00:00:00Z", Peak: "2026-07-18T00:00:00Z", Strength: 0.9, MoonTriggered: true},
+		{Type: "t_square", Planets: []string{"Sun", "Mars", "Saturn"}, Apex: "Mars", From: "2027-01-01T00:00:00Z", To: "2027-01-01T00:00:00Z", Strength: 0.5, MoonTriggered: true},
+	}
+	facts.General.NamedAspects = []ForecastNamedAspect{
+		{Pair: []string{"Jupiter", "Saturn"}, Aspect: "trine", From: "2027-03-04T00:00:00Z", To: "2027-02-13T00:00:00Z", Strength: 0.4, MoonTriggered: true},
+		{Pair: []string{"Venus", "Mars"}, Aspect: "trine", From: "2027-02-05T00:00:00Z", To: "2027-02-12T00:00:00Z", Strength: 0.9, MoonTriggered: true},
+	}
+	p := forecastYearPromptEx(facts, nil, ForecastPromptOptions{})
+	for _, want := range []string{`"major":true`, `"key":true`, `"meaning":`, "Юпитер"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("в payload годового промпта нет %q", want)
+		}
+	}
+	for _, bad := range []string{"Венера", `"type":"тау-квадрат"`, `"type":"стеллиум"`} {
+		if strings.Contains(p, bad) {
+			t.Fatalf("в payload попала неключевая конфигурация/аспект %q", bad)
+		}
+	}
+
+	// Если major/key нет — fallback на 2–3 сильнейшие moon_triggered.
+	fb := &ForecastFacts{Year: 2027}
+	fb.General.Configurations = []ForecastConfigInterval{
+		{Type: "t_square", Planets: []string{"Sun", "Mars", "Saturn"}, Apex: "Mars", From: "2027-01-01T00:00:00Z", To: "2027-01-03T00:00:00Z", Strength: 0.5, MoonTriggered: true},
+		{Type: "t_square", Planets: []string{"Sun", "Mars", "Uranus"}, Apex: "Uranus", From: "2027-02-01T00:00:00Z", To: "2027-02-03T00:00:00Z", Strength: 0.9, MoonTriggered: true},
+	}
+	p2 := forecastYearPromptEx(fb, nil, ForecastPromptOptions{})
+	if !strings.Contains(p2, `"configurations"`) || !strings.Contains(p2, "Уран") || !strings.Contains(p2, `"moon_triggered":true`) {
+		t.Fatalf("fallback moon_triggered не сформирован: %.300s", p2)
+	}
+}
+
+func TestForecastPersonalPopularPromptHasConditionalMeaning(t *testing.T) {
+	f := &PersonalForecastFacts{Year: 2027}
+	opts := ForecastPromptOptions{Variant: ForecastVariant{Style: "popular", School: "free"}}
+	for _, p := range []string{forecastPersonalYearPromptEx(f, opts), forecastPersonalMonthPromptEx(f, 1, opts)} {
+		if !strings.Contains(p, "Если в JSON есть поле meaning") || !strings.Contains(p, "не выдумывай") {
+			t.Fatalf("персональный popular-промпт требует отсутствующие поля: %.400s", p)
+		}
 	}
 }
 

@@ -282,8 +282,10 @@ func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
 	list := make([]*agg, 0, len(ivs))
 	for _, iv := range ivs {
 		p := forecastConfigPriority(iv)
-		if p == 0 {
-			list = append(list, &agg{iv: iv, priority: 0})
+		if p <= 1 {
+			// Ключевые конфигурации (major/key) не схлопываем: у одной
+			// фигуры бывают разные периоды, и в интерпретации нужны все.
+			list = append(list, &agg{iv: iv, priority: p})
 			continue
 		}
 		key := forecastConfigIntervalKey(iv)
@@ -311,8 +313,26 @@ func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
 		}
 		return forecastConfigIntervalKey(list[i].iv) < forecastConfigIntervalKey(list[j].iv)
 	})
+	// Лимит 28 — только для второстепенных конфигураций: все major/key
+	// (priority 0/1) попадают в промпт целиком, даже если их больше 28.
 	if len(list) > 28 {
-		list = list[:28]
+		kept := make([]*agg, 0, len(list))
+		for _, a := range list {
+			if a.priority <= 1 {
+				kept = append(kept, a)
+			}
+		}
+		restCap := 28 - len(kept)
+		if restCap < 0 {
+			restCap = 0
+		}
+		for _, a := range list {
+			if a.priority > 1 && restCap > 0 {
+				kept = append(kept, a)
+				restCap--
+			}
+		}
+		list = kept
 	}
 	out := make([]map[string]any, 0, len(list))
 	for _, a := range list {
@@ -337,6 +357,9 @@ func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
 		if iv.MoonTriggered {
 			m["moon_triggered"] = true
 		}
+		if mn := forecastConfigMeaning(iv.Type); mn != "" {
+			m["meaning"] = mn
+		}
 		if a.priority == 0 {
 			m["major"] = true
 		} else if a.priority == 1 {
@@ -353,8 +376,13 @@ func forecastPromptNamedAspects(ivs []ForecastNamedAspect) []map[string]any {
 	}
 	list := make([]ForecastNamedAspect, len(ivs))
 	copy(list, ivs)
-	// Сначала пары с медленными планетами (Юпитер–Плутон), затем по силе.
+	// Сначала ключевые пары (их показывает основной список UI), затем пары
+	// с медленными планетами (Юпитер–Плутон), затем по силе.
 	sort.SliceStable(list, func(i, j int) bool {
+		ki, kj := forecastNamedAspectIsKey(list[i].Pair), forecastNamedAspectIsKey(list[j].Pair)
+		if ki != kj {
+			return ki
+		}
 		si, sj := 0, 0
 		for _, p := range list[i].Pair {
 			if forecastConfigSlowPlanet(p) {
@@ -377,8 +405,26 @@ func forecastPromptNamedAspects(ivs []ForecastNamedAspect) []map[string]any {
 		}
 		return forecastNamedAspectKey(list[i]) < forecastNamedAspectKey(list[j])
 	})
+	// Лимит 40 не должен выкидывать ключевые пары (они отсортированы первыми).
 	if len(list) > 40 {
-		list = list[:40]
+		kept := make([]ForecastNamedAspect, 0, 40)
+		restCap := 40
+		for _, na := range list {
+			if forecastNamedAspectIsKey(na.Pair) {
+				kept = append(kept, na)
+				restCap--
+			}
+		}
+		if restCap < 0 {
+			restCap = 0
+		}
+		for _, na := range list {
+			if !forecastNamedAspectIsKey(na.Pair) && restCap > 0 {
+				kept = append(kept, na)
+				restCap--
+			}
+		}
+		list = kept
 	}
 	out := make([]map[string]any, 0, len(list))
 	for _, na := range list {
@@ -399,6 +445,12 @@ func forecastPromptNamedAspects(ivs []ForecastNamedAspect) []map[string]any {
 		}
 		if na.MoonTriggered {
 			m["moon_triggered"] = true
+		}
+		if forecastNamedAspectIsKey(na.Pair) {
+			m["key"] = true
+		}
+		if mn := forecastNamedAspectMeaning(na.Pair); mn != "" {
+			m["meaning"] = mn
 		}
 		out = append(out, m)
 	}
@@ -506,6 +558,55 @@ func forecastClipNamedAspectsToWindow(ivs []ForecastNamedAspect, from, to time.T
 	return out
 }
 
+// forecastPromptKeyConfigs — ключевые конфигурации года ровно как в основном
+// списке UI «Ключевые конфигурации»: активированные Луной, не стеллиумы,
+// длятся от 2 дней, major или редкая фигура с медленной планетой. Именно их
+// интерпретирует ИИ; остальные не засоряют summary. Если major/key нет вовсе,
+// отдаём до 3 самых сильных moon_triggered — как и просит промпт.
+func forecastPromptKeyConfigs(ivs []ForecastConfigInterval) []ForecastConfigInterval {
+	out := make([]ForecastConfigInterval, 0, len(ivs))
+	fallback := make([]ForecastConfigInterval, 0, 3)
+	for _, iv := range ivs {
+		if iv.Type == "stellium" || !iv.MoonTriggered {
+			continue
+		}
+		if forecastDateYMD(iv.From) >= forecastDateYMD(iv.To) {
+			continue
+		}
+		if forecastConfigPriority(iv) <= 1 {
+			out = append(out, iv)
+		} else {
+			fallback = append(fallback, iv)
+		}
+	}
+	if len(out) == 0 && len(fallback) > 0 {
+		sort.SliceStable(fallback, func(i, j int) bool {
+			if fallback[i].Strength != fallback[j].Strength {
+				return fallback[i].Strength > fallback[j].Strength
+			}
+			return forecastConfigIntervalKey(fallback[i]) < forecastConfigIntervalKey(fallback[j])
+		})
+		if len(fallback) > 3 {
+			fallback = fallback[:3]
+		}
+		out = append(out, fallback...)
+	}
+	return out
+}
+
+// forecastPromptKeyNamedAspects — ключевые именные аспекты как в основном
+// списке UI: пары из справочника, активированные Луной. Остальные именные
+// аспекты в годовой промпт не входят.
+func forecastPromptKeyNamedAspects(ivs []ForecastNamedAspect) []ForecastNamedAspect {
+	out := make([]ForecastNamedAspect, 0, len(ivs))
+	for _, iv := range ivs {
+		if iv.MoonTriggered && forecastNamedAspectIsKey(iv.Pair) {
+			out = append(out, iv)
+		}
+	}
+	return out
+}
+
 // forecastPromptData — payload для промпта: единый JSON с полями юнита.
 func forecastPromptData(unit ForecastUnitFacts, configs []ForecastConfigInterval, named []ForecastNamedAspect, retros []ForecastRetrograde, jones *astro.JonesFigure) string {
 	payload := map[string]any{
@@ -534,17 +635,18 @@ func forecastPromptData(unit ForecastUnitFacts, configs []ForecastConfigInterval
 }
 
 // forecastDefaultYearPrompt — запасной промпт, если нет prompts/forecast_year.txt.
-const forecastDefaultYearPrompt = `Ты — опытный астролог. Составь прогноз на {{PERIOD}} для {{SUBJECT}}.
-Данные (факты): {{DATA}}
+const forecastDefaultYearPrompt = `Ты — опытный астролог. Составь годовой прогноз на {{PERIOD}} для {{SUBJECT}}.
+Ниже — детерминированные астрологические факты (JSON): события года (затмения, станции, ингрессии, новолуния/полнолуния, точные аспекты), конфигурации (с пометками major/key, периодом from–to, пиком peak, вершиной apex, смыслом meaning и moon_triggered), именные аспекты планет (key, meaning), фигура Джонса, ретроградные периоды, акцентированные дома и положения управителей (если есть).
+{{DATA}}
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
-{"summary":"1–2 абзаца, 400–900 символов","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"120–350 символов"}
-Правила: highlights — 3–6 самых важных событий, fact — id из списка событий, дата совпадает с событием; точная дата — пик или начало влияния, в тексте описывай его как период («вблизи даты», «в эти дни», «с этого момента») и не пиши, что событие только в этот день; если в configurations/named_aspects есть конфигурации и именные аспекты с moon_triggered (в т.ч. колыбель, звезда Давида, секира, бумеранг, мистический прямоугольник, дротик, малый тригон; аспект королей, миллионеров и др.), назови 1–2 главные в summary с периодом from–to и пиком peak; spheres — только те сферы (career, love, money, health, home, growth), для которых в фактах есть основания; если оснований нет — не включай сферу. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+{"summary":"связный текст 900–2000 символов: главная тема года и интерпретация ключевых конфигураций","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"150–400 символов"}
+Правила: summary — сначала тема года, затем разбери ВСЕ конфигурации с major/key и именные аспекты с key: период from–to, пик peak (apex — вершина, пиши «вершина») и смысл по полю meaning, не просто названия; однотипные повторы можно объединить; если major/key нет — 2–3 главные с moon_triggered; не перечисляй остальные конфигурации списком и не выдумывай отсутствующие в JSON; highlights — 3–6 событий, fact — id из events, дата совпадает, точная дата — пик или начало влияния, пиши о периоде; spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями, в каждой свяжи подходящие ключевые конфигурации/именные аспекты с темой и периодом; advice — совет с опорой на длительные ключевые периоды. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
 
 const forecastDefaultMonthPrompt = `Ты — опытный астролог. Составь прогноз на {{PERIOD}} для {{SUBJECT}}.
 Данные (факты месяца): {{DATA}}
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
-{"summary":"250–700 символов","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}]}
-Правила: highlights — 2–4 ключевых события, fact — id из списка событий, дата совпадает с событием; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; если в configurations/named_aspects есть активированные Луной конфигурации и именные аспекты, упомяни главные с периодом from–to и пиком peak. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+{"summary":"связный текст 350–900 символов","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}]}
+Правила: summary — тема месяца, все major/key (обычно 1–3; если больше — главные) и именные аспекты с key, среди moon_triggered — 1–3 заметные: период from–to, пик peak, вершина apex (пиши «вершина») и смысл по полю meaning, не просто названия; highlights — 2–4 события, fact — id из events, дата совпадает, точная дата — пик или начало влияния, пиши о периоде. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
 
 func forecastReadPrompt(file, fallback string) string {
 	if data, err := os.ReadFile(file); err == nil && len(bytes.TrimSpace(data)) > 0 {
