@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	forecastFactsVersion = "forecast/v1;se=2.10.03;rules=3"
+	forecastFactsVersion = "forecast/v1;se=2.10.03;rules=4"
 	forecastFactsSchema  = 1
 	forecastPlanetsYear  = "5,6,7,8,9,4,10,12" // Юпитер–Плутон, Марс, узлы, Лилит
 )
@@ -49,16 +49,29 @@ type ForecastFact struct {
 // ForecastConfigInterval — конфигурация: период (может выходить за год),
 // пик силы и знаки участников.
 type ForecastConfigInterval struct {
-	Type     string   `json:"type"`
-	Planets  []string `json:"planets"`
-	Apex     string   `json:"apex,omitempty"`
-	Sign     *int     `json:"sign,omitempty"`
-	Strength float64  `json:"strength"`
-	From     string   `json:"from"`
-	To       string   `json:"to"`
-	Peak     string   `json:"peak,omitempty"`
-	Houses   []int    `json:"houses,omitempty"`
-	Signs    []int    `json:"signs,omitempty"` // знаки участников (0-11), порядок как Planets
+	Type          string   `json:"type"`
+	Planets       []string `json:"planets"`
+	Apex          string   `json:"apex,omitempty"`
+	Sign          *int     `json:"sign,omitempty"`
+	Strength      float64  `json:"strength"`
+	From          string   `json:"from"`
+	To            string   `json:"to"`
+	Peak          string   `json:"peak,omitempty"`
+	MoonTriggered bool     `json:"moon_triggered,omitempty"`
+	Houses        []int    `json:"houses,omitempty"`
+	Signs         []int    `json:"signs,omitempty"` // знаки участников (0-11), порядок как Planets
+}
+
+// ForecastNamedAspect — именной аспект пары планет из справочника
+// («аспект королей», «аспект миллионеров» и т.п.) с периодом действия.
+type ForecastNamedAspect struct {
+	Pair          []string `json:"pair"`
+	Aspect        string   `json:"aspect"`
+	Strength      float64  `json:"strength"`
+	From          string   `json:"from"`
+	To            string   `json:"to"`
+	Peak          string   `json:"peak,omitempty"`
+	MoonTriggered bool     `json:"moon_triggered,omitempty"`
 }
 
 // ForecastEmphasis — вклад дома в акцент знакового прогноза.
@@ -90,6 +103,7 @@ type ForecastUnitFacts struct {
 	Label          string                   `json:"label,omitempty"`
 	Events         []ForecastFact           `json:"events,omitempty"`
 	Configurations []ForecastConfigInterval `json:"configurations,omitempty"`
+	NamedAspects   []ForecastNamedAspect    `json:"named_aspects,omitempty"`
 	Emphasis       []ForecastEmphasis       `json:"emphasis,omitempty"`
 	Rulers         []ForecastRuler          `json:"rulers,omitempty"`
 	Jones          *astro.JonesFigure       `json:"jones,omitempty"`
@@ -395,7 +409,7 @@ func forecastSignIndexByName(name string) (int, bool) {
 
 // forecastComputeSky считает Jones на 1 января, конфигурации за год
 // (ежедневные интервалы с пиком и продолжением через границы года) и ретрограды.
-func forecastComputeSky(calc *astro.Calculator, year int, events []astro.CalendarEvent) (ForecastSkyFacts, []ForecastConfigInterval, error) {
+func forecastComputeSky(calc *astro.Calculator, year int, events []astro.CalendarEvent) (ForecastSkyFacts, []ForecastConfigInterval, []ForecastNamedAspect, error) {
 	sky := ForecastSkyFacts{}
 	ids := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
 	yearStart := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -403,7 +417,8 @@ func forecastComputeSky(calc *astro.Calculator, year int, events []astro.Calenda
 	sky.Jones = astro.DetectPatternsWithOrbs(positions, nil).Jones
 	sky.SnapshotAt = yearStart.Format(time.RFC3339)
 	sky.Retrogrades = forecastRetrogrades(year, events)
-	return sky, forecastComputeConfigIntervals(calc, year), nil
+	configs, named := forecastComputeConfigIntervals(calc, year)
+	return sky, configs, named, nil
 }
 
 // forecastRetrogrades склеивает станции R/D в периоды ретроградности.
@@ -651,7 +666,7 @@ func forecastComputeFacts(ctx context.Context, calc *astro.Calculator, year int)
 	}
 	events := res.Events
 
-	sky, allConfigs, err := forecastComputeSky(calc, year, events)
+	sky, allConfigs, allNamed, err := forecastComputeSky(calc, year, events)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -677,6 +692,7 @@ func forecastComputeFacts(ctx context.Context, calc *astro.Calculator, year int)
 			Label:          fmt.Sprintf("%d год", year),
 			Events:         forecastYearKeyEvents(yearEvents),
 			Configurations: allConfigs,
+			NamedAspects:   allNamed,
 		},
 		Months: map[string]ForecastUnitFacts{},
 	}
@@ -695,10 +711,12 @@ func forecastComputeFacts(ctx context.Context, calc *astro.Calculator, year int)
 		mKey := strconv.Itoa(m)
 		mEvents := forecastUnitEvents(used, events, mStart, mEnd)
 		mConfigs := forecastFilterConfigsByWindow(allConfigs, mStart, mEnd)
+		mNamed := forecastFilterNamedAspectsByWindow(allNamed, mStart, mEnd)
 		facts.Months[mKey] = ForecastUnitFacts{
 			Label:          fmt.Sprintf("%s %d", forecastMonthNames[m-1], year),
 			Events:         mEvents,
 			Configurations: mConfigs,
+			NamedAspects:   mNamed,
 		}
 	}
 
@@ -764,6 +782,19 @@ func forecastFilterConfigsByWindow(ivs []ForecastConfigInterval, from, to time.T
 	toS := to.Format(time.RFC3339)
 	for _, iv := range ivs {
 		// Пересечение интервалов: iv.From <= to && iv.To >= from.
+		if iv.From <= toS && iv.To >= fromS {
+			out = append(out, iv)
+		}
+	}
+	return out
+}
+
+// forecastFilterNamedAspectsByWindow оставляет именные аспекты, пересекающие окно.
+func forecastFilterNamedAspectsByWindow(ivs []ForecastNamedAspect, from, to time.Time) []ForecastNamedAspect {
+	out := make([]ForecastNamedAspect, 0, len(ivs))
+	fromS := from.Format(time.RFC3339)
+	toS := to.Format(time.RFC3339)
+	for _, iv := range ivs {
 		if iv.From <= toS && iv.To >= fromS {
 			out = append(out, iv)
 		}

@@ -112,6 +112,21 @@ func TestForecastComputeFactsSmoke(t *testing.T) {
 	if cfgWithSigns == 0 || cfgWithSign == 0 {
 		t.Fatalf("у конфигураций не заполнены знаки: signs=%d sign=%d", cfgWithSigns, cfgWithSign)
 	}
+	hasMystic, hasNamed := false, false
+	for _, iv := range got.General.Configurations {
+		if iv.Type == forecastConfigTypeMysticRectangle && iv.MoonTriggered {
+			hasMystic = true
+		}
+	}
+	for _, na := range got.General.NamedAspects {
+		if len(na.Pair) == 2 && na.Pair[0] == "Jupiter" && na.Pair[1] == "Saturn" &&
+			na.Aspect == "trine" && na.MoonTriggered && na.Peak != "" {
+			hasNamed = true
+		}
+	}
+	if !hasMystic || !hasNamed {
+		t.Fatalf("нет конфигураций/именных аспектов 2027: mystic=%v named=%v", hasMystic, hasNamed)
+	}
 	if len(sg.Year.Emphasis) == 0 {
 		t.Fatal("у знака нет акцентов домов")
 	}

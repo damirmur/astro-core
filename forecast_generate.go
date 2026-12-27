@@ -66,7 +66,7 @@ func forecastYearPromptEx(facts *ForecastFacts, sf *ForecastSignFacts, opts Fore
 		jones = &j
 		subject = forecastSignSubject(sf)
 	}
-	data := forecastPromptData(unit, configs, facts.Sky.Retrogrades, jones)
+	data := forecastPromptData(unit, configs, facts.General.NamedAspects, facts.Sky.Retrogrades, jones)
 	return forecastFillPrompt(tmpl, period, subject, data) + opts.extraPrompt()
 }
 
@@ -85,7 +85,11 @@ func forecastMonthPromptEx(facts *ForecastFacts, sf *ForecastSignFacts, month in
 		configs = facts.Months[key].Configurations
 		subject = forecastSignSubject(sf)
 	}
-	data := forecastPromptData(unit, configs, nil, nil)
+	monthStart := time.Date(facts.Year, time.Month(month), 1, 0, 0, 0, 0, time.UTC)
+	monthEnd := monthStart.AddDate(0, 1, 0)
+	configs = forecastClipConfigsToWindow(configs, monthStart, monthEnd)
+	named := forecastClipNamedAspectsToWindow(facts.Months[key].NamedAspects, monthStart, monthEnd)
+	data := forecastPromptData(unit, configs, named, nil, nil)
 	return forecastFillPrompt(tmpl, period, subject, data) + opts.extraPrompt()
 }
 
