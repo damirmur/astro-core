@@ -23,9 +23,10 @@ const (
 )
 
 type dailyTextView struct {
-	Date   string `json:"date"`
-	Text   string `json:"text"`
-	TextEN string `json:"text_en"`
+	Date   string            `json:"date"`
+	Text   string            `json:"text"`
+	TextEN string            `json:"text_en"`
+	Texts  map[string]string `json:"texts,omitempty"`
 }
 
 type dailyTextZone struct {
@@ -140,10 +141,15 @@ func buildDailyTexts(start string, days int, now time.Time) ([]dailyTextZone, er
 		for _, date := range z.dates {
 			events := byDay[date]
 			ctx := dailyContextFor(date, shifted, z.loc)
+			texts := make(map[string]string, len(dailyLangs))
+			for _, lang := range dailyLangs {
+				texts[lang] = dailyTextWithContextLang(date, events, ctx, z.loc, lang)
+			}
 			view.Days = append(view.Days, dailyTextView{
 				Date:   date,
-				Text:   dailyTextWithContext(date, events, ctx, z.loc, false),
-				TextEN: dailyTextWithContext(date, events, ctx, z.loc, true),
+				Text:   texts["ru"],
+				TextEN: texts["en"],
+				Texts:  texts,
 			})
 		}
 		out = append(out, view)

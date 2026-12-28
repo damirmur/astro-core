@@ -27,7 +27,12 @@ const dailySettingsTTL = 5 * time.Minute
 
 // dailyKey — ключ поставщика для ежедневного прогноза (только env, без фолбэков).
 func dailyKey() string {
-	return strings.TrimSpace(os.Getenv("DAILY_LLM_API_KEY"))
+	if k := strings.TrimSpace(os.Getenv("DAILY_LLM_API_KEY")); k != "" {
+		return k
+	}
+	// Локальная Gemma: платный ключ DAILY_LLM_API_KEY можно очистить, а ключ
+	// локального llama-server держать отдельно.
+	return strings.TrimSpace(os.Getenv("LOCAL_LLM_API_KEY"))
 }
 
 // siteCloudURL — адрес site-cloud для внутренних эндпоинтов (настройки LLM,

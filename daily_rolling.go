@@ -753,14 +753,11 @@ func dailyRollingProcessRU(t fileTask, unit dailyRollingUnit, cals map[int]*dail
 		return "", fmt.Errorf("нет календаря для пояса %d", unit.tg.off)
 	}
 	events := cal.byDay[unit.date]
-	// Контекст берём из уже сохранённого дня (если есть).
-	old, _ := dailyRollingReadDay(unit.tg.path, unit.date, city)
 	ctx := dailyContextFor(unit.date, cal.all, unit.tg.loc)
 	text, model, err := interpretDay(t, unit.date, events, ctx, unit.tg.loc)
 	if err != nil {
 		return "", err
 	}
-	prevRU := old.Interpretations["ru"]
 	err = dailyRollingUpdateDay(unit.tg, unit.date, city, func(dd *dailyDay) {
 		dailyDayNormalizeLangs(dd)
 		implementDailyDay(dd, unit.date, events, cal.all, unit.tg.loc, withContext)
@@ -769,7 +766,6 @@ func dailyRollingProcessRU(t fileTask, unit dailyRollingUnit, cals map[int]*dail
 		dd.Interpretation = text
 		dd.Model = model
 		dd.FetchedAt = time.Now().UTC().Format(time.RFC3339)
-		_ = prevRU
 	})
 	if err != nil {
 		return "", err
@@ -836,17 +832,11 @@ func dailyRollingProcessPolish(t fileTask, unit dailyRollingUnit, city string) (
 }
 
 // dailyRollingWorkAllowed — можно ли продолжать работу прямо сейчас.
-func dailyRollingWorkAllowed(cfg dailyRollingConfig, deadline time.Time) bool {
-	ok, dl := dailyRollingMode(cfg, time.Now())
-	if !ok {
-		return false
-	}
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
-		return false
-	}
-	// Если перешли в следующий период — пересчёт всё равно даст корректный ответ.
-	_ = dl
-	return true
+// Окно и приоритеты пересчитываются на каждом шаге: в 03:00 при отсутствии
+// статей/Вики daily продолжает работать в резервном часе, а не встаёт.
+func dailyRollingWorkAllowed(cfg dailyRollingConfig, _ time.Time) bool {
+	ok, _ := dailyRollingMode(cfg, time.Now())
+	return ok
 }
 
 // processDailyRolling — один цикл непрерывной работы в пределах текущего
