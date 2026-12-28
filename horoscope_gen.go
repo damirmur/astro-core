@@ -5,7 +5,7 @@ package main
 // Отдельный слой поверх детерминированного /api/daily/sign: для каждого дня
 // окна [вчера, +7] и каждого знака локальная Gemma пишет 4 блока (общее,
 // любовь, работа, здоровье) строго по фактам дня, разложенным по солнечным
-// домам знака. EN (и будущие языки) — Google-черновик + вычитка Gemma, как у
+// домам знака. Остальные языки — Google-черновик + вычитка Gemma, как у
 // общих ежедневных прогнозов. Файлы:
 //
 //	html/data/horoscope/daily/<YYYY-MM-DD>/<lang>/<slug>.json
@@ -154,7 +154,7 @@ func horoscopeParseTaskConfig(p map[string]any) horoscopeTaskConfig {
 }
 
 // horoscopeTaskLangs — языки гороскопов из params.horoscope_languages.
-// По умолчанию только ru и en (остальные подключаются позже); RU всегда первый.
+// По умолчанию — все 7 языков сайта; RU всегда первый.
 func horoscopeTaskLangs(p map[string]any) []string {
 	var raw []string
 	if p != nil {
@@ -170,7 +170,10 @@ func horoscopeTaskLangs(p map[string]any) []string {
 		}
 	}
 	if len(raw) == 0 {
-		return []string{"ru", "en"}
+		// По умолчанию — все языки сайта (ru первым, далее en и 5 переводных).
+		out := make([]string, 0, len(dailyLangs))
+		out = append(out, dailyLangs...)
+		return out
 	}
 	seen := map[string]bool{"ru": true}
 	out := []string{"ru"}
@@ -419,14 +422,30 @@ const horoscopeDefaultPromptRU = `Ты — астролог. Составь пе
 - Каждый блок — связный текст из 2–4 предложений, простым текстом без списков, markdown и эмодзи.
 - Спокойный тон, без медицинских и финансовых рекомендаций. Не упоминай, что ты ИИ или модель.`
 
-const horoscopeDefaultPromptPolish = `Перепиши на английский язык прогноз для знака Зодиака {{SIGN}} на {{DATE}}.
-Исходник на русском (JSON):
+const horoscopeDefaultPromptPolish = `Rewrite the following horoscope for the zodiac sign {{SIGN}} for {{DATE}} in {{LANGUAGE}}.
+Russian source (JSON):
 {{RU}}
-Черновик перевода (JSON):
+Translation draft (JSON):
 {{DRAFT}}
-Верни строго JSON-объект без markdown и пояснений с теми же ключами: general, love, work, health.
-Сохрани смысл и все факты исходника, ничего не добавляй от себя. Естественный английский язык, спокойный тон.
-Длины: general — 450–650 символов; love, work, health — по 220–320 символов. Каждый блок — связный текст из 2–4 предложений, без списков и эмодзи.`
+Return a strict JSON object only, without markdown or explanations, with the same keys: general, love, work, health.
+Keep the meaning and all facts of the source; do not add anything new. Use natural {{LANGUAGE}}, calm tone.
+Lengths: general — 450–650 characters; love, work, health — 220–320 characters each. Each block is 2–4 connected sentences, no lists or emoji.`
+
+// horoscopePolishPrompt собирает промпт вычитки на целевом языке.
+func horoscopePolishPrompt(signEn, date, lang, ruJSON, draftJSON string) string {
+	name := dailyLangNames[lang]
+	if name == "" {
+		name = lang
+	}
+	r := strings.NewReplacer(
+		"{{SIGN}}", signEn,
+		"{{DATE}}", date,
+		"{{LANGUAGE}}", name,
+		"{{RU}}", ruJSON,
+		"{{DRAFT}}", draftJSON,
+	)
+	return r.Replace(horoscopeDefaultPromptPolish)
+}
 
 func horoscopeStripJSON(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -606,15 +625,7 @@ func horoscopeProcessPolish(cfg horoscopeTaskConfig, date string, d horoscopeSig
 	}
 	ruJSON, _ := json.Marshal(ru.Sections)
 	draftJSON, _ := json.Marshal(draft.Sections)
-	prompt := strings.ReplaceAll(horoscopeDefaultPromptPolish, "{{SIGN}}", d.En)
-	prompt = strings.ReplaceAll(prompt, "{{DATE}}", date)
-	prompt = strings.ReplaceAll(prompt, "{{RU}}", string(ruJSON))
-	prompt = strings.ReplaceAll(prompt, "{{DRAFT}}", string(draftJSON))
-	// EN-промпт; для будущих языков достаточно указать целевой язык в промпте.
-	if lang != "en" {
-		prompt = strings.ReplaceAll(prompt, "на английский язык", "на язык "+lang)
-		prompt = strings.ReplaceAll(prompt, "Естественный английский язык", "Естественный язык "+lang)
-	}
+	prompt := horoscopePolishPrompt(d.En, date, lang, string(ruJSON), string(draftJSON))
 	sec, model, err := horoscopeCompleteJSON(prompt, lang, d.Ru+" "+lang, cfg.MaxTok, cfg.Temp)
 	if err != nil {
 		return "", err
@@ -697,8 +708,12 @@ type horoscopeUnit struct {
 // 3) вычитка черновиков.
 func horoscopePendingUnits(cfg horoscopeTaskConfig, now time.Time) []horoscopeUnit {
 	dates, _ := horoscopeWindowDates(now, cfg.Past, cfg.Future)
-	var ru, drafts, polish []horoscopeUnit
+	out := make([]horoscopeUnit, 0, len(dates)*len(horoscopeSigns))
 	for _, date := range dates {
+		// Внутри даты: сначала RU-генерация, затем Google-черновики, затем
+		// вычитка — так ближайшие даты (сегодня, завтра) доходят до индекса
+		// раньше, чем начнётся дальний горизонт.
+		var ru, drafts, polish []horoscopeUnit
 		for _, d := range horoscopeSigns {
 			if _, ok := horoscopeReadFile(date, "ru", d); !ok {
 				if !horoscopeUnitCooling(date, d.Idx, "ru") {
@@ -722,11 +737,10 @@ func horoscopePendingUnits(cfg horoscopeTaskConfig, now time.Time) []horoscopeUn
 				}
 			}
 		}
+		out = append(out, ru...)
+		out = append(out, drafts...)
+		out = append(out, polish...)
 	}
-	out := make([]horoscopeUnit, 0, len(ru)+len(drafts)+len(polish))
-	out = append(out, ru...)
-	out = append(out, drafts...)
-	out = append(out, polish...)
 	return out
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -231,7 +232,7 @@ func TestHoroscopeProcessRUAndPolish(t *testing.T) {
 	enShort := strings.Repeat("A calm day. ", 12)
 	horoscopeModelList = func() []string { return []string{"test-model"} }
 	horoscopeChat = func(model, prompt string, maxTokens int, temp float64) (llmReply, error) {
-		if strings.Contains(prompt, "Перепиши на английский") {
+		if strings.Contains(prompt, "Rewrite the following horoscope") {
 			b, _ := json.Marshal(map[string]string{
 				"general": enGeneral, "love": enShort, "work": enShort, "health": enShort,
 			})
@@ -325,5 +326,66 @@ func TestHandleHoroscopeReady(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &out)
 	if len(out.Signs) != 1 || out.Signs[0] != "scorpio" {
 		t.Fatalf("вычитанный EN должен быть в ready: %+v", out.Signs)
+	}
+}
+
+func TestHoroscopePolishPromptLanguages(t *testing.T) {
+	p := horoscopePolishPrompt("Scorpio", "2026-12-29", "fr", `{"general":"x"}`, `{"general":"y"}`)
+	for _, want := range []string{"in French", "Scorpio", "2026-12-29", `{"general":"x"}`, `{"general":"y"}`} {
+		if !strings.Contains(p, want) {
+			t.Errorf("промпт: нет %q", want)
+		}
+	}
+	if strings.Contains(p, "{{") {
+		t.Error("в промпте остались незаполненные плейсхолдеры")
+	}
+	if got := horoscopeTaskLangs(nil); len(got) != 7 || got[0] != "ru" || got[4] != "es" {
+		t.Errorf("языки по умолчанию: %v", got)
+	}
+}
+
+func TestHoroscopeDraftPolishGerman(t *testing.T) {
+	t.Setenv("HOROSCOPE_STORE_DIR", t.TempDir())
+	horoscopeResetCooldowns()
+	oldChat, oldModels, oldTr := horoscopeChat, horoscopeModelList, horoscopeTranslate
+	t.Cleanup(func() { horoscopeChat, horoscopeModelList, horoscopeTranslate = oldChat, oldModels, oldTr })
+
+	deGeneral := strings.Repeat("Der Tag ist ruhig und die Entscheidungen sind klar. ", 10)
+	deShort := strings.Repeat("Der Tag ist ruhig. ", 12)
+	horoscopeModelList = func() []string { return []string{"test-model"} }
+	horoscopeChat = func(model, prompt string, maxTokens int, temp float64) (llmReply, error) {
+		if !strings.Contains(prompt, "in German") {
+			return llmReply{}, fmt.Errorf("ожидался немецкий промпт: %s", prompt[:120])
+		}
+		b, _ := json.Marshal(map[string]string{
+			"general": deGeneral, "love": deShort, "work": deShort, "health": deShort,
+		})
+		return llmReply{Text: string(b)}, nil
+	}
+	horoscopeTranslate = func(text, lang string) (string, error) {
+		if lang != "de" {
+			return "", fmt.Errorf("ожидался de, получено %s", lang)
+		}
+		return deShort, nil
+	}
+	d := horoscopeSigns[7]
+	long := strings.Repeat("Спокойный день располагает к внимательным решениям. ", 12)
+	short := strings.Repeat("Спокойный день. ", 20)
+	if err := horoscopeWriteFile(horoscopeDailyFile{
+		Date: "2026-12-29", Sign: d.Idx, Slug: d.Slug, SignName: d.Ru, Lang: "ru",
+		State: horoscopeStateGemma, Sections: horoscopeSections{General: long, Love: short, Work: short, Health: short},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := horoscopeProcessDraft("2026-12-29", d, "de"); err != nil {
+		t.Fatalf("draft de: %v", err)
+	}
+	cfg := horoscopeTaskConfig{Langs: []string{"ru", "de"}, MaxTok: 4000, Temp: 0.6}
+	if _, err := horoscopeProcessPolish(cfg, "2026-12-29", d, "de"); err != nil {
+		t.Fatalf("polish de: %v", err)
+	}
+	f, ok := horoscopeReadFile("2026-12-29", "de", d)
+	if !ok || f.State != horoscopeStatePolish || f.SignName != "Skorpion" {
+		t.Fatalf("de-файл: %+v ok=%v", f, ok)
 	}
 }
