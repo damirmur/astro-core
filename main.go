@@ -45,6 +45,7 @@ func main() {
 	mux.HandleFunc("/api/v1/forecast/public/list", apiGuard(handleForecastPublicList))
 	mux.HandleFunc("/api/v1/forecast/public/texts", apiGuard(handleForecastPublicTexts))
 	mux.HandleFunc("/api/v1/forecast/public/generate", apiGuard(handleForecastPublicGenerate))
+	mux.HandleFunc("/api/v1/forecast/public/translate", apiGuard(handleForecastPublicTranslate))
 	mux.HandleFunc("/api/daily", apiGuard(handleDailyFile))
 	mux.HandleFunc("/api/daily/sign", apiGuard(handleDailySign))
 	mux.HandleFunc("/api/daily/text", apiGuard(handleDailyText))
