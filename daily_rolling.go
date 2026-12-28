@@ -46,7 +46,39 @@ var (
 	dailyGemmaHTTP = &http.Client{Timeout: 10 * time.Second}
 	dailyNotifyMu  sync.Mutex
 	dailyNotifyMap = map[string]time.Time{}
+
+	// Кулдаун упавших единиц день×язык×пояс: одна «ядовитая» единица (например,
+	// черновик не прошёл текстовую проверку) не должна блокировать весь горизонт.
+	dailyUnitFailMu    sync.Mutex
+	dailyUnitFailUntil = map[string]time.Time{}
 )
+
+const dailyUnitFailCooldown = time.Hour
+
+func dailyUnitKey(off int, date, lang string) string {
+	return fmt.Sprintf("%d|%s|%s", off, date, lang)
+}
+
+func dailyUnitCooling(off int, date, lang string) bool {
+	dailyUnitFailMu.Lock()
+	defer dailyUnitFailMu.Unlock()
+	k := dailyUnitKey(off, date, lang)
+	until, ok := dailyUnitFailUntil[k]
+	if !ok {
+		return false
+	}
+	if time.Now().Before(until) {
+		return true
+	}
+	delete(dailyUnitFailUntil, k)
+	return false
+}
+
+func dailyMarkUnitFail(off int, date, lang string) {
+	dailyUnitFailMu.Lock()
+	dailyUnitFailUntil[dailyUnitKey(off, date, lang)] = time.Now().Add(dailyUnitFailCooldown)
+	dailyUnitFailMu.Unlock()
+}
 
 func dailyRollingEnabled(t fileTask) bool {
 	return dailyBool(t.Params, "rolling", false)
@@ -966,7 +998,7 @@ func processDailyRolling(t fileTask, now time.Time) error {
 		if !dailyRollingWorkAllowed(cfg, now) {
 			return lastErr
 		}
-		if !dailyRollingUnitStillNeeds(targets, city, unit, "ru") {
+		if !dailyRollingUnitStillNeeds(targets, city, unit, "ru") || dailyUnitCooling(unit.tg.off, unit.date, "ru") {
 			continue
 		}
 		release, err := dailyLLMAcquire("daily")
@@ -986,8 +1018,15 @@ func processDailyRolling(t fileTask, now time.Time) error {
 		}
 		if err != nil {
 			log.Printf("Задачи: %s — RU %s off=%d: %v", t.ID, unit.date, unit.tg.off, err)
-			reportLLMErr(err)
-			return err
+			if perr := dailyGemmaProbe(); perr != nil {
+				reportLLMErr(perr)
+				return perr
+			}
+			// Модель жива, но конкретная единица не прошла проверку/ответ —
+			// не застреваем на ней: кулдаун 1 час, идём к следующей.
+			dailyMarkUnitFail(unit.tg.off, unit.date, "ru")
+			lastErr = err
+			continue
 		}
 		log.Printf("Задачи: %s — RU %s UTC%+d: %s", t.ID, unit.date, unit.tg.off, model)
 		notified = false
@@ -1028,7 +1067,7 @@ func processDailyRolling(t fileTask, now time.Time) error {
 		if !dailyRollingWorkAllowed(cfg, now) {
 			return lastErr
 		}
-		if !dailyRollingUnitStillNeeds(targets, city, unit, "polish") {
+		if !dailyRollingUnitStillNeeds(targets, city, unit, "polish") || dailyUnitCooling(unit.tg.off, unit.date, unit.lang) {
 			continue
 		}
 		release, err := dailyLLMAcquire("daily")
@@ -1048,8 +1087,13 @@ func processDailyRolling(t fileTask, now time.Time) error {
 		}
 		if err != nil {
 			log.Printf("Задачи: %s — вычитка %s %s UTC%+d: %v", t.ID, unit.lang, unit.date, unit.tg.off, err)
-			reportLLMErr(err)
-			return err
+			if perr := dailyGemmaProbe(); perr != nil {
+				reportLLMErr(perr)
+				return perr
+			}
+			dailyMarkUnitFail(unit.tg.off, unit.date, unit.lang)
+			lastErr = err
+			continue
 		}
 		log.Printf("Задачи: %s — вычитка %s %s UTC%+d: %s", t.ID, unit.lang, unit.date, unit.tg.off, model)
 		notified = false
