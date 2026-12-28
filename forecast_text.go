@@ -891,6 +891,9 @@ var forecastRuEnTerms = []struct {
 	{regexp.MustCompile(`(?i)стеллиум(?:а|у|ом|е|ы|ов)?`), "stellium"},
 }
 
+// forecastTranslateEndpoint — адрес публичного переводчика (подменяется в тестах).
+var forecastTranslateEndpoint = "https://clients5.google.com/translate_a/t"
+
 // forecastTranslateText переводит строку через тот же публичный сервис,
 // что использует /api/translate (clients5.google.com).
 func forecastTranslateText(text, from, to string) (string, error) {
@@ -899,8 +902,8 @@ func forecastTranslateText(text, from, to string) (string, error) {
 		return "", nil
 	}
 	text = forecastPreTranslate(text, from, to)
-	u := fmt.Sprintf("https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=%s&tl=%s&q=%s",
-		url.QueryEscape(from), url.QueryEscape(to), url.QueryEscape(text))
+	u := fmt.Sprintf("%s?client=dict-chrome-ex&sl=%s&tl=%s&q=%s",
+		forecastTranslateEndpoint, url.QueryEscape(from), url.QueryEscape(to), url.QueryEscape(text))
 	client := &http.Client{Timeout: 25 * time.Second}
 	resp, err := client.Get(u)
 	if err != nil {
