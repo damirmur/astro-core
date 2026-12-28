@@ -48,6 +48,9 @@ func main() {
 	mux.HandleFunc("/api/v1/forecast/public/translate", apiGuard(handleForecastPublicTranslate))
 	mux.HandleFunc("/api/daily", apiGuard(handleDailyFile))
 	mux.HandleFunc("/api/daily/sign", apiGuard(handleDailySign))
+	// Дневные SEO-гороскопы по знакам (site-cloud): сохранённый текст + факты дня.
+	mux.HandleFunc("/api/v1/horoscope/daily", apiGuard(handleHoroscopeDaily))
+	mux.HandleFunc("/api/v1/horoscope/ready", apiGuard(handleHoroscopeReady))
 	mux.HandleFunc("/api/daily/text", apiGuard(handleDailyText))
 	mux.HandleFunc("/api/translate", apiGuard(handleTranslate))
 	mux.HandleFunc("/api/v1/geo", apiGuard(handleGeo))
