@@ -1409,6 +1409,11 @@ func runCalendarOnce() {
 			if err := processDailyRolling(t, now); err != nil {
 				lastErr = err
 			}
+			// Дневные гороскопы по знакам — второй приоритет среди ежедневных:
+			// запускаются, когда общие ежедневные прогнозы уже закрыты.
+			if err := processHoroscopeRolling(t, now); err != nil {
+				lastErr = err
+			}
 			processed++
 			st[t.ID] = now.UTC().Format(time.RFC3339)
 			changed = true
