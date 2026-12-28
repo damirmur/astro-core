@@ -64,7 +64,21 @@ func horoscopeSignBySlug(raw string) (horoscopeSignDef, bool) {
 	return horoscopeSignDef{}, false
 }
 
+// horoscopeSignNames — названия знаков для метаданных файлов/API на всех языках.
+var horoscopeSignNames = map[string][12]string{
+	"ru":    {"Овен", "Телец", "Близнецы", "Рак", "Лев", "Дева", "Весы", "Скорпион", "Стрелец", "Козерог", "Водолей", "Рыбы"},
+	"en":    {"Aries", "Taurus", "Gemini", "Cancer", "Leo", "Virgo", "Libra", "Scorpio", "Sagittarius", "Capricorn", "Aquarius", "Pisces"},
+	"fr":    {"Bélier", "Taureau", "Gémeaux", "Cancer", "Lion", "Vierge", "Balance", "Scorpion", "Sagittaire", "Capricorne", "Verseau", "Poissons"},
+	"de":    {"Widder", "Stier", "Zwillinge", "Krebs", "Löwe", "Jungfrau", "Waage", "Skorpion", "Schütze", "Steinbock", "Wassermann", "Fische"},
+	"es":    {"Aries", "Tauro", "Géminis", "Cáncer", "Leo", "Virgo", "Libra", "Escorpio", "Sagitario", "Capricornio", "Acuario", "Piscis"},
+	"pt-br": {"Áries", "Touro", "Gêmeos", "Câncer", "Leão", "Virgem", "Libra", "Escorpião", "Sagitário", "Capricórnio", "Aquário", "Peixes"},
+	"it":    {"Ariete", "Toro", "Gemelli", "Cancro", "Leone", "Vergine", "Bilancia", "Scorpione", "Sagittario", "Capricorno", "Acquario", "Pesci"},
+}
+
 func horoscopeSignName(d horoscopeSignDef, lang string) string {
+	if names, ok := horoscopeSignNames[lang]; ok && d.Idx >= 0 && d.Idx < len(names) {
+		return names[d.Idx]
+	}
 	if lang == "ru" {
 		return d.Ru
 	}
