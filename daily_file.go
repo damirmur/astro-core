@@ -98,6 +98,23 @@ func handleDailyFile(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"error":"интерпретации дня пока не готовы"}`))
 		return
 	}
+	if lang := dailyNormalizeLang(r.URL.Query().Get("lang")); lang != "" && lang != "ru" {
+		var df dailyFile
+		if json.Unmarshal(data, &df) == nil {
+			for i := range df.Days {
+				dailyDayNormalizeLangs(&df.Days[i])
+				df.Days[i].Interpretation = dailyDayInterpretation(df.Days[i], lang)
+				df.Days[i].Text = dailyDayText(df.Days[i], lang)
+				if lang == "en" {
+					df.Days[i].InterpretationEN = df.Days[i].Interpretation
+					df.Days[i].TextEN = df.Days[i].Text
+				}
+			}
+			if out, err := json.Marshal(df); err == nil {
+				data = out
+			}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "public, max-age=600")
 	w.WriteHeader(http.StatusOK)

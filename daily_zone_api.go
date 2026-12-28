@@ -70,10 +70,9 @@ func dailyTaskParams() fileTask {
 }
 
 func dailyZoneHasLang(d dailyDay, lang string) bool {
-	if lang == "en" {
-		return strings.TrimSpace(d.InterpretationEN) != ""
-	}
-	return strings.TrimSpace(d.Interpretation) != ""
+	dailyDayNormalizeLangs(&d)
+	lang = dailyLangOr(lang, "ru")
+	return strings.TrimSpace(d.Interpretations[lang]) != ""
 }
 
 func dailyZoneFindDay(df *dailyFile, date string) (dailyDay, bool) {
@@ -123,7 +122,7 @@ func handleDailyZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	lang := strings.ToLower(strings.TrimSpace(q.Get("lang")))
-	if lang != "en" {
+	if lang = dailyNormalizeLang(lang); lang == "" {
 		lang = "ru"
 	}
 	loc := dailyZoneLoc(off)
@@ -131,9 +130,9 @@ func handleDailyZone(w http.ResponseWriter, r *http.Request) {
 	if date == "" {
 		date = time.Now().In(loc).Format("2006-01-02")
 	}
-	if _, err := time.Parse("2006-01-02", date); err != nil || !dailyZoneWindowDate(off, date) {
+	if _, err := time.Parse("2006-01-02", date); err != nil {
 		writeDailyJSON(w, http.StatusBadRequest, map[string]any{
-			"ok": false, "error": "date должна быть вчера/сегодня/завтра в поясе",
+			"ok": false, "error": "date должна быть датой YYYY-MM-DD",
 		})
 		return
 	}
@@ -143,7 +142,22 @@ func handleDailyZone(w http.ResponseWriter, r *http.Request) {
 	day, ok := dailyZoneFindDay(loadDailyFile(path, dailyDefaultCity), date)
 	dailyZoneFileMu.Unlock()
 	if ok && dailyZoneHasLang(day, lang) {
+		dailyDayNormalizeLangs(&day)
+		// В ответе для запрошенного языка дублируем в легаси-поля, чтобы
+		// старые потребители (и /api/daily?lang=fr) видели нужный текст.
+		day.Interpretation = dailyDayInterpretation(day, lang)
+		day.Text = dailyDayText(day, lang)
+		if lang == "en" {
+			day.InterpretationEN = day.Interpretation
+			day.TextEN = day.Text
+		}
 		writeDailyJSON(w, http.StatusOK, map[string]any{"ok": true, "days": []dailyDay{day}})
+		return
+	}
+	if !dailyZoneWindowDate(off, date) {
+		writeDailyJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "error": "date должна быть вчера/сегодня/завтра в поясе",
+		})
 		return
 	}
 
@@ -245,20 +259,38 @@ func generateDailyZoneDay(off int, date, lang string) error {
 	if ok {
 		dd = old
 	}
+	dailyDayNormalizeLangs(&dd)
 	implementDailyDay(&dd, date, byDay[date], all, loc, withContext)
-	if lang == "en" {
-		text, _, err := interpretDayEn(t, date, byDay[date], dd.Context, loc)
-		if err != nil {
-			return err
-		}
-		dd.InterpretationEN = text
-	} else {
+	lang = dailyLangOr(lang, "ru")
+	if lang == "ru" {
 		text, model, err := interpretDay(t, date, byDay[date], dd.Context, loc)
 		if err != nil {
 			return err
 		}
+		dd.Interpretations["ru"] = text
+		dd.InterpretationState["ru"] = dailyStateGemma
 		dd.Interpretation = text
 		dd.Model = model
+	} else {
+		if strings.TrimSpace(dd.Interpretations["ru"]) == "" {
+			text, model, err := interpretDay(t, date, byDay[date], dd.Context, loc)
+			if err != nil {
+				return err
+			}
+			dd.Interpretations["ru"] = text
+			dd.InterpretationState["ru"] = dailyStateGemma
+			dd.Interpretation = text
+			dd.Model = model
+		}
+		text, err := dailyGoogleTranslate(dd.Interpretations["ru"], lang)
+		if err != nil {
+			return err
+		}
+		dd.Interpretations[lang] = text
+		dd.InterpretationState[lang] = dailyStateDraft
+		if lang == "en" {
+			dd.InterpretationEN = text
+		}
 	}
 	dd.FetchedAt = time.Now().UTC().Format(time.RFC3339)
 
@@ -281,7 +313,9 @@ func generateDailyZoneDay(off int, date, lang string) error {
 	if !replaced {
 		df.Days = append(df.Days, dd)
 	}
-	want := dailyWindowDays(time.Now(), loc, dailyPastDays, dailyFutureDays)
+	past := dailyInt(t.Params, "past_days", dailyPastDays)
+	future := dailyInt(t.Params, "future_days", dailyFutureDays)
+	want := dailyWindowDays(time.Now(), loc, past, future)
 	wantSet := make(map[string]bool, len(want)+1)
 	for _, d := range want {
 		wantSet[d] = true
@@ -328,24 +362,53 @@ func dailyFetchedAfter(gen, cur string) bool {
 // другой. Нужно, чтобы фоновая мультизонка и ленивая генерация по запросу
 // не затирали результаты друг друга.
 func dailyMergeDay(cur, gen dailyDay) dailyDay {
+	dailyDayNormalizeLangs(&cur)
+	dailyDayNormalizeLangs(&gen)
 	base, other := cur, gen
 	if dailyFetchedAfter(gen.FetchedAt, cur.FetchedAt) {
 		base, other = gen, cur
 	}
+	if base.Interpretations == nil {
+		base.Interpretations = map[string]string{}
+	}
+	if base.InterpretationState == nil {
+		base.InterpretationState = map[string]string{}
+	}
+	if base.Texts == nil {
+		base.Texts = map[string]string{}
+	}
+	for k, v := range other.Interpretations {
+		if strings.TrimSpace(base.Interpretations[k]) == "" && strings.TrimSpace(v) != "" {
+			base.Interpretations[k] = v
+			if st := other.InterpretationState[k]; st != "" {
+				base.InterpretationState[k] = st
+			}
+		}
+	}
+	for k, v := range other.Texts {
+		if strings.TrimSpace(base.Texts[k]) == "" && strings.TrimSpace(v) != "" {
+			base.Texts[k] = v
+		}
+	}
+	for k, st := range other.InterpretationState {
+		if base.InterpretationState[k] == "" && st != "" && strings.TrimSpace(base.Interpretations[k]) != "" {
+			base.InterpretationState[k] = st
+		}
+	}
 	if strings.TrimSpace(base.Interpretation) == "" {
-		base.Interpretation = other.Interpretation
+		base.Interpretation = base.Interpretations["ru"]
 		if base.Model == "" {
 			base.Model = other.Model
 		}
 	}
 	if strings.TrimSpace(base.InterpretationEN) == "" {
-		base.InterpretationEN = other.InterpretationEN
+		base.InterpretationEN = base.Interpretations["en"]
 	}
 	if strings.TrimSpace(base.Text) == "" {
-		base.Text = other.Text
+		base.Text = base.Texts["ru"]
 	}
 	if strings.TrimSpace(base.TextEN) == "" {
-		base.TextEN = other.TextEN
+		base.TextEN = base.Texts["en"]
 	}
 	if len(base.Events) == 0 && len(other.Events) > 0 {
 		base.Events = other.Events
