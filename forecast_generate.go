@@ -24,7 +24,7 @@ import (
 
 var (
 	forecastLLMCall     = forecastCallUnitLLM
-	forecastTranslateFn = forecastTranslateUnit
+	forecastTranslateFn = forecastTranslateUnitBatched
 	forceForecastTexts  = false
 )
 

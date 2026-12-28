@@ -21,21 +21,50 @@ import (
 	"github.com/damirmur/swisseph_build/pkg/astro"
 )
 
-var forecastPublicTextsRe = regexp.MustCompile(`^texts\.(?:([a-z0-9_]+)\.([a-z0-9_]+)\.)?(ru|en)\.json$`)
+var forecastPublicTextsRe = regexp.MustCompile(`^texts\.(?:([a-z0-9_]+)\.([a-z0-9_]+)\.)?(ru|en|fr|de|es|pt-br|it)\.json$`)
+
+// forecastPublicLangs — языки, для которых можно хранить/отдавать тексты
+// годового прогноза. ru/en генерирует раннер и публичная генерация; остальные
+// получаются переводом существующего файла по кнопке «Перевести».
+var forecastPublicLangs = []string{"ru", "en", "fr", "de", "es", "pt-br", "it"}
+
+// forecastPublicLang — канонический код языка публичных текстов.
+// Неизвестный/пустой — ru (совместимость со старым API).
+func forecastPublicLang(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, "_", "-")
+	if s == "pt" || strings.HasPrefix(s, "pt-") {
+		return "pt-br"
+	}
+	if i := strings.Index(s, "-"); i > 0 {
+		s = s[:i]
+	}
+	for _, l := range forecastPublicLangs {
+		if l == s {
+			return l
+		}
+	}
+	return "ru"
+}
 
 var forecastPublicGenMu sync.Map // key -> struct{}{}
 
+// forecastTranslateJobs — активные переводы текстов варианта по ключу
+// year|style|school|lang -> *forecastProgress.
+var forecastTranslateJobs sync.Map
+
 type forecastPublicStatus struct {
-	OK      bool   `json:"ok"`
-	Exists  bool   `json:"exists"`
-	Running bool   `json:"running"`
-	Stage   string `json:"stage,omitempty"`
-	Done    int    `json:"done"`
-	Total   int    `json:"total"`
-	Year    int    `json:"year"`
-	Style   string `json:"style"`
-	School  string `json:"school"`
-	Lang    string `json:"lang,omitempty"`
+	OK         bool   `json:"ok"`
+	Exists     bool   `json:"exists"`
+	Running    bool   `json:"running"`
+	Stage      string `json:"stage,omitempty"`
+	Done       int    `json:"done"`
+	Total      int    `json:"total"`
+	Year       int    `json:"year"`
+	Style      string `json:"style"`
+	School     string `json:"school"`
+	Lang       string `json:"lang,omitempty"`
+	LangExists bool   `json:"lang_exists"`
 }
 
 func forecastParseYearParam(r *http.Request) (int, error) {
@@ -58,12 +87,20 @@ func handleForecastPublicStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	variant := forecastNormalizeVariant(q.Get("style"), q.Get("school"))
-	lang := strings.ToLower(strings.TrimSpace(q.Get("lang")))
-	if lang != "en" {
-		lang = "ru"
-	}
+	lang := forecastPublicLang(q.Get("lang"))
 	key := forecastPublicKey(year, variant)
-	if pv, ok := forecastRunningJobs.Load(key); ok {
+	if lang == "ru" || lang == "en" {
+		if pv, ok := forecastRunningJobs.Load(key); ok {
+			p := pv.(*forecastProgress)
+			stage, done, total := p.snapshot()
+			forecastHTTPJSON(w, http.StatusOK, forecastPublicStatus{
+				OK: true, Exists: false, Running: true, Stage: stage, Done: done, Total: total,
+				Year: year, Style: variant.Style, School: variant.School, Lang: lang,
+			})
+			return
+		}
+	}
+	if pv, ok := forecastTranslateJobs.Load(forecastTranslateKey(year, variant, lang)); ok {
 		p := pv.(*forecastProgress)
 		stage, done, total := p.snapshot()
 		forecastHTTPJSON(w, http.StatusOK, forecastPublicStatus{
@@ -74,8 +111,9 @@ func handleForecastPublicStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	existsRU := forecastFileHasCompleteVariant(year, "ru", variant)
 	existsEN := forecastFileHasCompleteVariant(year, "en", variant)
+	langExists := forecastFileHasCompleteVariant(year, lang, variant)
 	forecastHTTPJSON(w, http.StatusOK, forecastPublicStatus{
-		OK: true, Exists: existsRU && existsEN, Running: false,
+		OK: true, Exists: existsRU && existsEN, LangExists: langExists, Running: false,
 		Year: year, Style: variant.Style, School: variant.School, Lang: lang,
 	})
 }
@@ -120,18 +158,21 @@ func handleForecastPublicList(w http.ResponseWriter, r *http.Request) {
 			byKey[key] = a
 			order = append(order, key)
 		}
-		a.langs[m[3]] = true
+		lang := forecastPublicLang(m[3])
+		// Неполный/битый файл (например, идущий перевод) в списке не светим.
+		if forecastFileHasCompleteVariant(year, lang, v) {
+			a.langs[lang] = true
+		}
 	}
 	sort.Strings(order)
 	out := make([]forecastPublicListEntry, 0, len(order))
 	for _, key := range order {
 		v := ForecastVariant{Style: strings.Split(key, "/")[0], School: strings.Split(key, "/")[1]}
-		langs := make([]string, 0, 2)
-		if byKey[key].langs["ru"] {
-			langs = append(langs, "ru")
-		}
-		if byKey[key].langs["en"] {
-			langs = append(langs, "en")
+		langs := make([]string, 0, len(forecastPublicLangs))
+		for _, code := range forecastPublicLangs {
+			if byKey[key].langs[code] {
+				langs = append(langs, code)
+			}
 		}
 		out = append(out, forecastPublicListEntry{
 			Style: v.Style, School: v.School, Langs: langs,
@@ -149,14 +190,17 @@ func handleForecastPublicTexts(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	variant := forecastNormalizeVariant(q.Get("style"), q.Get("school"))
-	lang := strings.ToLower(strings.TrimSpace(q.Get("lang")))
-	if lang != "en" {
-		lang = "ru"
-	}
+	lang := forecastPublicLang(q.Get("lang"))
 	path := forecastTextsPathVariant(year, lang, variant)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "тексты варианта не найдены")
+		return
+	}
+	var f ForecastTextsFile
+	if json.Unmarshal(data, &f) != nil || f.Year != year || f.Lang != lang ||
+		!forecastTextVersionOK(f.Version) || !forecastVariantComplete(&f) {
+		writeJSONError(w, http.StatusNotFound, "тексты варианта не готовы")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -169,6 +213,7 @@ type forecastPublicGenerateReq struct {
 	Style   string `json:"style"`
 	School  string `json:"school"`
 	Persona string `json:"persona"`
+	Lang    string `json:"lang"`
 }
 
 func forecastReadPublicGenReq(r *http.Request) forecastPublicGenerateReq {
