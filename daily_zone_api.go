@@ -141,10 +141,11 @@ func handleDailyZone(w http.ResponseWriter, r *http.Request) {
 	dailyZoneFileMu.Lock()
 	day, ok := dailyZoneFindDay(loadDailyFile(path, dailyDefaultCity), date)
 	dailyZoneFileMu.Unlock()
-	if ok && dailyZoneHasLang(day, lang) {
+	if ok {
 		dailyDayNormalizeLangs(&day)
-		// В ответе для запрошенного языка дублируем в легаси-поля, чтобы
-		// старые потребители (и /api/daily?lang=fr) видели нужный текст.
+		// В ответе для запрошенного языка дублируем в легаси-поля; если
+		// перевода ещё нет — fallback на ru (требование показа при отсутствии
+		// вычитки/перевода), без лишней генерации.
 		day.Interpretation = dailyDayInterpretation(day, lang)
 		day.Text = dailyDayText(day, lang)
 		if lang == "en" {
