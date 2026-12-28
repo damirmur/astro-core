@@ -619,8 +619,9 @@ func dailyRollingUpdateDay(tg dailyRollingTarget, date, city string, fn func(*da
 	return nil
 }
 
-// dailyRollingNextRU — ближайшая недостающая RU-единица.
-func dailyRollingNextRU(targets []dailyRollingTarget, city string) (dailyRollingUnit, bool) {
+// dailyRollingRUUnits — все недостающие RU-единицы, отсортированные по
+// приоритету ближайших дат.
+func dailyRollingRUUnits(targets []dailyRollingTarget, city string) []dailyRollingUnit {
 	var units []dailyRollingUnit
 	for _, tg := range targets {
 		dailyZoneFileMu.Lock()
@@ -638,9 +639,6 @@ func dailyRollingNextRU(targets []dailyRollingTarget, city string) (dailyRolling
 			}
 		}
 	}
-	if len(units) == 0 {
-		return dailyRollingUnit{}, false
-	}
 	sort.SliceStable(units, func(i, j int) bool {
 		if units[i].prio != units[j].prio {
 			return units[i].prio < units[j].prio
@@ -650,6 +648,15 @@ func dailyRollingNextRU(targets []dailyRollingTarget, city string) (dailyRolling
 		}
 		return units[i].tg.off < units[j].tg.off
 	})
+	return units
+}
+
+// dailyRollingNextRU — ближайшая недостающая RU-единица.
+func dailyRollingNextRU(targets []dailyRollingTarget, city string) (dailyRollingUnit, bool) {
+	units := dailyRollingRUUnits(targets, city)
+	if len(units) == 0 {
+		return dailyRollingUnit{}, false
+	}
 	return units[0], true
 }
 
@@ -695,9 +702,9 @@ func dailyRollingMissingDrafts(targets []dailyRollingTarget, city string, langs 
 	return units
 }
 
-// dailyRollingNextPolish — ближайшая единица день×язык×пояс с черновиком,
-// ожидающим вычитки Gemma.
-func dailyRollingNextPolish(targets []dailyRollingTarget, city string, langs []string) (dailyRollingUnit, bool) {
+// dailyRollingPolishUnits — все единицы с черновиком, ожидающим вычитки
+// Gemma, отсортированные по приоритету ближайших дат.
+func dailyRollingPolishUnits(targets []dailyRollingTarget, city string, langs []string) []dailyRollingUnit {
 	var units []dailyRollingUnit
 	for _, tg := range targets {
 		dailyZoneFileMu.Lock()
@@ -720,16 +727,12 @@ func dailyRollingNextPolish(targets []dailyRollingTarget, city string, langs []s
 				if strings.TrimSpace(dd.Interpretations[lang]) == "" {
 					continue // сначала Google-черновик
 				}
-				st := dd.InterpretationState[lang]
-				if st == dailyStatePolished {
+				if dd.InterpretationState[lang] == dailyStatePolished {
 					continue
 				}
 				units = append(units, dailyRollingUnit{tg: tg, date: d, prio: dailyRollingDatePrio(tg.today, d), lang: lang})
 			}
 		}
-	}
-	if len(units) == 0 {
-		return dailyRollingUnit{}, false
 	}
 	sort.SliceStable(units, func(i, j int) bool {
 		if units[i].prio != units[j].prio {
@@ -743,7 +746,43 @@ func dailyRollingNextPolish(targets []dailyRollingTarget, city string, langs []s
 		}
 		return units[i].lang < units[j].lang
 	})
+	return units
+}
+
+// dailyRollingNextPolish — ближайшая единица с черновиком.
+func dailyRollingNextPolish(targets []dailyRollingTarget, city string, langs []string) (dailyRollingUnit, bool) {
+	units := dailyRollingPolishUnits(targets, city, langs)
+	if len(units) == 0 {
+		return dailyRollingUnit{}, false
+	}
 	return units[0], true
+}
+
+// dailyRollingUnitStillNeeds — перепроверка единицы перед вызовом модели
+// (файл мог измениться ленивой генерацией или предыдущим шагом).
+func dailyRollingUnitStillNeeds(targets []dailyRollingTarget, city string, u dailyRollingUnit, mode string) bool {
+	var tg *dailyRollingTarget
+	for i := range targets {
+		if targets[i].off == u.tg.off {
+			tg = &targets[i]
+			break
+		}
+	}
+	if tg == nil {
+		return false
+	}
+	dd, ok := dailyRollingReadDay(tg.path, u.date, city)
+	if !ok {
+		return mode == "ru"
+	}
+	switch mode {
+	case "ru":
+		return strings.TrimSpace(dd.Interpretations["ru"]) == ""
+	case "polish":
+		return strings.TrimSpace(dd.Interpretations[u.lang]) != "" &&
+			dd.InterpretationState[u.lang] != dailyStatePolished
+	}
+	return false
 }
 
 // dailyRollingProcessRU — одна RU-генерация Gemma.
@@ -843,7 +882,7 @@ func dailyRollingWorkAllowed(cfg dailyRollingConfig, _ time.Time) bool {
 // окна/приоритета. Возвращает ошибку последнего сбоя Gemma (для таймера/лога).
 func processDailyRolling(t fileTask, now time.Time) error {
 	cfg := dailyRollingParseConfig(t.Params)
-	ok, deadline := dailyRollingMode(cfg, now)
+	ok, _ := dailyRollingMode(cfg, now)
 	if !ok {
 		return nil
 	}
@@ -922,13 +961,13 @@ func processDailyRolling(t fileTask, now time.Time) error {
 	}
 
 	// 1. RU на весь горизонт: приоритет ближайших дат.
-	for {
-		if !dailyRollingWorkAllowed(cfg, deadline) {
+	ruUnits := dailyRollingRUUnits(targets, city)
+	for _, unit := range ruUnits {
+		if !dailyRollingWorkAllowed(cfg, now) {
 			return lastErr
 		}
-		unit, ok := dailyRollingNextRU(targets, city)
-		if !ok {
-			break
+		if !dailyRollingUnitStillNeeds(targets, city, unit, "ru") {
+			continue
 		}
 		release, err := dailyLLMAcquire("daily")
 		if err != nil {
@@ -962,14 +1001,14 @@ func processDailyRolling(t fileTask, now time.Time) error {
 	}
 
 	// 2. Добираем Google-черновики на весь готовый RU-горизонт.
-	for {
+	for pass := 0; pass < 3; pass++ {
 		units := dailyRollingMissingDrafts(targets, city, langs)
 		if len(units) == 0 {
 			break
 		}
 		progress := false
 		for _, unit := range units {
-			if !dailyRollingWorkAllowed(cfg, deadline) {
+			if !dailyRollingWorkAllowed(cfg, now) {
 				return lastErr
 			}
 			if err := dailyRollingProcessDraft(unit, city); err != nil {
@@ -984,13 +1023,13 @@ func processDailyRolling(t fileTask, now time.Time) error {
 	}
 
 	// 3. Gemma-вычитка черновиков: день×язык×пояс, ближайшие даты первыми.
-	for {
-		if !dailyRollingWorkAllowed(cfg, deadline) {
+	polishUnits := dailyRollingPolishUnits(targets, city, langs)
+	for _, unit := range polishUnits {
+		if !dailyRollingWorkAllowed(cfg, now) {
 			return lastErr
 		}
-		unit, ok := dailyRollingNextPolish(targets, city, langs)
-		if !ok {
-			break
+		if !dailyRollingUnitStillNeeds(targets, city, unit, "polish") {
+			continue
 		}
 		release, err := dailyLLMAcquire("daily")
 		if err != nil {
