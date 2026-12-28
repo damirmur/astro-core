@@ -162,6 +162,42 @@ func TestDailyPolishPrompt(t *testing.T) {
 	}
 }
 
+func TestDailyTextProblemOtherLangs(t *testing.T) {
+	frGood := "La journee sera calme et propice aux rencontres. Le matin, la Lune est en Verseau et vous pourrez avancer dans vos projets avec confiance. Le soir, prenez le temps de vous reposer et de reflechir a vos objectifs. Takeaway: gardez votre equilibre."
+	if prob := dailyTextProblem(frGood, "fr"); prob != "" {
+		t.Fatalf("годный французский текст отбракован: %s", prob)
+	}
+	frRu := "День будет спокойным и подходящим для встреч. Утром Луна в Водолее, можно двигаться к целям. Вечером отдохните и подведите итоги."
+	if prob := dailyTextProblem(frRu, "fr"); prob == "" {
+		t.Fatal("русский текст на fr должен быть отбракован")
+	}
+	deGood := "Der Tag wird ruhig und gut für Begegnungen sein. Am Morgen steht der Mond im Wassermann und Sie können Ihre Pläne mit Vertrauen voranbringen. Am Abend nehmen Sie sich Zeit für Ruhe und Gedanken. Fazit: bleiben Sie im Gleichgewicht."
+	if prob := dailyTextProblem(deGood, "de"); prob != "" {
+		t.Fatalf("годный немецкий текст отбракован: %s", prob)
+	}
+	deRu := "День будет спокойным. Утром Луна в Водолее, можно двигаться к целям. Вечером отдохните и подведите итоги."
+	if prob := dailyTextProblem(deRu, "de"); prob == "" {
+		t.Fatal("русский текст на de должен быть отбракован")
+	}
+	note := dailyLangRetryNote("fr", "кириллица")
+	if !strings.Contains(note, "French") || strings.Contains(note, "только на русском") {
+		t.Fatalf("retry-note для fr неверный: %s", note)
+	}
+}
+
+func TestDailyTextChunksHardSplit(t *testing.T) {
+	long := strings.Repeat("слово", 400) // без знаков препинания
+	chunks := dailyTextChunks(long, 600)
+	if len(chunks) < 2 {
+		t.Fatalf("длинное предложение не разбито: %d", len(chunks))
+	}
+	for i, ch := range chunks {
+		if n := len([]rune(ch)); n > 600 {
+			t.Fatalf("чанк %d длиннее 600 рун: %d", i, n)
+		}
+	}
+}
+
 func TestDailyNotifyOwnerPost(t *testing.T) {
 	var gotPath, gotKey string
 	var body map[string]string

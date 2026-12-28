@@ -200,8 +200,14 @@ func dailyLLMAcquire(owner string) (release func(), err error) {
 	if resp.StatusCode == http.StatusConflict {
 		return nil, errDailySlotBusy
 	}
+	if resp.StatusCode == http.StatusNotFound {
+		return func() {}, nil // старая версия site-cloud без слота
+	}
 	if resp.StatusCode != http.StatusOK {
-		return func() {}, nil
+		msg := fmt.Sprintf("site-cloud /internal/llm-slot/acquire: HTTP %d", resp.StatusCode)
+		log.Printf("Задачи: daily: %s", msg)
+		dailyNotifyOwner("Ежедневные прогнозы: слот LLM недоступен", msg+" (проверьте NOTIFY_KEY и версию site-cloud)")
+		return nil, fmt.Errorf("%s", msg)
 	}
 	slotID := resp.Header.Get("X-LLM-Slot")
 	return func() {
@@ -329,7 +335,8 @@ func dailyGoogleTranslate(text, lang string) (string, error) {
 		return "", nil
 	}
 	to := dailyGoogleLang(lang)
-	chunks := dailyTextChunks(text, 1400)
+	// 600 рун кириллицы ≈ 3,6 КБ URL-encoded — безопасно для GET Google.
+	chunks := dailyTextChunks(text, 600)
 	out := make([]string, 0, len(chunks))
 	for _, ch := range chunks {
 		u := fmt.Sprintf("%s&sl=ru&tl=%s&q=%s",
@@ -368,44 +375,62 @@ func dailyGoogleTranslate(text, lang string) (string, error) {
 }
 
 // dailyTextChunks режет текст по абзацам/предложениям на куски не длиннее max
-// рун (ограничение URL Google Translate).
+// рун (ограничение URL Google Translate). Слишком длинные предложения без
+// знаков препинания дробятся жёстко по рунам.
 func dailyTextChunks(text string, max int) []string {
+	if max < 50 {
+		max = 50
+	}
 	if utf8.RuneCountInString(text) <= max {
 		return []string{text}
 	}
 	paras := strings.Split(text, "\n\n")
 	var out []string
 	var cur strings.Builder
+	curRunes := 0
 	flush := func() {
 		if s := strings.TrimSpace(cur.String()); s != "" {
 			out = append(out, s)
 		}
 		cur.Reset()
+		curRunes = 0
+	}
+	appendPiece := func(piece string, sep string) {
+		n := utf8.RuneCountInString(piece)
+		if curRunes > 0 && curRunes+n+utf8.RuneCountInString(sep) > max {
+			flush()
+		}
+		if curRunes > 0 {
+			cur.WriteString(sep)
+			curRunes += utf8.RuneCountInString(sep)
+		}
+		cur.WriteString(piece)
+		curRunes += n
 	}
 	for _, p := range paras {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
 		}
-		if cur.Len() > 0 && utf8.RuneCountInString(cur.String())+utf8.RuneCountInString(p)+2 > max {
-			flush()
-		}
 		if utf8.RuneCountInString(p) <= max {
-			if cur.Len() > 0 {
-				cur.WriteString("\n\n")
-			}
-			cur.WriteString(p)
+			appendPiece(p, "\n\n")
 			continue
 		}
-		// Длинный абзац — по предложениям.
+		// Длинный абзац — по предложениям, длинное предложение — по рунам.
 		for _, sent := range splitSentences(p) {
-			if cur.Len() > 0 && utf8.RuneCountInString(cur.String())+utf8.RuneCountInString(sent)+1 > max {
-				flush()
+			if utf8.RuneCountInString(sent) <= max {
+				appendPiece(sent, " ")
+				continue
 			}
-			if cur.Len() > 0 {
-				cur.WriteString(" ")
+			runes := []rune(sent)
+			for len(runes) > 0 {
+				n := max
+				if len(runes) < n {
+					n = len(runes)
+				}
+				appendPiece(string(runes[:n]), " ")
+				runes = runes[n:]
 			}
-			cur.WriteString(sent)
 		}
 	}
 	flush()
@@ -541,29 +566,33 @@ func dailyRollingEnsure(t fileTask, targets []dailyRollingTarget, cals map[int]*
 		if cal == nil {
 			continue
 		}
-		dailyZoneFileMu.Lock()
-		df, have := dailyLoadAndPrune(tg.path, city, tg.want)
-		dirty := false
-		for _, d := range tg.want {
-			dd, ok := have[d]
-			if !ok {
-				dd = dailyDay{Date: d}
-			}
-			dailyDayNormalizeLangs(&dd)
-			missingText := false
-			for _, lang := range dailyLangs {
-				if strings.TrimSpace(dd.Texts[lang]) == "" {
-					missingText = true
-					break
+		if func() (changed bool) {
+			dailyZoneFileMu.Lock()
+			defer dailyZoneFileMu.Unlock()
+			df, have := dailyLoadAndPrune(tg.path, city, tg.want)
+			dirty := false
+			for _, d := range tg.want {
+				dd, ok := have[d]
+				if !ok {
+					dd = dailyDay{Date: d}
+				}
+				dailyDayNormalizeLangs(&dd)
+				missingText := false
+				for _, lang := range dailyLangs {
+					if strings.TrimSpace(dd.Texts[lang]) == "" {
+						missingText = true
+						break
+					}
+				}
+				if !ok || len(dd.Events) == 0 || missingText || (withContext && len(dd.Context) == 0 && len(cal.byDay[d]) > 0) {
+					implementDailyDay(&dd, d, cal.byDay[d], cal.all, tg.loc, withContext)
+					have[d] = dd
+					dirty = true
 				}
 			}
-			if !ok || len(dd.Events) == 0 || missingText || (withContext && len(dd.Context) == 0 && len(cal.byDay[d]) > 0) {
-				implementDailyDay(&dd, d, cal.byDay[d], cal.all, tg.loc, withContext)
-				have[d] = dd
-				dirty = true
+			if !dirty {
+				return false
 			}
-		}
-		if dirty {
 			dailyBuildDays(df, have, tg.want)
 			df.UpdatedAt = now.UTC().Format(time.RFC3339)
 			df.City = city
@@ -577,9 +606,10 @@ func dailyRollingEnsure(t fileTask, targets []dailyRollingTarget, cals map[int]*
 				df.UTCOffset = float64(tg.off)
 			}
 			saveDailyFile(tg.path, df)
+			return true
+		}() {
 			changedAny = true
 		}
-		dailyZoneFileMu.Unlock()
 	}
 	return changedAny
 }
@@ -950,12 +980,12 @@ func processDailyRolling(t fileTask, now time.Time) error {
 					break
 				}
 			}
-			if strings.TrimSpace(dd.Interpretations["ru"]) == "" {
+			if strings.TrimSpace(dd.Interpretations["ru"]) == "" && !dailyUnitCooling(tg.off, d, "ru") {
 				needCal = true
 				break
 			}
 			for _, lang := range langs {
-				if lang == "ru" {
+				if lang == "ru" || dailyUnitCooling(tg.off, d, lang) {
 					continue
 				}
 				if strings.TrimSpace(dd.Interpretations[lang]) == "" || dd.InterpretationState[lang] != dailyStatePolished {
