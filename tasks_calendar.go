@@ -32,7 +32,7 @@ const (
 	dailyDefaultTZ    = "Europe/Moscow"
 	dailyPastDays     = 1
 	dailyFutureDays   = 7
-	dailyLLMTimeout   = 180 * time.Second
+	dailyLLMTimeout   = 300 * time.Second
 	dailyCalcTimeout  = 5 * time.Minute
 	tasksRunnerEnvRun = "RUN_TASKS_ONCE"
 
@@ -71,6 +71,84 @@ type dailyDay struct {
 	InterpretationEN string               `json:"interpretation_en,omitempty"`
 	Model            string               `json:"model,omitempty"`
 	FetchedAt        string               `json:"fetched_at,omitempty"`
+
+	// Мультиязычный формат: языки сайта ru/en/fr/de/es/pt-br/it.
+	Texts               map[string]string `json:"texts,omitempty"`                // детерминированный текст дня по языкам
+	Interpretations     map[string]string `json:"interpretations,omitempty"`      // интерпретация по языкам
+	InterpretationState map[string]string `json:"interpretation_state,omitempty"` // gemma | google_draft | polished
+}
+
+// dailyDayNormalizeLangs подтягивает легаси-поля text/text_en/interpretation/
+// interpretation_en в мультиязычные карты и обратно, чтобы старые файлы и
+// потребители продолжали работать.
+func dailyDayNormalizeLangs(dd *dailyDay) {
+	if dd == nil {
+		return
+	}
+	if dd.Texts == nil {
+		dd.Texts = map[string]string{}
+	}
+	if dd.Interpretations == nil {
+		dd.Interpretations = map[string]string{}
+	}
+	if dd.InterpretationState == nil {
+		dd.InterpretationState = map[string]string{}
+	}
+	if dd.Text != "" && dd.Texts["ru"] == "" {
+		dd.Texts["ru"] = dd.Text
+	}
+	if dd.TextEN != "" && dd.Texts["en"] == "" {
+		dd.Texts["en"] = dd.TextEN
+	}
+	if dd.Interpretation != "" && dd.Interpretations["ru"] == "" {
+		dd.Interpretations["ru"] = dd.Interpretation
+	}
+	if dd.InterpretationEN != "" && dd.Interpretations["en"] == "" {
+		dd.Interpretations["en"] = dd.InterpretationEN
+	}
+	if dd.Interpretations["ru"] != "" && dd.InterpretationState["ru"] == "" {
+		dd.InterpretationState["ru"] = dailyStateGemma
+	}
+	// Старый EN генерировался Gemma-промптом — считаем уже вычитанным.
+	if dd.Interpretations["en"] != "" && dd.InterpretationState["en"] == "" {
+		dd.InterpretationState["en"] = dailyStatePolished
+	}
+	if dd.Text == "" {
+		dd.Text = dd.Texts["ru"]
+	}
+	if dd.TextEN == "" {
+		dd.TextEN = dd.Texts["en"]
+	}
+	if dd.Interpretation == "" {
+		dd.Interpretation = dd.Interpretations["ru"]
+	}
+	if dd.InterpretationEN == "" {
+		dd.InterpretationEN = dd.Interpretations["en"]
+	}
+}
+
+// dailyDayText — текст дня на языке (fallback RU).
+func dailyDayText(dd dailyDay, lang string) string {
+	lang = dailyLangOr(lang, "ru")
+	if s := strings.TrimSpace(dd.Texts[lang]); s != "" {
+		return s
+	}
+	if lang != "ru" {
+		return strings.TrimSpace(dd.Texts["ru"])
+	}
+	return ""
+}
+
+// dailyDayInterpretation — интерпретация на языке (fallback RU).
+func dailyDayInterpretation(dd dailyDay, lang string) string {
+	lang = dailyLangOr(lang, "ru")
+	if s := strings.TrimSpace(dd.Interpretations[lang]); s != "" {
+		return s
+	}
+	if lang != "ru" {
+		return strings.TrimSpace(dd.Interpretations["ru"])
+	}
+	return ""
 }
 
 type dailyFile struct {
@@ -278,8 +356,15 @@ func implementDailyDay(dd *dailyDay, date string, events, all []astro.CompactEve
 	} else {
 		dd.Context = nil
 	}
-	dd.Text = dailyTextWithContext(date, events, dd.Context, loc, false)
-	dd.TextEN = dailyTextWithContext(date, events, dd.Context, loc, true)
+	dailyDayNormalizeLangs(dd)
+	if dd.Texts == nil {
+		dd.Texts = map[string]string{}
+	}
+	for _, lang := range dailyLangs {
+		dd.Texts[lang] = dailyTextWithContextLang(date, events, dd.Context, loc, lang)
+	}
+	dd.Text = dd.Texts["ru"]
+	dd.TextEN = dd.Texts["en"]
 }
 
 // processDailyCalendar — московский daily.json: окно [вчера, +7], prune,
@@ -804,11 +889,17 @@ func loadDailyFile(path, city string) *dailyFile {
 	if err := json.Unmarshal(data, &parsed); err != nil || parsed.Days == nil {
 		return df
 	}
+	for i := range parsed.Days {
+		dailyDayNormalizeLangs(&parsed.Days[i])
+	}
 	return &parsed
 }
 
 func saveDailyFile(path string, df *dailyFile) {
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	for i := range df.Days {
+		dailyDayNormalizeLangs(&df.Days[i])
+	}
 	data, err := json.MarshalIndent(df, "", "  ")
 	if err != nil {
 		log.Printf("Задачи: ошибка сериализации %s: %v", path, err)
@@ -893,17 +984,10 @@ func dailyAspectGlyph(a string) string {
 }
 
 func dailyQuarterName(lunarDay int, en bool) string {
-	q := (lunarDay-1)/7 + 1
-	if q < 1 {
-		q = 1
-	}
-	if q > 4 {
-		q = 4
-	}
 	if en {
-		return [...]string{"first quarter", "second quarter", "third quarter", "fourth quarter"}[q-1]
+		return dailyQuarterNameLang(lunarDay, "en")
 	}
-	return [...]string{"I четверть", "II четверть", "III четверть", "IV четверть"}[q-1]
+	return dailyQuarterNameLang(lunarDay, "ru")
 }
 
 func dailyEventTime(s string, loc *time.Location) (time.Time, bool) {
@@ -915,6 +999,15 @@ func dailyEventTime(s string, loc *time.Location) (time.Time, bool) {
 }
 
 func dailyEventLine(e astro.CompactEvent, loc *time.Location, lunarDay int, en bool) string {
+	if en {
+		return dailyEventLineLang(e, loc, lunarDay, "en")
+	}
+	return dailyEventLineLang(e, loc, lunarDay, "ru")
+}
+
+// dailyEventLineLang — строка события дня на языке lang (ru/en/fr/de/es/pt-br/it).
+func dailyEventLineLang(e astro.CompactEvent, loc *time.Location, lunarDay int, lang string) string {
+	lang = dailyLangOr(lang, "ru")
 	t, ok := dailyEventTime(e.Date, loc)
 	if !ok {
 		return ""
@@ -923,11 +1016,7 @@ func dailyEventLine(e astro.CompactEvent, loc *time.Location, lunarDay int, en b
 	switch e.Type {
 	case "lunD":
 		if e.Sign != nil {
-			unit := "л.д."
-			if en {
-				unit = "l.d."
-			}
-			return fmt.Sprintf("%s → %d %s", hhmm, *e.Sign, unit)
+			return fmt.Sprintf("%s → %d %s", hhmm, *e.Sign, dailyLunarUnit(lang))
 		}
 	case "exA":
 		if len(e.Planets) >= 2 && len(e.Degrees) >= 2 {
@@ -965,67 +1054,37 @@ func dailyEventLine(e astro.CompactEvent, loc *time.Location, lunarDay int, en b
 			return fmt.Sprintf("%s %s %s", hhmm, dailyPlanetGlyph(e.Planets[0], lunarDay), dir)
 		}
 	case "eclS", "eclL":
-		kind := dailyEclipseKindRu(e.Aspect, en)
-		if en {
-			if e.Type == "eclS" {
-				return fmt.Sprintf("%s Solar eclipse (%s)", hhmm, kind)
-			}
-			return fmt.Sprintf("%s Lunar eclipse (%s)", hhmm, kind)
-		}
-		body := "Солнечное"
+		kind := dailyEclipseKindLang(e.Aspect, lang)
+		body := dailyEclipseBodyByLang[lang][0]
 		if e.Type == "eclL" {
-			body = "Лунное"
+			body = dailyEclipseBodyByLang[lang][1]
 		}
-		return fmt.Sprintf("%s %s затмение (%s)", hhmm, body, kind)
+		if lang == "en" {
+			return fmt.Sprintf("%s %s (%s)", hhmm, body, kind)
+		}
+		if lang == "ru" {
+			return fmt.Sprintf("%s %s затмение (%s)", hhmm, body, kind)
+		}
+		return fmt.Sprintf("%s %s (%s)", hhmm, body, kind)
 	}
 	return ""
 }
 
 // dailyEclipseKindRu — вид затмения из поля Aspect события eclS/eclL.
 func dailyEclipseKindRu(kind string, en bool) string {
-	ru := map[string]string{
-		"total":     "полное",
-		"annular":   "кольцеобразное",
-		"hybrid":    "гибридное",
-		"partial":   "частное",
-		"penumbral": "полутеневое",
-	}
-	enNames := map[string]string{
-		"total":     "total",
-		"annular":   "annular",
-		"hybrid":    "hybrid",
-		"partial":   "partial",
-		"penumbral": "penumbral",
-	}
 	if en {
-		if s, ok := enNames[kind]; ok {
-			return s
-		}
-		return kind
+		return dailyEclipseKindLang(kind, "en")
 	}
-	if s, ok := ru[kind]; ok {
-		return s
-	}
-	return kind
+	return dailyEclipseKindLang(kind, "ru")
 }
 
 // dailyTextZoneLabel — подпись пояса в готовом тексте дня: «мск» для Москвы,
 // «UTC+6» для мультизонных файлов. Часы целые (смещения -11…+12).
 func dailyTextZoneLabel(loc *time.Location, en bool) string {
-	if loc == nil {
-		if en {
-			return "UTC"
-		}
-		return "UTC"
+	if en {
+		return dailyTextZoneLabelLang(loc, "en")
 	}
-	if loc.String() == dailyDefaultTZ {
-		if en {
-			return "MSK"
-		}
-		return "мск"
-	}
-	_, off := time.Now().In(loc).Zone()
-	return fmt.Sprintf("UTC%+d", off/3600)
+	return dailyTextZoneLabelLang(loc, "ru")
 }
 
 // dailyHumanZone — пояс для инструкции промпта: «московское» / «UTC+6».
@@ -1051,16 +1110,22 @@ func dailyText(date string, events []astro.CompactEvent, loc *time.Location, en 
 // dailyTextWithContext — то же, но берёт лунный день из контекста, если он
 // начался вчера и в событиях сегодняшнего дня своего lunD ещё нет.
 func dailyTextWithContext(date string, events, context []astro.CompactEvent, loc *time.Location, en bool) string {
+	if en {
+		return dailyTextWithContextLang(date, events, context, loc, "en")
+	}
+	return dailyTextWithContextLang(date, events, context, loc, "ru")
+}
+
+// dailyTextWithContextLang — детерминированный текст дня на языке lang.
+// RU/EN сохраняют прежний формат байт-в-байт.
+func dailyTextWithContextLang(date string, events, context []astro.CompactEvent, loc *time.Location, lang string) string {
+	lang = dailyLangOr(lang, "ru")
 	t, err := time.ParseInLocation("2006-01-02", date, loc)
 	if err != nil {
 		return ""
 	}
 	lines := []string{t.Format("2")}
-	if en {
-		lines = append(lines, t.Weekday().String())
-	} else {
-		lines = append(lines, dailyWeekdaysRu[int(t.Weekday())])
-	}
+	lines = append(lines, dailyWeekdayLang(t, lang))
 	lunarDay := dailyLunarDay(events)
 	if lunarDay == 0 {
 		for _, e := range context {
@@ -1070,22 +1135,19 @@ func dailyTextWithContext(date string, events, context []astro.CompactEvent, loc
 		}
 	}
 	if lunarDay > 0 {
-		if en {
-			lines = append(lines, fmt.Sprintf("%d l.d., %s %s", lunarDay, dailyQuarterName(lunarDay, true), dailyMoonGlyph(lunarDay)))
+		unit := dailyLunarUnit(lang)
+		if lang == "ru" || lang == "en" {
+			lines = append(lines, fmt.Sprintf("%d %s, %s %s", lunarDay, unit, dailyQuarterNameLang(lunarDay, lang), dailyMoonGlyph(lunarDay)))
 		} else {
-			lines = append(lines, fmt.Sprintf("%d л.д., %s %s", lunarDay, dailyQuarterName(lunarDay, false), dailyMoonGlyph(lunarDay)))
+			lines = append(lines, fmt.Sprintf("%d %s, %s %s", lunarDay, unit, dailyQuarterNameLang(lunarDay, lang), dailyMoonGlyph(lunarDay)))
 		}
 	}
 	for _, e := range events {
-		if line := dailyEventLine(e, loc, lunarDay, en); line != "" {
+		if line := dailyEventLineLang(e, loc, lunarDay, lang); line != "" {
 			lines = append(lines, line)
 		}
 	}
-	if en {
-		lines = append(lines, "Time ("+dailyTextZoneLabel(loc, true)+")")
-	} else {
-		lines = append(lines, "Время ("+dailyTextZoneLabel(loc, false)+")")
-	}
+	lines = append(lines, dailyTimeWord(lang)+" ("+dailyTextZoneLabelLang(loc, lang)+")")
 	return strings.Join(lines, "\n")
 }
 
@@ -1340,6 +1402,16 @@ func runCalendarOnce() {
 	var lastErr error
 	for _, t := range tf.Tasks {
 		if !t.Enabled || t.Type != "daily_calendar" {
+			continue
+		}
+		if dailyRollingEnabled(t) {
+			// Непрерывный режим: окно 01:00–04:00, приоритеты, добор.
+			if err := processDailyRolling(t, now); err != nil {
+				lastErr = err
+			}
+			processed++
+			st[t.ID] = now.UTC().Format(time.RFC3339)
+			changed = true
 			continue
 		}
 		if os.Getenv(tasksRunnerEnvRun) != "1" {

@@ -244,3 +244,56 @@ func TestDailyPromptsAndLegend(t *testing.T) {
 		t.Errorf("dailyAspectRu: %q %q", dailyAspectRu("30"), dailyAspectRu("999"))
 	}
 }
+
+// TestHandleDailyFileLang — ?lang= для 7 языков: новая карта interpretations,
+// легаси-фолбэк, битый JSON не ломает ответ.
+func TestHandleDailyFileLang(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("html/data", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	df := dailyFile{Days: []dailyDay{{
+		Date:            "2026-12-28",
+		Interpretations: map[string]string{"ru": "привет", "fr": "bonjour"},
+		Texts:           map[string]string{"ru": "текст", "fr": "texte"},
+	}}}
+	raw, err := json.Marshal(df)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dailyDefaultOut, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	handleDailyFile(w, httptest.NewRequest(http.MethodGet, "/api/daily?lang=fr", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("fr: код %d", w.Code)
+	}
+	var out dailyFile
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || len(out.Days) != 1 {
+		t.Fatalf("fr: ответ %s (%v)", w.Body.String(), err)
+	}
+	if out.Days[0].Interpretation != "bonjour" || out.Days[0].Text != "texte" {
+		t.Fatalf("fr: день %+v", out.Days[0])
+	}
+	// en без перевода — fallback ru и дублирование в легаси-поля.
+	w = httptest.NewRecorder()
+	handleDailyFile(w, httptest.NewRequest(http.MethodGet, "/api/daily?lang=en", nil))
+	out = dailyFile{}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || len(out.Days) != 1 {
+		t.Fatalf("en: ответ %s (%v)", w.Body.String(), err)
+	}
+	if out.Days[0].Interpretation != "привет" || out.Days[0].InterpretationEN != "привет" ||
+		out.Days[0].Text != "текст" || out.Days[0].TextEN != "текст" {
+		t.Fatalf("en fallback: %+v", out.Days[0])
+	}
+	// Битый JSON с lang: блок преобразования пропускается, отдаётся как есть.
+	if err := os.WriteFile(dailyDefaultOut, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	handleDailyFile(w, httptest.NewRequest(http.MethodGet, "/api/daily?lang=fr", nil))
+	if w.Code != http.StatusOK || w.Body.String() != "{" {
+		t.Fatalf("битый JSON: %d %q", w.Code, w.Body.String())
+	}
+}

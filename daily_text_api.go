@@ -10,6 +10,7 @@ package main
 // токенов и без ожидания генерации интерпретаций.
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -23,9 +24,10 @@ const (
 )
 
 type dailyTextView struct {
-	Date   string `json:"date"`
-	Text   string `json:"text"`
-	TextEN string `json:"text_en"`
+	Date   string            `json:"date"`
+	Text   string            `json:"text"`
+	TextEN string            `json:"text_en"`
+	Texts  map[string]string `json:"texts,omitempty"`
 }
 
 type dailyTextZone struct {
@@ -34,11 +36,10 @@ type dailyTextZone struct {
 }
 
 type dailyTextResponse struct {
-	OK     bool            `json:"ok"`
-	Days   int             `json:"days"`
-	Start  string          `json:"start,omitempty"`
-	Zones  []dailyTextZone `json:"zones"`
-	Offset []int           `json:"-"`
+	OK    bool            `json:"ok"`
+	Days  int             `json:"days"`
+	Start string          `json:"start,omitempty"`
+	Zones []dailyTextZone `json:"zones"`
 }
 
 // dailyTextZoneLoc — пояс для текста дня: Москва (+3) остаётся
@@ -140,10 +141,15 @@ func buildDailyTexts(start string, days int, now time.Time) ([]dailyTextZone, er
 		for _, date := range z.dates {
 			events := byDay[date]
 			ctx := dailyContextFor(date, shifted, z.loc)
+			texts := make(map[string]string, len(dailyLangs))
+			for _, lang := range dailyLangs {
+				texts[lang] = dailyTextWithContextLang(date, events, ctx, z.loc, lang)
+			}
 			view.Days = append(view.Days, dailyTextView{
 				Date:   date,
-				Text:   dailyTextWithContext(date, events, ctx, z.loc, false),
-				TextEN: dailyTextWithContext(date, events, ctx, z.loc, true),
+				Text:   texts["ru"],
+				TextEN: texts["en"],
+				Texts:  texts,
 			})
 		}
 		out = append(out, view)
@@ -180,6 +186,23 @@ func handleDailyText(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Кэш на 5 минут: текст детерминирован, ключ зависит от дня/часа при
+	// пустом start (окно «сегодня» меняется в полночь поясов).
+	ck := fmt.Sprintf("daily-text|%s|%d|%s", start, days, time.Now().UTC().Format("2006-01-02-15"))
+	if cached, ok := cache.Get(ck); ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.Header().Set("X-Cache", "HIT")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cached)
+		return
+	}
+	// Тяжёлый CGO-расчёт 24 поясов: тот же семафор, что у /api/daily/sign.
+	release, ok := heavy.acquire(w)
+	if !ok {
+		return
+	}
+	defer release()
 	zones, err := buildDailyTexts(start, days, time.Now())
 	if err != nil {
 		writeDailyJSON(w, http.StatusInternalServerError, map[string]any{
@@ -187,10 +210,15 @@ func handleDailyText(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	writeDailyJSON(w, http.StatusOK, dailyTextResponse{
-		OK:    true,
-		Days:  days,
-		Start: start,
-		Zones: zones,
-	})
+	resp := dailyTextResponse{OK: true, Days: days, Start: start, Zones: zones}
+	data, _ := json.Marshal(resp)
+	if len(data) > 0 {
+		cache.Set(ck, data, 5*time.Minute)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+		return
+	}
+	writeDailyJSON(w, http.StatusOK, resp)
 }

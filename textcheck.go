@@ -6,6 +6,7 @@ package main
 // Отбракованный ответ не пишется в daily.json — модель просят переписать.
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
@@ -34,7 +35,7 @@ func dailyTextProblem(s, lang string) string {
 		}
 	}
 	lang = strings.ToLower(strings.TrimSpace(lang))
-	if lang != "ru" && lang != "en" {
+	if lang == "" {
 		return ""
 	}
 	clean := dailyHTMLTagRe.ReplaceAllString(s, " ")
@@ -89,16 +90,59 @@ func dailyTextProblem(s, lang string) string {
 		if cyrWords >= 15 && latWords > 0 && cyrWords > latWords {
 			return "слишком много кириллицы в английском тексте"
 		}
+	default:
+		// fr/de/es/pt-br/it: обязательна латиница, кириллица запрещена
+		// (иначе русский ответ Gemma принимался бы как перевод), плюс
+		// грубая проверка на язык по частым словам.
+		name := dailyLangNames[lang]
+		if name == "" {
+			name = lang
+		}
+		if latLetters == 0 && cyrLetters >= minLetters {
+			return fmt.Sprintf("текст не на языке %s (%s): нет латиницы", name, lang)
+		}
+		if cyrLetters >= 2 {
+			return fmt.Sprintf("кириллица в тексте на языке %s (%s)", name, lang)
+		}
+		if latWords >= 25 {
+			if stops := dailyLangStopWords[lang]; len(stops) > 0 {
+				hits := 0
+				for _, w := range dailyWordRe.FindAllString(clean, -1) {
+					if stops[strings.ToLower(w)] {
+						hits++
+					}
+				}
+				if hits == 0 {
+					return fmt.Sprintf("текст не похож на язык %s (%s)", name, lang)
+				}
+			}
+		}
 	}
 	return ""
 }
 
+var dailyLangStopWords = map[string]map[string]bool{
+	"fr":    {"le": true, "la": true, "les": true, "de": true, "des": true, "du": true, "et": true, "est": true, "un": true, "une": true, "pour": true, "avec": true, "dans": true, "que": true, "qui": true, "sur": true, "au": true, "aux": true, "ce": true, "cette": true, "sera": true, "vous": true},
+	"de":    {"der": true, "die": true, "das": true, "und": true, "ist": true, "nicht": true, "mit": true, "den": true, "dem": true, "des": true, "ein": true, "eine": true, "für": true, "auf": true, "von": true, "zu": true, "im": true, "sich": true, "auch": true, "werden": true, "wird": true},
+	"es":    {"el": true, "la": true, "los": true, "las": true, "de": true, "del": true, "y": true, "es": true, "un": true, "una": true, "para": true, "con": true, "en": true, "que": true, "por": true, "se": true, "su": true, "al": true, "lo": true, "como": true, "será": true, "puede": true},
+	"pt-br": {"o": true, "a": true, "os": true, "as": true, "de": true, "do": true, "da": true, "e": true, "é": true, "um": true, "uma": true, "para": true, "com": true, "em": true, "que": true, "por": true, "se": true, "seu": true, "sua": true, "ao": true, "como": true, "será": true, "pode": true},
+	"it":    {"il": true, "lo": true, "la": true, "i": true, "gli": true, "le": true, "di": true, "del": true, "della": true, "e": true, "è": true, "un": true, "una": true, "per": true, "con": true, "in": true, "che": true, "da": true, "su": true, "al": true, "come": true, "sarà": true, "può": true},
+}
+
 // dailyLangRetryNote — добавка к промпту при повторе после отбраковки.
 func dailyLangRetryNote(lang, reason string) string {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(lang)), "en") {
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	if lang == "ru" || lang == "" {
+		return "\n\nВАЖНО: предыдущий ответ отбракован (" + reason + "). Напиши прогноз заново, только на русском языке обычным текстом, без иероглифов (китайских, японских, корейских), других чужих письменностей и английских фраз."
+	}
+	name := dailyLangNames[lang]
+	if name == "" {
+		name = lang
+	}
+	if strings.HasPrefix(lang, "en") {
 		return "\n\nIMPORTANT: your previous answer was rejected (" + reason + "). Write the forecast again from scratch, plain English text only, with no Chinese/Japanese/Korean characters and no Russian sentences."
 	}
-	return "\n\nВАЖНО: предыдущий ответ отбракован (" + reason + "). Напиши прогноз заново, только на русском языке обычным текстом, без иероглифов (китайских, японских, корейских), других чужих письменностей и английских фраз."
+	return "\n\nIMPORTANT: your previous answer was rejected (" + reason + "). Write the forecast again from scratch ONLY in " + name + " (" + lang + "), plain text in Latin script, with no Russian/Cyrillic and no Chinese/Japanese/Korean characters."
 }
 
 var (
