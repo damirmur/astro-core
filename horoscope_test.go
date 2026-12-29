@@ -538,11 +538,15 @@ func TestHoroscopeWeeklyReadWriteAndAPI(t *testing.T) {
 }
 
 func TestHoroscopeWeekTaskLangsAndPending(t *testing.T) {
-	if got := horoscopeWeekTaskLangs(nil); len(got) != 2 || got[0] != "ru" || got[1] != "en" {
-		t.Fatalf("языки недель по умолчанию: %v", got)
+	gotLangs := horoscopeWeekTaskLangs(nil)
+	if len(gotLangs) != 7 || gotLangs[0] != "ru" || gotLangs[1] != "en" || gotLangs[6] != "it" {
+		t.Fatalf("языки недель по умолчанию: %v", gotLangs)
 	}
 	if got := horoscopeWeekTaskLangs(map[string]any{"horoscope_weekly_languages": []any{"en", "fr", "de"}}); len(got) != 4 || got[0] != "ru" || got[1] != "en" || got[2] != "fr" || got[3] != "de" {
 		t.Fatalf("языки недель из параметра: %v", got)
+	}
+	if got := horoscopeWeekTaskLangs(map[string]any{"horoscope_weekly_languages": []any{"fr", "ru", "fr", "xx", "de"}}); strings.Join(got, ",") != "ru,fr,de" {
+		t.Fatalf("нормализация языков недель: %v", got)
 	}
 	t.Setenv("HOROSCOPE_STORE_DIR", t.TempDir())
 	horoscopeResetCooldowns()
@@ -554,7 +558,7 @@ func TestHoroscopeWeekTaskLangsAndPending(t *testing.T) {
 	if len(units) == 0 || !units[0].weekly || units[0].lang != "ru" || units[0].mode != "ru" {
 		t.Fatalf("первая единица недель: %+v", units[0])
 	}
-	// Готовое RU за 28.12 даёт EN-черновик, но не fr (пока не включён).
+	// Готовое RU за 28.12 даёт черновики на все 6 остальных языков.
 	d := horoscopeSigns[7]
 	long := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 12)
 	short := strings.Repeat("Спокойная неделя. ", 20)
@@ -565,22 +569,16 @@ func TestHoroscopeWeekTaskLangsAndPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	units = horoscopeWeeklyPendingUnits(cfg, now)
-	foundDraft, foundFr := false, false
+	foundDraft := map[string]bool{}
 	for _, u := range units {
 		if u.date == "2026-12-28" && u.sign.Idx == 7 && u.mode == "draft" {
-			if u.lang == "en" {
-				foundDraft = true
-			}
-			if u.lang == "fr" {
-				foundFr = true
-			}
+			foundDraft[u.lang] = true
 		}
 	}
-	if !foundDraft {
-		t.Fatal("нет EN-черновика для готового RU недели")
-	}
-	if foundFr {
-		t.Fatal("fr не должен генерироваться, пока не включён")
+	for _, lang := range []string{"en", "fr", "de", "es", "pt-br", "it"} {
+		if !foundDraft[lang] {
+			t.Fatalf("нет черновика %s для готового RU недели: %v", lang, foundDraft)
+		}
 	}
 }
 
