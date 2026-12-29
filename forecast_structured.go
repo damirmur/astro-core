@@ -95,6 +95,17 @@ func forecastStructuredEnabled() bool {
 	return forecastIsLocalURL(baseURL)
 }
 
+// forecastStructuredEnabledFor — structured-пайплайн (JSON Schema, короткие
+// номера фактов, split) применяется только к локальной Gemma (engine=local).
+// Для RouterAI остаётся legacy-путь без JSON Schema и с длинными id.
+func forecastStructuredEnabledFor(engine string) bool {
+	e, ok := llmEngineOf(engine)
+	if !ok || e != llmEngineLocal {
+		return false
+	}
+	return forecastStructuredEnabled()
+}
+
 func forecastEnvFloat(name string, def float64) float64 {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {

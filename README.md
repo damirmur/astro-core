@@ -40,9 +40,11 @@ go build -o astro-core .
 
 Переменные окружения: `ASTRO_PORT`, `EPHE_PATH`, `GEO_INDEX_PATH`,
 `TIMEZONEDB_API_KEY` (ключ прокси часовых поясов `?tz=1`, не в репозитории),
-`DAILY_LLM_API_KEY`, `NOTIFY_KEY`, `SITE_CLOUD_URL` (по умолчанию
-`http://127.0.0.1:8085`); модели и URL прогноза — только в `bl_site_defaults`
-(`daily.llm.*`, пусто — общие `ai.default.*`), фолбэков в env/коде нет.
+`DAILY_LLM_API_KEY` (ежедневный контур), `LOCAL_LLM_API_KEY` (локальная Gemma),
+`ROUTERAI_API_KEY` (RouterAI-прогнозы; фолбэк `AI_DEFAULT_KEY`), `NOTIFY_KEY`,
+`SITE_CLOUD_URL` (по умолчанию `http://127.0.0.1:8085`); модели и URL — только
+в `bl_site_defaults` (`daily.llm.*` — Gemma для ежедневных и `engine=local`,
+`ai.default.*` — RouterAI для годовых прогнозов по умолчанию), фолбэков в env/коде нет.
 Без `EPHE_PATH` Swiss Ephemeris молча уходит в Moshier — расчёт работает, но
 времена событий «плывут».
 

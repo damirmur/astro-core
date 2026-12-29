@@ -60,6 +60,7 @@ func (v ForecastVariant) Key() string {
 type ForecastPromptOptions struct {
 	Variant       ForecastVariant
 	PersonaPrompt string // инструкция школы (на русском, из bl_astro_personas)
+	Engine        string // routerai (по умолчанию) | local (только явно)
 }
 
 func (o ForecastPromptOptions) extraPrompt() string {

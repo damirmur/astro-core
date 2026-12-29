@@ -483,10 +483,14 @@ func forecastSemanticBand(score int) string {
 }
 
 // forecastCallPersonalUnitLLM — вызов модели для личного юнита.
-func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (PersonalTextUnit, string, error) {
-	models := resolveChatModels()
+func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage, engine string) (PersonalTextUnit, string, error) {
+	engine, _ = llmEngineOf(engine)
+	models := resolveForecastModels(engine)
 	if len(models) == 0 {
-		return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
+		if engine == llmEngineLocal {
+			return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей локальной Gemma: задайте daily.llm.models в bl_site_defaults")
+		}
+		return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей RouterAI: задайте ai.default.model в bl_site_defaults")
 	}
 	var lastErr error
 	for _, model := range models {
@@ -496,7 +500,7 @@ func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []For
 			if err := ctx.Err(); err != nil {
 				return PersonalTextUnit{}, "", err
 			}
-			reply, err := chatCompleteLLMExCtx(ctx, model, q, limit, 0.6)
+			reply, err := chatCompleteLLMEngineCtx(ctx, engine, model, q, limit, 0.6)
 			if err != nil {
 				lastErr = err
 				break
@@ -596,8 +600,9 @@ func forecastRunPersonalUnit(ctx context.Context, f *PersonalForecastFacts, mont
 		legacyPrompt = forecastPersonalMonthPromptEx(f, month, opts)
 		facts = f.Months[strconv.Itoa(month)].Events
 	}
-	if forecastPersonalLLMCallIsStub() || !forecastStructuredEnabled() {
-		return forecastPersonalLLMCall(ctx, legacyPrompt, facts, monthly, usage)
+	engine, _ := llmEngineOf(opts.Engine)
+	if forecastPersonalLLMCallIsStub() || !forecastStructuredEnabledFor(engine) {
+		return forecastPersonalLLMCall(ctx, legacyPrompt, facts, monthly, usage, engine)
 	}
 	var basePrompt string
 	if month == 0 {

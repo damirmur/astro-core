@@ -25,14 +25,46 @@ import (
 // dailySettingsTTL — как часто перечитывать модели из админки.
 const dailySettingsTTL = 5 * time.Minute
 
-// dailyKey — ключ поставщика для ежедневного прогноза (только env, без фолбэков).
+// Движки ИИ. RouterAI — по умолчанию; локальная Gemma (llama-server) — только
+// при явном engine=local.
+const (
+	llmEngineRouterAI = "routerai"
+	llmEngineLocal    = "local"
+)
+
+// llmEngineOf нормализует имя движка; неизвестное значение → false.
+func llmEngineOf(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", llmEngineRouterAI:
+		return llmEngineRouterAI, true
+	case llmEngineLocal:
+		return llmEngineLocal, true
+	default:
+		return "", false
+	}
+}
+
+// dailyKey — ключ ежедневного контура (Gemma/бесплатные вызовы): как раньше,
+// DAILY_LLM_API_KEY, иначе LOCAL_LLM_API_KEY.
 func dailyKey() string {
 	if k := strings.TrimSpace(os.Getenv("DAILY_LLM_API_KEY")); k != "" {
 		return k
 	}
-	// Локальная Gemma: платный ключ DAILY_LLM_API_KEY можно очистить, а ключ
-	// локального llama-server держать отдельно.
 	return strings.TrimSpace(os.Getenv("LOCAL_LLM_API_KEY"))
+}
+
+// localKey — ключ локального llama-server (engine=local в прогнозах).
+func localKey() string {
+	return strings.TrimSpace(os.Getenv("LOCAL_LLM_API_KEY"))
+}
+
+// routeraiKey — ключ RouterAI для прогнозов (по умолчанию). AI_DEFAULT_KEY —
+// фолбэк, если в astro-core задано общее имя ключа чата.
+func routeraiKey() string {
+	if k := strings.TrimSpace(os.Getenv("ROUTERAI_API_KEY")); k != "" {
+		return k
+	}
+	return strings.TrimSpace(os.Getenv("AI_DEFAULT_KEY"))
 }
 
 // siteCloudURL — адрес site-cloud для внутренних эндпоинтов (настройки LLM,
@@ -68,8 +100,10 @@ func llmURL(base, path string) string {
 
 // dailySettings — несекретная часть настроек LLM из админки.
 type dailySettings struct {
-	BaseURL string
-	Models  []string
+	BaseURL       string
+	Models        []string
+	RouterBaseURL string
+	RouterModels  []string
 }
 
 // internalHTTP — общий клиент внутренних вызовов, таймаут обязателен.
@@ -107,19 +141,28 @@ func fetchDailySettings() (dailySettings, error) {
 			BaseURL string   `json:"base_url"`
 			Models  []string `json:"models"`
 		} `json:"daily"`
+		RouterAI struct {
+			BaseURL string   `json:"base_url"`
+			Models  []string `json:"models"`
+		} `json:"routerai"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return dailySettings{}, err
 	}
-	var models []string
-	for _, m := range out.Daily.Models {
-		if m = strings.TrimSpace(m); m != "" {
-			models = append(models, m)
+	clean := func(in []string) []string {
+		var resp []string
+		for _, m := range in {
+			if m = strings.TrimSpace(m); m != "" {
+				resp = append(resp, m)
+			}
 		}
+		return resp
 	}
 	return dailySettings{
-		BaseURL: strings.TrimRight(strings.TrimSpace(out.Daily.BaseURL), "/"),
-		Models:  models,
+		BaseURL:       strings.TrimRight(strings.TrimSpace(out.Daily.BaseURL), "/"),
+		Models:        clean(out.Daily.Models),
+		RouterBaseURL: strings.TrimRight(strings.TrimSpace(out.RouterAI.BaseURL), "/"),
+		RouterModels:  clean(out.RouterAI.Models),
 	}, nil
 }
 
@@ -158,4 +201,17 @@ func resetDailySettingsCache() {
 func dailyLLMConfig() (baseURL string, models []string) {
 	st := dailySettingsCurrent()
 	return st.BaseURL, st.Models
+}
+
+// localLLMConfig — профиль локальной Gemma: daily.llm.* (тот же, что у
+// ежедневного контура). На routerai не фолбэкает.
+func localLLMConfig() (baseURL string, models []string) {
+	return dailyLLMConfig()
+}
+
+// routeraiLLMConfig — профиль RouterAI для прогнозов (по умолчанию):
+// ai.default.base_url / ai.default.model.
+func routeraiLLMConfig() (baseURL string, models []string) {
+	st := dailySettingsCurrent()
+	return st.RouterBaseURL, st.RouterModels
 }
