@@ -133,10 +133,68 @@ func TestHandleDailyFileDelegatesSign(t *testing.T) {
 	}
 }
 
+func TestHandleDailySignFractionalOffset(t *testing.T) {
+	t.Setenv("EPHE_PATH", testEphePath(t))
+	req := httptest.NewRequest(http.MethodGet, "/api/daily/sign?sign=7&date=2026-12-20&offset=5.5&days=1", nil)
+	w := httptest.NewRecorder()
+	handleDailySign(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("код %d: %s", w.Code, w.Body.String())
+	}
+	var out dailySignResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("JSON: %v", err)
+	}
+	if out.TZ != "UTC+05:30" {
+		t.Fatalf("TZ=%q, ожидался UTC+05:30", out.TZ)
+	}
+	if len(out.Data) != 1 || out.Data[0].UTCOffset != 5.5 {
+		t.Fatalf("день: %+v", out.Data)
+	}
+	for _, off := range []string{"-12", "-12.5", "14", "14.5"} {
+		u := "/api/daily/sign?sign=7&date=2026-12-20&offset=" + off + "&days=1"
+		req := httptest.NewRequest(http.MethodGet, u, nil)
+		w := httptest.NewRecorder()
+		handleDailySign(w, req)
+		want := http.StatusOK
+		if off == "-12.5" || off == "14.5" {
+			want = http.StatusBadRequest
+		}
+		if w.Code != want {
+			t.Errorf("%s: код %d, ожидался %d", u, w.Code, want)
+		}
+	}
+	// Публичный путь /api/daily?sign=… понимает дробный offset так же.
+	rec := httptest.NewRecorder()
+	handleDailyFile(rec, httptest.NewRequest(http.MethodGet, "/api/daily?sign=7&date=2026-12-20&offset=5.5", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"tz":"UTC+05:30"`) {
+		t.Fatalf("public path: код %d: %s", rec.Code, rec.Body.String())
+	}
+	// Повторный запрос берётся из кэша даже при занятом heavy-слоте.
+	req = httptest.NewRequest(http.MethodGet, "/api/daily/sign?sign=7&date=2026-12-20&offset=5.5&days=1", nil)
+	var releases []func()
+	for {
+		r, ok := heavy.tryAcquire()
+		if !ok {
+			break
+		}
+		releases = append(releases, r)
+	}
+	w = httptest.NewRecorder()
+	handleDailySign(w, req)
+	for _, r := range releases {
+		r()
+	}
+	if w.Code != http.StatusOK {
+		t.Fatalf("кэш при занятом heavy: код %d", w.Code)
+	}
+}
+
 func TestHandleDailySignValidation(t *testing.T) {
 	cases := []string{
 		"/api/daily/sign?sign=99",
 		"/api/daily/sign?sign=7&offset=99",
+		"/api/daily/sign?sign=7&offset=nan",
 		"/api/daily/sign?sign=7&date=2026-13-40",
 		"/api/daily/sign?sign=7&days=0",
 		"/api/daily/sign?sign=7&days=8",
@@ -231,7 +289,7 @@ func TestHandleDailySignHeavyBusy(t *testing.T) {
 			r()
 		}
 	}()
-	req := httptest.NewRequest(http.MethodGet, "/api/daily/sign?sign=7&date=2026-12-20&offset=5", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/daily/sign?sign=7&date=2026-12-26&offset=4", nil)
 	w := httptest.NewRecorder()
 	handleDailySign(w, req)
 	if w.Code != http.StatusServiceUnavailable {
