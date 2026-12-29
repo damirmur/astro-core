@@ -88,7 +88,7 @@ func TestForecastSchemas(t *testing.T) {
 	if yhs["minItems"].(int) != 3 || yhs["maxItems"].(int) != 6 {
 		t.Fatalf("лимиты highlights года: %+v", yhs)
 	}
-	sp := forecastSchemaSpheres()
+	sp := forecastSchemaSpheres(true)
 	spp := sp["properties"].(map[string]any)["spheres"].(map[string]any)
 	spProps := spp["properties"].(map[string]any)
 	for _, k := range forecastSphereKeys {
@@ -98,6 +98,13 @@ func TestForecastSchemas(t *testing.T) {
 	}
 	if spp["additionalProperties"] != false {
 		t.Fatal("схема сфер должна запрещать лишние поля")
+	}
+	if _, ok := sp["properties"].(map[string]any)["advice"]; !ok {
+		t.Fatal("схема года должна требовать advice")
+	}
+	spMonth := forecastSchemaSpheres(false)
+	if _, ok := spMonth["properties"].(map[string]any)["advice"]; ok {
+		t.Fatal("у месячной части spheres не должно быть advice")
 	}
 	sem := forecastSchemaSemantic()
 	semProps := sem["properties"].(map[string]any)
@@ -167,8 +174,12 @@ func TestForecastStructuredRetryWithValidatorError(t *testing.T) {
 	withStructuredConfig(t)
 	facts := testFacts()
 	var prompts []string
+	spheresJSON := `{"spheres":{"career":"` + validSphereText("Карьера") + `"},"advice":"Совет на год."}`
 	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
 		prompts = append(prompts, prompt)
+		if strings.Contains(prompt, "часть 2: сферы") {
+			return llmReply{Text: spheresJSON, FinishReason: "stop"}, nil
+		}
 		if len(prompts) == 1 {
 			// битый fact + дата в summary -> должен быть ретрай с текстом ошибки
 			return llmReply{Text: `{"summary":"Главная тема месяца — рост в 2027 году и спокойные решения.","highlights":[{"date":"2027-01-03","fact":"99","text":"Период важных договорённостей и перемен."}]}`, FinishReason: "stop"}, nil
@@ -183,8 +194,8 @@ func TestForecastStructuredRetryWithValidatorError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("structured вызов не прошёл после ретрая: %v", err)
 	}
-	if len(prompts) != 2 {
-		t.Fatalf("ожидали 2 попытки, было %d", len(prompts))
+	if len(prompts) != 3 {
+		t.Fatalf("ожидали 3 вызова (main с ретраем + spheres), было %d", len(prompts))
 	}
 	if !strings.Contains(prompts[1], "Ошибки предыдущего ответа") || !strings.Contains(prompts[1], "1..3") || !strings.Contains(prompts[1], "summary") {
 		t.Fatalf("в ретрай-промпт не попал конкретный текст ошибки: %.500s", prompts[1])
@@ -259,13 +270,20 @@ func TestForecastPersonalStructuredMonthSplit(t *testing.T) {
 	var calls int
 	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
 		calls++
-		if calls == 1 {
+		switch calls {
+		case 1:
 			return llmReply{Text: `{"summary":"Главная тема месяца — внутренняя опора и бережные перемены в делах.","highlights":[{"date":"2027-01-03","fact":"1","text":"Период важных договорённостей и перемен."},{"date":"2027-01-15","fact":"2","text":"Спокойное время для выводов и честных разговоров."}]}`, FinishReason: "stop"}, nil
+		case 2:
+			if !strings.Contains(prompt, "часть 2: сферы") || strings.Contains(prompt, "часть 2: сферы и совет") {
+				t.Fatalf("второй вызов не месячные spheres без advice: %.300s", prompt)
+			}
+			return llmReply{Text: `{"spheres":{"career":"` + validSphereText("Карьера") + `"}}`, FinishReason: "stop"}, nil
+		default:
+			if !strings.Contains(prompt, "верни ТОЛЬКО JSON-объект с полями resonance_note и semantic") {
+				t.Fatalf("третий вызов не semantic-only: %.300s", prompt)
+			}
+			return llmReply{Text: `{"resonance_note":"Внешние транзиты поддерживают внутренние тенденции месяца.","semantic":{"score":72,"support":["карьера"],"conflict":["дом"],"note":"Публичный прогноз знака поддерживает тему роста."}}`, FinishReason: "stop"}, nil
 		}
-		if !strings.Contains(prompt, "верни ТОЛЬКО JSON-объект с полями resonance_note и semantic") {
-			t.Fatalf("второй вызов не semantic-only: %.300s", prompt)
-		}
-		return llmReply{Text: `{"resonance_note":"Внешние транзиты поддерживают внутренние тенденции месяца.","semantic":{"score":72,"support":["карьера"],"conflict":["дом"],"note":"Публичный прогноз знака поддерживает тему роста."}}`, FinishReason: "stop"}, nil
 	}
 	usage := &forecastUsage{}
 	req := forecastStructuredRequest{
@@ -275,14 +293,14 @@ func TestForecastPersonalStructuredMonthSplit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("личный structured вызов: %v", err)
 	}
-	if calls != 2 {
-		t.Fatalf("ожидали 2 вызова (main + semantic), было %d", calls)
+	if calls != 3 {
+		t.Fatalf("ожидали 3 вызова (main + spheres + semantic), было %d", calls)
 	}
 	if u.ResonanceNote == "" || u.Semantic == nil || u.Semantic.Score != 72 || u.Semantic.Band != "support" {
 		t.Fatalf("semantic не разобран: %+v", u)
 	}
-	if u.Spheres != nil || u.Advice != "" {
-		t.Fatal("у месячного личного юнита не должно быть spheres/advice")
+	if len(u.Spheres) == 0 || u.Advice != "" {
+		t.Fatalf("у личного месяца должны быть сферы и не должно быть advice: %+v", u)
 	}
 }
 
@@ -424,10 +442,13 @@ func TestForecastEnvFloatRejectsNaN(t *testing.T) {
 func TestForecastStructuredFinishLengthStopsAtMax(t *testing.T) {
 	withStructuredConfig(t)
 	var calls int
-	var lastPrompt string
+	var prompts []string
 	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
 		calls++
-		lastPrompt = prompt
+		prompts = append(prompts, prompt)
+		if strings.Contains(prompt, "часть 2: сферы") {
+			return llmReply{Text: `{"spheres":{"career":"` + validSphereText("Карьера") + `"}}`, FinishReason: "stop"}, nil
+		}
 		if calls < 3 {
 			return llmReply{Text: "{}", FinishReason: "length"}, nil
 		}
@@ -437,8 +458,8 @@ func TestForecastStructuredFinishLengthStopsAtMax(t *testing.T) {
 	if _, _, err := forecastCallUnitStructured(context.Background(), req, &forecastUsage{}); err != nil {
 		t.Fatalf("корректирующий повтор после обрезки не сработал: %v", err)
 	}
-	if calls != 3 || !strings.Contains(lastPrompt, "Предыдущий ответ обрезан") {
-		t.Fatalf("вызовов=%d, последний промпт без просьбы сократить: %.200s", calls, lastPrompt)
+	if calls != 4 || len(prompts) < 3 || !strings.Contains(prompts[2], "Предыдущий ответ обрезан") {
+		t.Fatalf("вызовов=%d, третий промпт без просьбы сократить: %v", calls, prompts)
 	}
 	// Если модель упорно обрезается — после одного корректирующего повтора ошибка.
 	withStructuredConfig(t)
@@ -465,6 +486,9 @@ func TestForecastStructuredModelFallback(t *testing.T) {
 		if model == "m1" {
 			return llmReply{}, errors.New("HTTP 503")
 		}
+		if strings.Contains(prompt, "часть 2: сферы") {
+			return llmReply{Text: `{"spheres":{"career":"` + validSphereText("Карьера") + `"}}`, FinishReason: "stop"}, nil
+		}
 		return llmReply{Text: `{"summary":"Главная тема месяца — спокойный рост и бережные перемены в делах.","highlights":[{"date":"2027-01-03","fact":"1","text":"Период важных договорённостей и перемен."},{"date":"2027-01-15","fact":"2","text":"Спокойное время для выводов и честных разговоров."}]}`, FinishReason: "stop"}, nil
 	}
 	req := forecastStructuredRequest{Prompt: "prompt", Facts: testFacts(), Monthly: true, Style: "astro"}
@@ -472,8 +496,8 @@ func TestForecastStructuredModelFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fallback не сработал: %v", err)
 	}
-	if model != "m2" || calls != 5 {
-		t.Fatalf("модель=%s вызовов=%d, ожидали m2 и 5 попыток (4 ошибки m1 + успех m2)", model, calls)
+	if model != "m2" || calls != 6 {
+		t.Fatalf("модель=%s вызовов=%d, ожидали m2 и 6 вызовов (4 ошибки m1 + main и spheres m2)", model, calls)
 	}
 	if len(u.Highlights) != 2 {
 		t.Fatalf("highlights: %+v", u.Highlights)
@@ -483,6 +507,9 @@ func TestForecastStructuredModelFallback(t *testing.T) {
 func TestForecastStructuredNoFactsEmptyHighlights(t *testing.T) {
 	withStructuredConfig(t)
 	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
+		if strings.Contains(prompt, "часть 2: сферы") {
+			return llmReply{Text: `{"spheres":{"love":"` + validSphereText("Отношения") + `"}}`, FinishReason: "stop"}, nil
+		}
 		return llmReply{Text: `{"summary":"Главная тема месяца — спокойный рост и бережные перемены в делах.","highlights":[]}`, FinishReason: "stop"}, nil
 	}
 	req := forecastStructuredRequest{Prompt: "prompt", Facts: nil, Monthly: true, Style: "astro"}
