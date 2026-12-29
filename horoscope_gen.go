@@ -768,8 +768,16 @@ func processHoroscopeRolling(t fileTask, now time.Time) error {
 	if len(units) == 0 {
 		return nil
 	}
-	var lastErr error
+	var lastErr error      // сбои Gemma — повод считать таймер упавшим
+	var lastDraftErr error // последний сбой Google-черновика
+	draftOK, draftFail := 0, 0
 	notified := false
+	// result — итог цикла: ошибка Gemma важнее; единичный сбой Google-черновика
+	// (после ретраев) не валит таймер, пока остальные черновики в этом тике
+	// переводятся. Но если Google недоступен для всех — это ошибка.
+	result := func() error {
+		return horoscopeRollingResult(lastErr, lastDraftErr, draftOK, draftFail)
+	}
 	reportLLMErr := func(err error) {
 		lastErr = err
 		if !notified {
@@ -780,7 +788,7 @@ func processHoroscopeRolling(t fileTask, now time.Time) error {
 
 	for _, u := range units {
 		if !dailyRollingWorkAllowed(dailyCfg, now) {
-			return lastErr
+			return result()
 		}
 		if u.mode != "draft" {
 			release, err := dailyLLMAcquire("daily")
@@ -808,7 +816,7 @@ func processHoroscopeRolling(t fileTask, now time.Time) error {
 			if gerr != nil {
 				if gerr == errHoroscopeBusy {
 					// Расчётчик занят живым запросом — просто ждём следующий тик.
-					return lastErr
+					return result()
 				}
 				log.Printf("Гороскопы: %s %s %s (%s): %v", u.date, u.sign.Slug, u.lang, u.mode, gerr)
 				if perr := dailyGemmaProbe(); perr != nil {
@@ -827,10 +835,26 @@ func processHoroscopeRolling(t fileTask, now time.Time) error {
 		if err := horoscopeProcessDraft(u.date, u.sign, u.lang); err != nil {
 			log.Printf("Гороскопы: черновик %s %s %s: %v", u.date, u.sign.Slug, u.lang, err)
 			horoscopeMarkFail(u.date, u.sign.Idx, u.lang)
-			lastErr = err
+			lastDraftErr = err
+			draftFail++
+			continue
 		}
+		draftOK++
 	}
-	return lastErr
+	return result()
+}
+
+// horoscopeRollingResult — итог цикла processHoroscopeRolling: ошибка Gemma
+// важнее; одиночный сбой Google-черновика не валит таймер, пока другие
+// черновики в этом же тике перевелись; если не перевёлся ни один — ошибка.
+func horoscopeRollingResult(lastErr, lastDraftErr error, draftOK, draftFail int) error {
+	if lastErr != nil {
+		return lastErr
+	}
+	if draftFail > 0 && draftOK == 0 {
+		return lastDraftErr
+	}
+	return nil
 }
 
 // horoscopeDailyResponse — ответ внутреннего API для site-cloud.

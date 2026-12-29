@@ -153,6 +153,76 @@ func TestDailyGoogleTranslateMock(t *testing.T) {
 	}
 }
 
+func TestDailyGoogleTranslateRetry(t *testing.T) {
+	oldEndpoint, oldAttempts, oldDelay := dailyGoogleEndpoint, dailyGoogleAttempts, dailyGoogleRetryDelay
+	t.Cleanup(func() {
+		dailyGoogleEndpoint, dailyGoogleAttempts, dailyGoogleRetryDelay = oldEndpoint, oldAttempts, oldDelay
+	})
+	dailyGoogleRetryDelay = 0
+
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		switch calls {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			w.Write([]byte(`[""]`))
+		default:
+			w.Write([]byte(`["Перевод"]`))
+		}
+	}))
+	defer srv.Close()
+	dailyGoogleEndpoint = srv.URL + "?client=dict-chrome-ex"
+
+	got, err := dailyGoogleTranslate("Исходник", "fr")
+	if err != nil || got != "Перевод" || calls != 3 {
+		t.Fatalf("ретраи: got=%q err=%v calls=%d", got, err, calls)
+	}
+
+	// Пустой перевод на всех попытках — понятная ошибка с телом ответа.
+	calls = 0
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Write([]byte(`[null]`))
+	}))
+	defer empty.Close()
+	dailyGoogleEndpoint = empty.URL + "?client=dict-chrome-ex"
+	_, err = dailyGoogleTranslate("Исходник", "fr")
+	if err == nil || !strings.Contains(err.Error(), "пустой перевод") || calls != dailyGoogleAttempts {
+		t.Fatalf("постоянный пустой ответ: err=%v calls=%d", err, calls)
+	}
+
+	// Битый JSON ретраится.
+	calls = 0
+	badJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Write([]byte(`<html>bad gateway</html>`))
+			return
+		}
+		w.Write([]byte(`["Перевод"]`))
+	}))
+	defer badJSON.Close()
+	dailyGoogleEndpoint = badJSON.URL + "?client=dict-chrome-ex"
+	if got, err := dailyGoogleTranslate("Исходник", "de"); err != nil || got != "Перевод" || calls != 2 {
+		t.Fatalf("битый JSON: got=%q err=%v calls=%d", got, err, calls)
+	}
+
+	// 400 (не 429) — постоянная ошибка, без ретраев.
+	calls = 0
+	badReq := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer badReq.Close()
+	dailyGoogleEndpoint = badReq.URL + "?client=dict-chrome-ex"
+	_, err = dailyGoogleTranslate("Исходник", "it")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 400") || calls != 1 {
+		t.Fatalf("HTTP 400: err=%v calls=%d", err, calls)
+	}
+}
+
 func TestDailyPolishPrompt(t *testing.T) {
 	p := dailyPolishPrompt("Русский исходник.", "English draft.", "fr")
 	for _, want := range []string{"French", "Русский исходник.", "English draft.", "Return only the polished French text"} {
