@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,6 +49,12 @@ func forecastMonthPrompt(facts *ForecastFacts, sf *ForecastSignFacts, month int)
 }
 
 func forecastYearPromptEx(facts *ForecastFacts, sf *ForecastSignFacts, opts ForecastPromptOptions) string {
+	return forecastYearPromptBaseEx(facts, sf, opts, false)
+}
+
+// forecastYearPromptBaseEx — базовый промпт года; shortIDs=true заменяет id
+// событий на короткие номера n=1..N (structured-режим локальной Gemma).
+func forecastYearPromptBaseEx(facts *ForecastFacts, sf *ForecastSignFacts, opts ForecastPromptOptions, shortIDs bool) string {
 	tmpl := forecastReadPrompt("prompts/forecast_year.txt", forecastDefaultYearPrompt)
 	period := fmt.Sprintf("%d год", facts.Year)
 	subject := forecastSubjectGeneral
@@ -66,11 +73,15 @@ func forecastYearPromptEx(facts *ForecastFacts, sf *ForecastSignFacts, opts Fore
 		jones = &j
 		subject = forecastSignSubject(sf)
 	}
-	data := forecastPromptData(unit, forecastPromptKeyConfigs(configs), forecastPromptKeyNamedAspects(facts.General.NamedAspects), facts.Sky.Retrogrades, jones)
+	data := forecastPromptDataEx(unit, forecastPromptKeyConfigs(configs), forecastPromptKeyNamedAspects(facts.General.NamedAspects), facts.Sky.Retrogrades, jones, shortIDs)
 	return forecastFillPrompt(tmpl, period, subject, data) + opts.extraPrompt()
 }
 
 func forecastMonthPromptEx(facts *ForecastFacts, sf *ForecastSignFacts, month int, opts ForecastPromptOptions) string {
+	return forecastMonthPromptBaseEx(facts, sf, month, opts, false)
+}
+
+func forecastMonthPromptBaseEx(facts *ForecastFacts, sf *ForecastSignFacts, month int, opts ForecastPromptOptions, shortIDs bool) string {
 	tmpl := forecastReadPrompt("prompts/forecast_month.txt", forecastDefaultMonthPrompt)
 	key := strconv.Itoa(month)
 	period := fmt.Sprintf("%s %d", forecastMonthNames[month-1], facts.Year)
@@ -89,7 +100,7 @@ func forecastMonthPromptEx(facts *ForecastFacts, sf *ForecastSignFacts, month in
 	monthEnd := monthStart.AddDate(0, 1, 0)
 	configs = forecastClipConfigsToWindow(configs, monthStart, monthEnd)
 	named := forecastClipNamedAspectsToWindow(facts.Months[key].NamedAspects, monthStart, monthEnd)
-	data := forecastPromptData(unit, configs, named, nil, nil)
+	data := forecastPromptDataEx(unit, configs, named, nil, nil, shortIDs)
 	return forecastFillPrompt(tmpl, period, subject, data) + opts.extraPrompt()
 }
 
@@ -110,6 +121,39 @@ func forecastRunUnit(ctx context.Context, prompt string, facts []ForecastFact, m
 		unit.Spheres = forecastCleanSpheres(unit.Spheres)
 	}
 	return unit, model, nil
+}
+
+// forecastRunUnitJob — выбор пути: тестовый/явный хук forecastLLMCall,
+// structured-режим для локальной Gemma или прежний legacy-вызов (routerai).
+func forecastRunUnitJob(ctx context.Context, j forecastGenJob, usage *forecastUsage) (ForecastTextUnit, string, error) {
+	if forecastLLMCallIsStub() {
+		return forecastRunUnit(ctx, j.prompt, j.facts, j.monthly, usage)
+	}
+	if forecastStructuredEnabled() && j.basePrompt != "" {
+		req := forecastStructuredRequest{
+			Prompt: j.basePrompt, Facts: j.facts, Monthly: j.monthly,
+			Style: j.style,
+		}
+		unit, model, err := forecastCallUnitStructured(ctx, req, usage)
+		if err != nil {
+			return unit, model, err
+		}
+		unit.Summary = strings.TrimSpace(unit.Summary)
+		unit.Advice = strings.TrimSpace(unit.Advice)
+		unit.Highlights = forecastNormalizeHighlights(unit.Highlights, j.facts)
+		if j.monthly {
+			unit.Spheres = nil
+			unit.Advice = ""
+		} else {
+			unit.Spheres = forecastCleanSpheres(unit.Spheres)
+		}
+		return unit, model, nil
+	}
+	return forecastRunUnit(ctx, j.prompt, j.facts, j.monthly, usage)
+}
+
+func forecastLLMCallIsStub() bool {
+	return reflect.ValueOf(forecastLLMCall).Pointer() != reflect.ValueOf(forecastCallUnitLLM).Pointer()
 }
 
 func forecastUnitComplete(u ForecastTextUnit) bool {
@@ -137,11 +181,16 @@ func forecastSignsAll(year int) (map[string]*ForecastSignFacts, error) {
 // forecastGenerateTexts — догенерирует отсутствующие тексты года (ru, затем en).
 // Возвращает число сгенерированных/переведённых юнитов.
 type forecastGenJob struct {
-	label   string
-	prompt  string
-	facts   []ForecastFact
-	monthly bool
-	apply   func(unit ForecastTextUnit, model string) error
+	label      string
+	prompt     string
+	basePrompt string // structured-промпт с короткими номерами n (если включён)
+	facts      []ForecastFact
+	monthly    bool
+	kind       string
+	year       int
+	month      int
+	style      string
+	apply      func(unit ForecastTextUnit, model string) error
 }
 
 // runGenJobs — параллельная генерация RU-юнитов (лимит forecastGenConcurrency).
@@ -164,7 +213,7 @@ func runGenJobs(ctx context.Context, jobs []forecastGenJob, usage *forecastUsage
 				return
 			}
 			defer func() { <-sem }()
-			unit, model, err := forecastRunUnit(ctx, j.prompt, j.facts, j.monthly, usage)
+			unit, model, err := forecastRunUnitJob(ctx, j, usage)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -274,6 +323,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 	}
 	changed := 0
 	progress := forecastProgressFromContext(ctx)
+	structured := !forecastLLMCallIsStub() && forecastStructuredEnabled()
 
 	// --- Русские тексты ---
 	ru := forecastLoadTextsVariant(year, "ru", variant)
@@ -281,6 +331,8 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 	if forceForecastTexts || !forecastUnitComplete(ru.General.Year) {
 		ruJobs = append(ruJobs, forecastGenJob{
 			label: fmt.Sprintf("общий год %d %s", year, variant.Key()), prompt: forecastYearPromptEx(facts, nil, opts),
+			basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastYearPromptBaseEx(facts, nil, opts, true) }),
+			kind:       "general_year", year: year, style: variant.Style,
 			facts: facts.General.Events, apply: func(u ForecastTextUnit, model string) error {
 				ru.General.Year = u
 				ru.Model = model
@@ -295,6 +347,8 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 		}
 		ruJobs = append(ruJobs, forecastGenJob{
 			label: fmt.Sprintf("общий месяц %d.%d %s", year, m, variant.Key()), prompt: forecastMonthPromptEx(facts, nil, m, opts),
+			basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastMonthPromptBaseEx(facts, nil, m, opts, true) }),
+			kind:       "general_month", year: year, month: m, style: variant.Style,
 			facts: facts.Months[key].Events, monthly: true, apply: func(u ForecastTextUnit, model string) error {
 				if ru.General.Months == nil {
 					ru.General.Months = map[string]ForecastTextUnit{}
@@ -315,6 +369,8 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 		if forceForecastTexts || !forecastUnitComplete(block.Year) {
 			ruJobs = append(ruJobs, forecastGenJob{
 				label: fmt.Sprintf("знак %d год %d %s", s, year, variant.Key()), prompt: forecastYearPromptEx(facts, sf, opts),
+				basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastYearPromptBaseEx(facts, sf, opts, true) }),
+				kind:       "sign_year", year: year, style: variant.Style,
 				facts: sf.Year.Events, apply: func(u ForecastTextUnit, model string) error {
 					b := ru.Signs[skey]
 					if b.Months == nil {
@@ -334,6 +390,8 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 			}
 			ruJobs = append(ruJobs, forecastGenJob{
 				label: fmt.Sprintf("знак %d месяц %d.%d %s", s, year, m, variant.Key()), prompt: forecastMonthPromptEx(facts, sf, m, opts),
+				basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastMonthPromptBaseEx(facts, sf, m, opts, true) }),
+				kind:       "sign_month", year: year, month: m, style: variant.Style,
 				facts: sf.Months[mkey].Events, monthly: true, apply: func(u ForecastTextUnit, model string) error {
 					b := ru.Signs[skey]
 					if b.Months == nil {

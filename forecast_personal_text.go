@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,13 +115,21 @@ func forecastHouseThemeRu(h int) string {
 }
 
 func forecastPersonalPromptEvents(events []ForecastFact) []map[string]any {
+	return forecastPersonalPromptEventsEx(events, false)
+}
+
+func forecastPersonalPromptEventsEx(events []ForecastFact, short bool) []map[string]any {
 	out := make([]map[string]any, 0, len(events))
-	for _, f := range events {
+	for i, f := range events {
 		pe := forecastFactToPrompt(f)
 		m := map[string]any{
-			"id":   pe.ID,
 			"date": pe.Date,
 			"type": pe.Type,
+		}
+		if short {
+			m["n"] = i + 1
+		} else {
+			m["id"] = pe.ID
 		}
 		if pe.Planet != "" {
 			m["planet"] = pe.Planet
@@ -315,11 +324,15 @@ func forecastPersonalMonthPrompt(f *PersonalForecastFacts, m int) string {
 }
 
 func forecastPersonalYearPromptEx(f *PersonalForecastFacts, opts ForecastPromptOptions) string {
+	return forecastPersonalYearPromptBaseEx(f, opts, false)
+}
+
+func forecastPersonalYearPromptBaseEx(f *PersonalForecastFacts, opts ForecastPromptOptions, shortIDs bool) string {
 	tmpl := forecastReadPrompt("prompts/forecast_personal_year.txt", forecastDefaultPersonalYearPrompt)
 	payload := map[string]any{
 		"year":          f.Year,
 		"natal":         forecastPersonalNatalPrompt(f),
-		"events":        forecastPersonalPromptEvents(f.Annual.Events),
+		"events":        forecastPersonalPromptEventsEx(f.Annual.Events, shortIDs),
 		"resonance":     forecastResonancePrompt(f.Annual.Resonance),
 		"sign_forecast": forecastSignForecastPrompt(f, 0),
 	}
@@ -328,6 +341,10 @@ func forecastPersonalYearPromptEx(f *PersonalForecastFacts, opts ForecastPromptO
 }
 
 func forecastPersonalMonthPromptEx(f *PersonalForecastFacts, m int, opts ForecastPromptOptions) string {
+	return forecastPersonalMonthPromptBaseEx(f, m, opts, false)
+}
+
+func forecastPersonalMonthPromptBaseEx(f *PersonalForecastFacts, m int, opts ForecastPromptOptions, shortIDs bool) string {
 	tmpl := forecastReadPrompt("prompts/forecast_personal_month.txt", forecastDefaultPersonalMonthPrompt)
 	key := strconv.Itoa(m)
 	mu := f.Months[key]
@@ -335,7 +352,7 @@ func forecastPersonalMonthPromptEx(f *PersonalForecastFacts, m int, opts Forecas
 		"year":             f.Year,
 		"month":            m,
 		"natal":            forecastPersonalNatalPrompt(f),
-		"events":           forecastPersonalPromptEvents(mu.Events),
+		"events":           forecastPersonalPromptEventsEx(mu.Events, shortIDs),
 		"resonance":        forecastResonancePrompt(mu.Resonance),
 		"transit_patterns": forecastPersonalPromptConfigs(mu.TransitPatterns),
 		"sign_forecast":    forecastSignForecastPrompt(f, m),
@@ -563,6 +580,39 @@ var (
 	forecastPersonalTrFn    = forecastTranslatePersonalUnit
 )
 
+func forecastPersonalLLMCallIsStub() bool {
+	return reflect.ValueOf(forecastPersonalLLMCall).Pointer() != reflect.ValueOf(forecastCallPersonalUnitLLM).Pointer()
+}
+
+// forecastRunPersonalUnit — structured-пайплайн для локальной Gemma, прежний
+// одиночный вызов — для тестовой подмены и внешних API (routerai).
+func forecastRunPersonalUnit(ctx context.Context, f *PersonalForecastFacts, month int, opts ForecastPromptOptions, usage *forecastUsage) (PersonalTextUnit, string, error) {
+	monthly := month != 0
+	var legacyPrompt string
+	var facts []ForecastFact
+	if month == 0 {
+		legacyPrompt = forecastPersonalYearPromptEx(f, opts)
+		facts = f.Annual.Events
+	} else {
+		legacyPrompt = forecastPersonalMonthPromptEx(f, month, opts)
+		facts = f.Months[strconv.Itoa(month)].Events
+	}
+	if forecastPersonalLLMCallIsStub() || !forecastStructuredEnabled() {
+		return forecastPersonalLLMCall(ctx, legacyPrompt, facts, monthly, usage)
+	}
+	var basePrompt string
+	if month == 0 {
+		basePrompt = forecastPersonalYearPromptBaseEx(f, opts, true)
+	} else {
+		basePrompt = forecastPersonalMonthPromptBaseEx(f, month, opts, true)
+	}
+	req := forecastStructuredRequest{
+		Prompt: basePrompt, Facts: facts, Monthly: monthly,
+		Style: opts.Variant.Style, Personal: true,
+	}
+	return forecastCallPersonalUnitStructured(ctx, req, usage)
+}
+
 // forecastGeneratePersonalTexts — генерирует личные тексты года (дефолтный вариант).
 func forecastGeneratePersonalTexts(ctx context.Context, f *PersonalForecastFacts, lang string) (*PersonalTextFile, error) {
 	t, _, err := forecastGeneratePersonalTextsEx(ctx, f, lang, ForecastPromptOptions{Variant: ForecastVariant{Style: "astro", School: "free"}})
@@ -611,15 +661,7 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 				if stop {
 					continue
 				}
-				var u PersonalTextUnit
-				var model string
-				var err error
-				if j.month == 0 {
-					u, model, err = forecastPersonalLLMCall(ctx, forecastPersonalYearPromptEx(f, opts), f.Annual.Events, false, usage)
-				} else {
-					key := strconv.Itoa(j.month)
-					u, _, err = forecastPersonalLLMCall(ctx, forecastPersonalMonthPromptEx(f, j.month, opts), f.Months[key].Events, true, usage)
-				}
+				u, model, err := forecastRunPersonalUnit(ctx, f, j.month, opts, usage)
 				mu.Lock()
 				if err != nil {
 					if firstErr == nil {
