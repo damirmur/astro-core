@@ -70,7 +70,7 @@ func TestForecastShortIDsPersonalPrompt(t *testing.T) {
 }
 
 func TestForecastSchemas(t *testing.T) {
-	s := forecastSchemaMain(true, 5)
+	s := forecastSchemaMain(true, false, 5)
 	props := s["properties"].(map[string]any)
 	hs := props["highlights"].(map[string]any)
 	if hs["minItems"].(int) != 2 || hs["maxItems"].(int) != 4 {
@@ -82,7 +82,7 @@ func TestForecastSchemas(t *testing.T) {
 	if len(enum) != 5 || enum[0] != "1" || enum[4] != "5" {
 		t.Fatalf("enum фактов: %v", enum)
 	}
-	years := forecastSchemaMain(false, 3)
+	years := forecastSchemaMain(false, false, 3)
 	yprops := years["properties"].(map[string]any)
 	yhs := yprops["highlights"].(map[string]any)
 	if yhs["minItems"].(int) != 3 || yhs["maxItems"].(int) != 6 {
@@ -92,19 +92,65 @@ func TestForecastSchemas(t *testing.T) {
 	spp := sp["properties"].(map[string]any)["spheres"].(map[string]any)
 	spProps := spp["properties"].(map[string]any)
 	for _, k := range forecastSphereKeys {
-		if _, ok := spProps[k]; !ok {
+		v, ok := spProps[k].(map[string]any)
+		if !ok {
 			t.Fatalf("в схеме сфер нет %s", k)
 		}
+		if v["maxLength"] != forecastSphereMaxLen {
+			t.Fatalf("у сферы %s нет maxLength=%d: %+v", k, forecastSphereMaxLen, v)
+		}
+	}
+	reqSph, _ := spp["required"].([]string)
+	if len(reqSph) != len(forecastSphereKeys) {
+		t.Fatalf("в схеме сфер required должен перечислять все сферы: %v", spp["required"])
+	}
+	// summary ограничен maxLength по типу юнита, текст highlight — 250
+	if got := props["summary"].(map[string]any)["maxLength"]; got != 500 {
+		t.Fatalf("maxLength summary месяца = %v, ждём 500", got)
+	}
+	if got := item["properties"].(map[string]any)["text"].(map[string]any)["maxLength"]; got != 250 {
+		t.Fatalf("maxLength highlight text = %v, ждём 250", got)
+	}
+	if got := forecastSchemaMain(false, true, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 900 {
+		t.Fatalf("maxLength summary личного года = %v, ждём 900", got)
+	}
+	if got := forecastSchemaMain(true, true, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 700 {
+		t.Fatalf("maxLength summary личного месяца = %v, ждём 700", got)
 	}
 	if spp["additionalProperties"] != false {
 		t.Fatal("схема сфер должна запрещать лишние поля")
 	}
-	if _, ok := sp["properties"].(map[string]any)["advice"]; !ok {
-		t.Fatal("схема года должна требовать advice")
+	if adv, ok := sp["properties"].(map[string]any)["advice"].(map[string]any); !ok || adv["maxLength"] != 400 {
+		t.Fatalf("схема года должна требовать advice с maxLength 400: %v", sp["properties"])
 	}
 	spMonth := forecastSchemaSpheres(false)
-	if _, ok := spMonth["properties"].(map[string]any)["advice"]; ok {
+	mp := spMonth["properties"].(map[string]any)
+	if _, ok := mp["advice"]; ok {
 		t.Fatal("у месячной части spheres не должно быть advice")
+	}
+	msph := mp["spheres"].(map[string]any)
+	if req, _ := msph["required"].([]string); len(req) != len(forecastSphereKeys) {
+		t.Fatalf("месячная схема spheres без required всех сфер: %v", msph["required"])
+	}
+	for k, raw := range msph["properties"].(map[string]any) {
+		v := raw.(map[string]any)
+		if v["maxLength"] != forecastSphereMaxLen {
+			t.Fatalf("месячная сфера %s без maxLength=%d", k, forecastSphereMaxLen)
+		}
+	}
+	if got := forecastSchemaMain(false, false, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 1000 {
+		t.Fatalf("maxLength summary общего года = %v, ждём 1000", got)
+	}
+	semP := forecastSchemaSemantic()["properties"].(map[string]any)
+	if got := semP["resonance_note"].(map[string]any)["maxLength"]; got != 250 {
+		t.Fatalf("maxLength resonance_note = %v, ждём 250", got)
+	}
+	semInner := semP["semantic"].(map[string]any)["properties"].(map[string]any)
+	if got := semInner["note"].(map[string]any)["maxLength"]; got != 200 {
+		t.Fatalf("maxLength semantic.note = %v, ждём 200", got)
+	}
+	if !strings.Contains(forecastStructuredSpheresAppendix("s", false), "пустую строку") {
+		t.Fatal("в appendix нет инструкции про пустую строку для сферы без оснований")
 	}
 	sem := forecastSchemaSemantic()
 	semProps := sem["properties"].(map[string]any)
@@ -155,6 +201,19 @@ func TestForecastValidators(t *testing.T) {
 	joined := strings.Join(errs, " ")
 	if !strings.Contains(joined, "career") || !strings.Contains(joined, "90–220") || !strings.Contains(joined, "bogus") {
 		t.Fatalf("ошибки неконкретные: %v", errs)
+	}
+	_, errs = forecastValidateSpheres(map[string]string{"money": validSphereText("Деньги") + `","health":"x`})
+	if len(errs) == 0 || !strings.Contains(errs[0], "JSON-ключи") {
+		t.Fatalf("склеенные ключи сфер через экранированные кавычки не отклонены: %v", errs)
+	}
+	// обычные кавычки для выделения — не ошибка
+	if _, errs := forecastValidateSpheres(map[string]string{"career": validSphereText("Карьера") + ` "рост"`}); len(errs) != 0 {
+		t.Fatalf("нормальные кавычки в тексте сферы отклонены: %v", errs)
+	}
+	// пустая сфера допустима (required в схеме, но валидатор её отбрасывает)
+	clean, errs = forecastValidateSpheres(map[string]string{"career": okText, "love": ""})
+	if len(errs) != 0 || len(clean) != 1 || clean["career"] == "" {
+		t.Fatalf("пустая сфера должна отбрасываться без ошибки: clean=%v errs=%v", clean, errs)
 	}
 }
 
