@@ -35,7 +35,42 @@ const (
 	horoscopeDefaultMaxTok  = 4000
 	horoscopeDefaultTemp    = 0.6
 	horoscopeDefaultTimeout = 300 * time.Second
+
+	// Недельные допуски шире дневных: промпт недели просит general 500–800 и
+	// love/work/health 240–380, но Gemma на вычитке регулярно даёт 501–594 в
+	// малых блоках и до 944 в general. Дневная проверка 100–500/300–900
+	// браковала такие тексты, после чего включался fallback на 12B.
+	horoscopeWeeklyGeneralMinLen = 350
+	horoscopeWeeklyGeneralMaxLen = 1000
+	horoscopeWeeklySectionMinLen = 150
+	horoscopeWeeklySectionMaxLen = 650
 )
+
+// horoscopeLenLimits — допуски длины блоков для дневной или недельной проверки.
+type horoscopeLenLimits struct {
+	generalMin int
+	generalMax int
+	sectionMin int
+	sectionMax int
+}
+
+func horoscopeDailyLenLimits() horoscopeLenLimits {
+	return horoscopeLenLimits{
+		generalMin: horoscopeGeneralMinLen,
+		generalMax: horoscopeGeneralMaxLen,
+		sectionMin: horoscopeSectionMinLen,
+		sectionMax: horoscopeSectionMaxLen,
+	}
+}
+
+func horoscopeWeeklyLenLimits() horoscopeLenLimits {
+	return horoscopeLenLimits{
+		generalMin: horoscopeWeeklyGeneralMinLen,
+		generalMax: horoscopeWeeklyGeneralMaxLen,
+		sectionMin: horoscopeWeeklySectionMinLen,
+		sectionMax: horoscopeWeeklySectionMaxLen,
+	}
+}
 
 // Разделы дневного прогноза знака.
 type horoscopeSections struct {
@@ -510,19 +545,19 @@ func horoscopeParseSections(raw string) (horoscopeSections, error) {
 	return sec, nil
 }
 
-// horoscopeValidateSections — проверка текста: язык (тот же textcheck), объёмы,
-// отсутствие markdown-обрывков.
-func horoscopeValidateSections(sec horoscopeSections, lang string) string {
+// horoscopeValidateSectionsLimits — проверка текста: язык (тот же textcheck),
+// объёмы по заданным допускам, отсутствие markdown-обрывков.
+func horoscopeValidateSectionsLimits(sec horoscopeSections, lang string, lim horoscopeLenLimits) string {
 	items := []struct {
 		name string
 		text string
 		min  int
 		max  int
 	}{
-		{"general", sec.General, horoscopeGeneralMinLen, horoscopeGeneralMaxLen},
-		{"love", sec.Love, horoscopeSectionMinLen, horoscopeSectionMaxLen},
-		{"work", sec.Work, horoscopeSectionMinLen, horoscopeSectionMaxLen},
-		{"health", sec.Health, horoscopeSectionMinLen, horoscopeSectionMaxLen},
+		{"general", sec.General, lim.generalMin, lim.generalMax},
+		{"love", sec.Love, lim.sectionMin, lim.sectionMax},
+		{"work", sec.Work, lim.sectionMin, lim.sectionMax},
+		{"health", sec.Health, lim.sectionMin, lim.sectionMax},
 	}
 	for _, it := range items {
 		t := strings.TrimSpace(it.text)
@@ -543,43 +578,74 @@ func horoscopeValidateSections(sec horoscopeSections, lang string) string {
 	return ""
 }
 
-// horoscopeCompleteJSON — вызов модели с парсингом/валидацией JSON и повторами.
-func horoscopeCompleteJSON(prompt, lang, signName string, maxTok int, temp float64) (horoscopeSections, string, error) {
-	return horoscopeCompleteJSONWithHint(prompt, lang, signName, maxTok, temp,
-		"\n\nВерни только валидный JSON с ключами general, love, work, health, без markdown. "+
-			"Соблюди длины (general 450–650 символов, остальные 220–320) и язык (")
+// horoscopeValidateSections — дневная проверка текста (допуски 300–900 / 100–500).
+func horoscopeValidateSections(sec horoscopeSections, lang string) string {
+	return horoscopeValidateSectionsLimits(sec, lang, horoscopeDailyLenLimits())
 }
 
-func horoscopeCompleteJSONWithHint(prompt, lang, signName string, maxTok int, temp float64, retryHint string) (horoscopeSections, string, error) {
+// horoscopeValidateWeeklySections — недельная проверка текста
+// (допуски 350–1000 / 150–650).
+func horoscopeValidateWeeklySections(sec horoscopeSections, lang string) string {
+	return horoscopeValidateSectionsLimits(sec, lang, horoscopeWeeklyLenLimits())
+}
+
+// horoscopeCompleteJSON — вызов модели с парсингом/валидацией JSON и повторами.
+func horoscopeCompleteJSON(prompt, lang, signName string, maxTok int, temp float64) (horoscopeSections, string, error) {
+	hint := "\n\nВерни только валидный JSON с ключами general, love, work, health, без markdown. " +
+		"Соблюди длины (general 450–650 символов, остальные 220–320) и язык (" + lang + ")."
+	return horoscopeCompleteJSONWithHint(prompt, lang, signName, maxTok, temp, hint, horoscopeDailyLenLimits())
+}
+
+func horoscopeCompleteJSONWithHint(prompt, lang, signName string, maxTok int, temp float64, retryHint string, lim horoscopeLenLimits) (horoscopeSections, string, error) {
 	models := horoscopeModelList()
 	if len(models) == 0 {
 		return horoscopeSections{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
 	}
 	var lastErr error
 	for _, model := range models {
+		q := prompt
+		contentRejected := false
 		for tries := 0; tries < 2; tries++ {
-			reply, err := horoscopeChat(model, prompt, maxTok, temp)
+			reply, err := horoscopeChat(model, q, maxTok, temp)
 			if err != nil {
 				lastErr = fmt.Errorf("%s: %w", model, err)
+				contentRejected = false
+				break
+			}
+			// Пустой или обрезанный по max_tokens ответ — сбой вызова, а не
+			// QA-брак: отдаём его запасной модели, как раньше.
+			if strings.TrimSpace(reply.Text) == "" {
+				lastErr = fmt.Errorf("%s: пустой ответ (finish=%s, reasoning=%d)", model, reply.FinishReason, reply.ReasoningTokens)
+				contentRejected = false
+				break
+			}
+			if reply.FinishReason == "length" {
+				lastErr = fmt.Errorf("%s: ответ обрезан по лимиту (finish=length, reasoning=%d)", model, reply.ReasoningTokens)
+				contentRejected = false
 				break
 			}
 			sec, perr := horoscopeParseSections(reply.Text)
 			if perr == nil {
-				if prob := horoscopeValidateSections(sec, lang); prob == "" {
+				if prob := horoscopeValidateSectionsLimits(sec, lang, lim); prob == "" {
 					return sec, model, nil
 				} else {
 					perr = fmt.Errorf("текст отбракован: %s", prob)
 				}
 			}
 			lastErr = fmt.Errorf("%s: %w", model, perr)
+			contentRejected = true
 			log.Printf("Гороскопы: %s — %s, попытка %d: %v", signName, model, tries+1, perr)
 			if tries == 0 {
-				if strings.HasSuffix(retryHint, "(") {
-					prompt += retryHint + lang + ")."
-				} else {
-					prompt += retryHint
-				}
+				q = prompt + retryHint
 			}
+		}
+		if contentRejected {
+			// Брак JSON/длины/языка — не повод переключаться на запасную
+			// модель: она слабее и с большой вероятностью провалит ту же
+			// проверку, а на локальном сервере смена модели выгружает основную
+			// (--models-max 1). Переключаемся только при ошибке вызова
+			// (сеть/5xx/OOM/таймаут/пустой или обрезанный ответ).
+			return horoscopeSections{}, "", lastErr
 		}
 	}
 	if lastErr == nil {
