@@ -1482,27 +1482,39 @@ func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmRe
 // chatCompleteLLMExCtx — тот же вызов с отменой запроса контекстом (обрыв
 // клиента/таймаут фоновой генерации останавливает ожидание ответа).
 func chatCompleteLLMExCtx(ctx context.Context, model, prompt string, maxTokens int, temp float64) (llmReply, error) {
+	baseURL, _ := dailyLLMConfig()
+	return chatCompleteLLMOpts(ctx, baseURL, dailyKey(), model, prompt, maxTokens, temp, nil)
+}
+
+// chatCompleteLLMOpts — вызов chat/completions с явными адресом/ключом и
+// необязательным response_format (JSON Schema, llama-server).
+func chatCompleteLLMOpts(ctx context.Context, baseURL, key, model, prompt string, maxTokens int, temp float64, responseFormat any) (llmReply, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key := dailyKey()
 	if key == "" {
 		return llmReply{}, fmt.Errorf("не задан DAILY_LLM_API_KEY")
 	}
-	baseURL, _ := dailyLLMConfig()
 	if strings.TrimSpace(baseURL) == "" {
 		return llmReply{}, fmt.Errorf("не задан адрес ИИ в bl_site_defaults (daily.llm.base_url / ai.default.base_url)")
 	}
 	if strings.TrimSpace(model) == "" {
 		return llmReply{}, fmt.Errorf("не задана модель в bl_site_defaults (daily.llm.models / ai.default.model)")
 	}
-	body, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"model":       model,
 		"messages":    []map[string]string{{"role": "user", "content": prompt}},
 		"max_tokens":  maxTokens,
 		"temperature": temp,
 		"stream":      false,
-	})
+	}
+	if responseFormat != nil {
+		payload["response_format"] = responseFormat
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return llmReply{}, fmt.Errorf("%s: не удалось собрать запрос: %v", model, err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, llmURL(baseURL, "/chat/completions"), bytes.NewReader(body))
 	if err != nil {
 		return llmReply{}, err
