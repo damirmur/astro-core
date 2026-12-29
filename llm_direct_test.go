@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -189,5 +190,200 @@ func TestInterpretRetriesOnLength(t *testing.T) {
 	}
 	if calls != 2 || len(limits) != 2 || limits[0] != 2500 || limits[1] != 5000 {
 		t.Fatalf("повтор не сработал: calls=%d limits=%v", calls, limits)
+	}
+}
+
+// withSiteCloudProfiles — фейковый site-cloud с двумя профилями: daily
+// (локальная Gemma для ежедневного контура) и routerai (ai.default.*).
+func withSiteCloudProfiles(t *testing.T, dailyBase string, dailyModels []string, routerBase string, routerModels []string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":       true,
+			"daily":    map[string]any{"base_url": dailyBase, "models": dailyModels},
+			"routerai": map[string]any{"base_url": routerBase, "models": routerModels},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("SITE_CLOUD_URL", srv.URL)
+	t.Setenv("NOTIFY_KEY", "internal-key")
+	resetDailySettingsCache()
+	t.Cleanup(resetDailySettingsCache)
+}
+
+func TestLLMEngineOf(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"", llmEngineRouterAI, true},
+		{"routerai", llmEngineRouterAI, true},
+		{"RouterAI", llmEngineRouterAI, true},
+		{" local ", llmEngineLocal, true},
+		{"LOCAL", llmEngineLocal, true},
+		{"gemma", "", false},
+	}
+	for _, c := range cases {
+		got, ok := llmEngineOf(c.in)
+		if got != c.want || ok != c.ok {
+			t.Errorf("llmEngineOf(%q) = (%q,%v), ждали (%q,%v)", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestLLMEngineProfilesAndKeys(t *testing.T) {
+	var routerAuth, routerPath, localAuth, localPath string
+	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routerAuth, routerPath = r.Header.Get("Authorization"), r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"content": "router"}}},
+		})
+	}))
+	defer routerSrv.Close()
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localAuth, localPath = r.Header.Get("Authorization"), r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"content": "local"}}},
+		})
+	}))
+	defer localSrv.Close()
+
+	withSiteCloudProfiles(t,
+		localSrv.URL+"/v1", []string{"gemma-4-26b-a4b", "gemma-4-12b"},
+		routerSrv.URL+"/api/v1", []string{"~deepseek/deepseek-v4-flash-latest"})
+	t.Setenv("DAILY_LLM_API_KEY", "")
+	t.Setenv("LOCAL_LLM_API_KEY", "key-local")
+	t.Setenv("ROUTERAI_API_KEY", "key-router")
+	t.Setenv("AI_DEFAULT_KEY", "")
+
+	// Ежедневный контур остаётся на Gemma (daily.llm.*).
+	if got := resolveChatModels(); len(got) != 2 || got[0] != "gemma-4-26b-a4b" {
+		t.Fatalf("resolveChatModels (daily/Gemma): %v", got)
+	}
+	// Прогнозы по умолчанию — routerai (ai.default.*), local — только явно.
+	if got := resolveForecastModels(""); len(got) != 1 || got[0] != "~deepseek/deepseek-v4-flash-latest" {
+		t.Fatalf("resolveForecastModels(по умолчанию): %v", got)
+	}
+	if got := resolveForecastModels("routerai"); len(got) != 1 || got[0] != "~deepseek/deepseek-v4-flash-latest" {
+		t.Fatalf("resolveForecastModels(routerai): %v", got)
+	}
+	if got := resolveForecastModels("local"); len(got) != 2 || got[0] != "gemma-4-26b-a4b" {
+		t.Fatalf("resolveForecastModels(local): %v", got)
+	}
+
+	if text, err := chatCompleteLLMExCtx(context.Background(), "gemma-4-26b-a4b", "p", 10, 0.2); err != nil || text.Text != "local" {
+		t.Fatalf("daily/Gemma: text=%+v err=%v", text, err)
+	}
+	if localAuth != "Bearer key-local" || localPath != "/v1/chat/completions" {
+		t.Fatalf("daily/Gemma запрос: auth=%q path=%q", localAuth, localPath)
+	}
+	if text, err := chatCompleteLLMEngineCtx(context.Background(), "routerai", "~deepseek/deepseek-v4-flash-latest", "p", 10, 0.2); err != nil || text.Text != "router" {
+		t.Fatalf("routerai: text=%+v err=%v", text, err)
+	}
+	if routerAuth != "Bearer key-router" || routerPath != "/api/v1/chat/completions" {
+		t.Fatalf("routerai запрос: auth=%q path=%q", routerAuth, routerPath)
+	}
+	// AI_DEFAULT_KEY — фолбэк ключа RouterAI, если ROUTERAI_API_KEY не задан.
+	t.Setenv("ROUTERAI_API_KEY", "")
+	t.Setenv("AI_DEFAULT_KEY", "key-ai")
+	if _, err := chatCompleteLLMEngineCtx(context.Background(), "routerai", "~deepseek/deepseek-v4-flash-latest", "p", 10, 0.2); err != nil || routerAuth != "Bearer key-ai" {
+		t.Fatalf("routerai AI_DEFAULT_KEY: auth=%q err=%v", routerAuth, err)
+	}
+	t.Setenv("AI_DEFAULT_KEY", "")
+	// local идёт на daily.llm.* + LOCAL_LLM_API_KEY.
+	localAuth = ""
+	if text, err := chatCompleteLLMEngineCtx(context.Background(), "local", "gemma-4-26b-a4b", "p", 10, 0.2); err != nil || text.Text != "local" {
+		t.Fatalf("local: text=%+v err=%v", text, err)
+	}
+	if localAuth != "Bearer key-local" || localPath != "/v1/chat/completions" {
+		t.Fatalf("local запрос: auth=%q path=%q", localAuth, localPath)
+	}
+
+	// Ключи не смешиваются: routerai без ключа не берёт LOCAL_LLM_API_KEY.
+	t.Setenv("ROUTERAI_API_KEY", "")
+	t.Setenv("AI_DEFAULT_KEY", "")
+	if _, err := chatCompleteLLMEngineCtx(context.Background(), "routerai", "m", "p", 10, 0.2); err == nil || !strings.Contains(err.Error(), "ROUTERAI_API_KEY") {
+		t.Fatalf("routerai без ключа: %v", err)
+	}
+	// local без LOCAL_LLM_API_KEY (даже если DAILY_LLM_API_KEY есть) — своя ошибка.
+	t.Setenv("DAILY_LLM_API_KEY", "daily-key")
+	t.Setenv("LOCAL_LLM_API_KEY", "")
+	if _, err := chatCompleteLLMEngineCtx(context.Background(), "local", "gemma-4-26b-a4b", "p", 10, 0.2); err == nil || !strings.Contains(err.Error(), "LOCAL_LLM_API_KEY") {
+		t.Fatalf("local без ключа: %v", err)
+	}
+	// local без daily.llm.base_url не подставляет routerai-профиль.
+	withSiteCloudProfiles(t, "", nil, routerSrv.URL+"/api/v1", []string{"~deepseek/deepseek-v4-flash-latest"})
+	t.Setenv("LOCAL_LLM_API_KEY", "key-local")
+	if _, err := chatCompleteLLMEngineCtx(context.Background(), "local", "gemma-4-26b-a4b", "p", 10, 0.2); err == nil || !strings.Contains(err.Error(), "daily.llm.base_url") {
+		t.Fatalf("local без base_url: %v", err)
+	}
+	// routerai без ai.default.base_url — ошибка про ai.default.base_url.
+	withSiteCloudProfiles(t, localSrv.URL+"/v1", []string{"gemma-4-26b-a4b"}, "", nil)
+	t.Setenv("ROUTERAI_API_KEY", "key-router")
+	if _, err := chatCompleteLLMEngineCtx(context.Background(), "routerai", "m", "p", 10, 0.2); err == nil || !strings.Contains(err.Error(), "ai.default.base_url") {
+		t.Fatalf("routerai без base_url: %v", err)
+	}
+	// local с внешним (RouterAI) URL из фолбэка daily.llm.* → ошибка, ключ никуда не уходит.
+	withSiteCloudProfiles(t, "https://routerai.ru/api/v1", []string{"gemma-4-26b-a4b"},
+		routerSrv.URL+"/api/v1", []string{"~deepseek/deepseek-v4-flash-latest"})
+	t.Setenv("LOCAL_LLM_API_KEY", "key-local")
+	if _, err := chatCompleteLLMEngineCtx(context.Background(), "local", "gemma-4-26b-a4b", "p", 10, 0.2); err == nil || !strings.Contains(err.Error(), "локальным") {
+		t.Fatalf("local с внешним URL: %v", err)
+	}
+}
+
+// Публичная/раннерная генерация по умолчанию идёт в RouterAI (ai.default.*),
+// а не в локальную Gemma из daily.llm.*.
+func TestForecastPublicCallUsesRouterAI(t *testing.T) {
+	var gotAuth, gotPath, gotModel string
+	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth, gotPath = r.Header.Get("Authorization"), r.URL.Path
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotModel = req.Model
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": `{"summary":"Тема года.","highlights":[]}`},
+			}},
+			"usage": map[string]any{},
+		})
+	}))
+	defer routerSrv.Close()
+	localCalls := 0
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localCalls++
+		http.Error(w, "local must not be called", http.StatusInternalServerError)
+	}))
+	defer localSrv.Close()
+
+	withSiteCloudProfiles(t,
+		localSrv.URL+"/v1", []string{"gemma-4-26b-a4b"},
+		routerSrv.URL+"/api/v1", []string{"~deepseek/deepseek-v4-flash-latest"})
+	t.Setenv("DAILY_LLM_API_KEY", "")
+	t.Setenv("LOCAL_LLM_API_KEY", "key-local")
+	t.Setenv("ROUTERAI_API_KEY", "key-router")
+	t.Setenv("AI_DEFAULT_KEY", "")
+
+	usage := &forecastUsage{}
+	unit, model, err := forecastCallUnitLLM(context.Background(), "prompt", nil, false, usage)
+	if err != nil {
+		t.Fatalf("forecastCallUnitLLM: %v", err)
+	}
+	if model != "~deepseek/deepseek-v4-flash-latest" || unit.Summary != "Тема года." {
+		t.Fatalf("model=%q unit=%+v", model, unit)
+	}
+	if gotAuth != "Bearer key-router" || gotPath != "/api/v1/chat/completions" || gotModel != "~deepseek/deepseek-v4-flash-latest" {
+		t.Fatalf("routerai: auth=%q path=%q model=%q", gotAuth, gotPath, gotModel)
+	}
+	if localCalls != 0 {
+		t.Fatalf("локальная Gemma вызывалась %d раз", localCalls)
 	}
 }

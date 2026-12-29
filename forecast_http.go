@@ -67,9 +67,15 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 		lang = "ru"
 	}
 	variant := forecastNormalizeVariant(q.Get("style"), q.Get("school"))
+	engine, okEngine := llmEngineOf(q.Get("engine"))
+	if !okEngine {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Неизвестный движок ИИ: %q", q.Get("engine")))
+		return
+	}
 	promptOpts := ForecastPromptOptions{
 		Variant:       variant,
 		PersonaPrompt: strings.TrimSpace(q.Get("persona")),
+		Engine:        engine,
 	}
 	withText := true
 	if v := strings.TrimSpace(q.Get("with_text")); v == "0" || v == "false" {

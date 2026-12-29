@@ -29,8 +29,10 @@ func TestForecastPersonalTextsWithStubs(t *testing.T) {
 	oldLLM, oldTr := forecastPersonalLLMCall, forecastPersonalTrFn
 	defer func() { forecastPersonalLLMCall, forecastPersonalTrFn = oldLLM, oldTr }()
 	var calls atomic.Int32
-	forecastPersonalLLMCall = func(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (PersonalTextUnit, string, error) {
+	var muEngine atomic.Value
+	forecastPersonalLLMCall = func(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage, engine string) (PersonalTextUnit, string, error) {
 		calls.Add(1)
+		muEngine.Store(engine)
 		u := PersonalTextUnit{
 			ForecastTextUnit: ForecastTextUnit{
 				Summary: "Персональный текст прогноза на русском языке без markdown и без выдуманных событий.",
@@ -57,6 +59,19 @@ func TestForecastPersonalTextsWithStubs(t *testing.T) {
 	}
 	if !forecastUnitComplete(ru.Year.ForecastTextUnit) || len(ru.Months) != 12 || ru.Year.ResonanceNote == "" {
 		t.Fatalf("неполные личные тексты")
+	}
+	if got := muEngine.Load(); got != llmEngineRouterAI {
+		t.Fatalf("по умолчанию движок должен быть routerai, получили %v", got)
+	}
+	// Явный local доходит до вызова LLM.
+	if _, _, err := forecastGeneratePersonalTextsEx(ctx, f, "ru", ForecastPromptOptions{Engine: llmEngineLocal}); err != nil {
+		t.Fatal(err)
+	}
+	if got := muEngine.Load(); got != llmEngineLocal {
+		t.Fatalf("engine=local должен дойти до LLM, получили %v", got)
+	}
+	if calls.Load() != 26 {
+		t.Fatalf("вызовов LLM %d, ожидалось 26", calls.Load())
 	}
 	if ru.Months["1"].Spheres["career"] == "" {
 		t.Fatalf("сферы личного месяца не сохранены: %+v", ru.Months["1"].Spheres)

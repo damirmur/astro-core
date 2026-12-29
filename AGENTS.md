@@ -59,11 +59,14 @@ CGO: `CGO_CFLAGS=-I/home/dmyr/app/src/swisseph_build/include`,
 (ключ TimeZoneDB для `?tz=1`, только env, не логируется), `TIMEZONEDB_URL`
 (подмена адреса для тестов), `CALENDAR_STORE_DIR`
 (по умолчанию `html/data/calendar`), `DAILY_LLM_API_KEY` (ключ поставщика),
-`NOTIFY_KEY`, `SITE_CLOUD_URL` (по умолчанию `http://127.0.0.1:8085`).
-Модели и URL ежедневного прогноза — только `daily.llm.*` (пусто — общие
-`ai.default.base_url`/`ai.default.model`) в `bl_site_defaults`: их отдаёт
-site-cloud по loopback `/internal/llm-settings`; env/params-фолбэков моделей
-в коде нет — без записи в БД задача пишет понятную ошибку и не вызывает ИИ.
+`LOCAL_LLM_API_KEY` (локальная Gemma), `ROUTERAI_API_KEY` (RouterAI для годовых
+прогнозов; фолбэк `AI_DEFAULT_KEY`), `NOTIFY_KEY`, `SITE_CLOUD_URL` (по
+умолчанию `http://127.0.0.1:8085`).
+Модели и URL — только в `bl_site_defaults` через loopback
+`/internal/llm-settings`: `daily.llm.*` — Gemma (ежедневные задачи и явный
+`engine=local`), `ai.default.*` — RouterAI (годовые прогнозы по умолчанию);
+env/params-фолбэков моделей в коде нет — без записи в БД задача пишет
+понятную ошибку и не вызывает ИИ.
 
 **Без `EPHE_PATH`** Swiss Ephemeris молча уходит в Moshier: расчёты работают, но времена
 событий «плывут» на секунды-минуты и падают эталоны `astro3d-e2e`. В логе при старте

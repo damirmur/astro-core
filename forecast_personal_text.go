@@ -466,10 +466,14 @@ func forecastSemanticBand(score int) string {
 }
 
 // forecastCallPersonalUnitLLM — вызов модели для личного юнита.
-func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (PersonalTextUnit, string, error) {
-	models := resolveChatModels()
+func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage, engine string) (PersonalTextUnit, string, error) {
+	engine, _ = llmEngineOf(engine)
+	models := resolveForecastModels(engine)
 	if len(models) == 0 {
-		return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
+		if engine == llmEngineLocal {
+			return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей локальной Gemma: задайте daily.llm.models в bl_site_defaults")
+		}
+		return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей RouterAI: задайте ai.default.model в bl_site_defaults")
 	}
 	var lastErr error
 	for _, model := range models {
@@ -479,7 +483,7 @@ func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []For
 			if err := ctx.Err(); err != nil {
 				return PersonalTextUnit{}, "", err
 			}
-			reply, err := chatCompleteLLMExCtx(ctx, model, q, limit, 0.6)
+			reply, err := chatCompleteLLMEngineCtx(ctx, engine, model, q, limit, 0.6)
 			if err != nil {
 				lastErr = err
 				break
@@ -577,6 +581,7 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 	}
 	opts.Variant = forecastNormalizeVariant(opts.Variant.Style, opts.Variant.School)
 	usage := &forecastUsage{}
+	engine, _ := llmEngineOf(opts.Engine)
 	ru := &PersonalTextFile{
 		Schema:     personalTextsSchema,
 		Version:    personalFactsVersion,
@@ -614,10 +619,10 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 				var model string
 				var err error
 				if j.month == 0 {
-					u, model, err = forecastPersonalLLMCall(ctx, forecastPersonalYearPromptEx(f, opts), f.Annual.Events, false, usage)
+					u, model, err = forecastPersonalLLMCall(ctx, forecastPersonalYearPromptEx(f, opts), f.Annual.Events, false, usage, engine)
 				} else {
 					key := strconv.Itoa(j.month)
-					u, _, err = forecastPersonalLLMCall(ctx, forecastPersonalMonthPromptEx(f, j.month, opts), f.Months[key].Events, true, usage)
+					u, _, err = forecastPersonalLLMCall(ctx, forecastPersonalMonthPromptEx(f, j.month, opts), f.Months[key].Events, true, usage, engine)
 				}
 				mu.Lock()
 				if err != nil {
