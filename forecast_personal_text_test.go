@@ -38,9 +38,7 @@ func TestForecastPersonalTextsWithStubs(t *testing.T) {
 			},
 			ResonanceNote: "Внешние транзиты поддерживают внутренние тенденции.",
 		}
-		if !monthly {
-			u.Spheres = map[string]string{"career": "Карьера и дело опираются на факты."}
-		}
+		u.Spheres = map[string]string{"career": "Карьера и дело опираются на факты."}
 		if len(facts) > 0 {
 			u.Highlights = []ForecastHighlight{{Date: forecastDateYMD(facts[0].Date), Fact: facts[0].ID, Text: "Событие с опорой на факт."}}
 		}
@@ -59,6 +57,12 @@ func TestForecastPersonalTextsWithStubs(t *testing.T) {
 	}
 	if !forecastUnitComplete(ru.Year.ForecastTextUnit) || len(ru.Months) != 12 || ru.Year.ResonanceNote == "" {
 		t.Fatalf("неполные личные тексты")
+	}
+	if ru.Months["1"].Spheres["career"] == "" {
+		t.Fatalf("сферы личного месяца не сохранены: %+v", ru.Months["1"].Spheres)
+	}
+	if ru.Months["1"].Advice != "" {
+		t.Fatal("совет личного месяца должен очищаться")
 	}
 	en, err := forecastGeneratePersonalTexts(ctx, f, "en")
 	if err != nil {
@@ -106,6 +110,9 @@ func TestForecastPersonalPromptTerminology(t *testing.T) {
 		}
 		if !strings.Contains(p, "натальная карта сама показывает события") {
 			t.Fatalf("в промпте нет запрета путать натальную карту с событиями периода: %.300s", p)
+		}
+		if !strings.Contains(p, "без перечисления дат") {
+			t.Fatalf("в промпте нет запрета дат/конфигураций в summary: %.300s", p)
 		}
 	}
 }
