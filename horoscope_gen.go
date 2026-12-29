@@ -174,12 +174,13 @@ func horoscopeParseTaskConfig(p map[string]any) horoscopeTaskConfig {
 	return cfg
 }
 
-// horoscopeTaskLangs — языки гороскопов из params.horoscope_languages.
-// По умолчанию — все 7 языков сайта; RU всегда первый.
-func horoscopeTaskLangs(p map[string]any) []string {
+// horoscopeTaskLangsKey — языки гороскопов из params[key].
+// По умолчанию — все 7 языков сайта (ru первым, далее en и 5 переводных);
+// неизвестные дубли отбрасываются, RU всегда первый.
+func horoscopeTaskLangsKey(p map[string]any, key string) []string {
 	var raw []string
 	if p != nil {
-		switch v := p["horoscope_languages"].(type) {
+		switch v := p[key].(type) {
 		case []any:
 			for _, x := range v {
 				if s, ok := x.(string); ok {
@@ -191,7 +192,6 @@ func horoscopeTaskLangs(p map[string]any) []string {
 		}
 	}
 	if len(raw) == 0 {
-		// По умолчанию — все языки сайта (ru первым, далее en и 5 переводных).
 		out := make([]string, 0, len(dailyLangs))
 		out = append(out, dailyLangs...)
 		return out
@@ -207,35 +207,15 @@ func horoscopeTaskLangs(p map[string]any) []string {
 	return out
 }
 
-// horoscopeWeekTaskLangs — языки недельных прогнозов из
-// params.horoscope_weekly_languages. По умолчанию пока ru/en (остальные
-// подключаются добавлением в параметр); RU всегда первый.
+// horoscopeTaskLangs — языки дневных гороскопов (params.horoscope_languages).
+func horoscopeTaskLangs(p map[string]any) []string {
+	return horoscopeTaskLangsKey(p, "horoscope_languages")
+}
+
+// horoscopeWeekTaskLangs — языки недельных прогнозов
+// (params.horoscope_weekly_languages); по умолчанию все 7, как у дневных.
 func horoscopeWeekTaskLangs(p map[string]any) []string {
-	var raw []string
-	if p != nil {
-		switch v := p["horoscope_weekly_languages"].(type) {
-		case []any:
-			for _, x := range v {
-				if s, ok := x.(string); ok {
-					raw = append(raw, s)
-				}
-			}
-		case []string:
-			raw = append(raw, v...)
-		}
-	}
-	if len(raw) == 0 {
-		return []string{"ru", "en"}
-	}
-	seen := map[string]bool{"ru": true}
-	out := []string{"ru"}
-	for _, s := range raw {
-		if l := dailyNormalizeLang(s); l != "" && !seen[l] {
-			seen[l] = true
-			out = append(out, l)
-		}
-	}
-	return out
+	return horoscopeTaskLangsKey(p, "horoscope_weekly_languages")
 }
 
 func horoscopeSupportedLang(lang string) string {
