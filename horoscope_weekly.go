@@ -5,8 +5,8 @@ package main
 // Неделя — понедельник–воскресенье по Москве. Для текущей недели и всех
 // недель следующего календарного месяца локальная Gemma пишет 4 блока
 // (общее, любовь, работа, здоровье) по фактам каждого дня недели, разложенным
-// по солнечным домам знака. Остальные языки (по умолчанию пока ru/en) —
-// Google-черновик + вычитка Gemma. Файлы:
+// по солнечным домам знака. Остальные языки (по умолчанию все 7, как у
+// дневных) — Google-черновик + вычитка Gemma. Файлы:
 //
 //	html/data/horoscope/weekly/<YYYY-MM-DD>/<lang>/<slug>.json
 //
@@ -352,7 +352,7 @@ func horoscopeProcessWeekRU(cfg horoscopeTaskConfig, weekStart string, d horosco
 	}
 	prompt := horoscopeWeeklyPrompt(days, d, weekStart, weekEnd, cfg.PromptWeekRU)
 	sec, model, err := horoscopeCompleteJSONWithHint(prompt, "ru", d.Ru+" неделя "+weekStart, cfg.MaxTok, cfg.Temp,
-		horoscopeWeeklyRetryHint+"ru).")
+		horoscopeWeeklyRetryHint+"ru).", horoscopeWeeklyLenLimits())
 	if err != nil {
 		return "", err
 	}
@@ -435,7 +435,7 @@ func horoscopeProcessWeekPolish(cfg horoscopeTaskConfig, weekStart string, d hor
 	draftJSON, _ := json.Marshal(draft.Sections)
 	prompt := horoscopeWeekPolishPrompt(d.En, weekStart, horoscopeWeekEndString(start), lang, string(ruJSON), string(draftJSON))
 	sec, model, err := horoscopeCompleteJSONWithHint(prompt, lang, d.Ru+" неделя "+lang, cfg.MaxTok, cfg.Temp,
-		horoscopeWeeklyRetryHint+lang+").")
+		horoscopeWeeklyRetryHint+lang+").", horoscopeWeeklyLenLimits())
 	if err != nil {
 		return "", err
 	}
