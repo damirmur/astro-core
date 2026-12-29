@@ -8,6 +8,7 @@ package main
 // Натальная карта и чат-наложение — отдельный слой; здесь только поле знака.
 //
 // GET /api/daily/sign?sign=7&date=2026-12-20&offset=5&days=1
+// offset — часы со знаком, допускаются дробные (5.5 = UTC+05:30).
 // (то же доступно как /api/daily?sign=7&... — оба пути под тяжёлым слотом).
 
 import (
@@ -18,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/damirmur/swisseph_build/pkg/astro"
@@ -27,7 +29,30 @@ const (
 	dailySignDefaultDays = 1
 	dailySignMaxDays     = 7
 	dailySignDefaultOff  = dailyZoneMoscow
+	// Для /api/daily/sign пояс пользователя может быть дробным и выходит за
+	// диапазон целых зон файлов: Индия +05:30, Непал +05:45, UTC-12…+14.
+	dailySignMinOffset = -12
+	dailySignMaxOffset = 14
 )
+
+// Кэш детерминированного ответа /api/daily/sign: один и тот же запрос из
+// гороскопов (часто для разных пользователей одного пояса) не должен каждый
+// раз занимать тяжёлый CGO-слот.
+const dailySignCacheTTL = 10 * time.Minute
+
+type dailySignCacheEntry struct {
+	at   time.Time
+	resp dailySignResponse
+}
+
+var dailySignCache = struct {
+	sync.Mutex
+	m map[string]dailySignCacheEntry
+}{m: map[string]dailySignCacheEntry{}}
+
+func dailySignCacheKey(sign int, date string, off float64, days int) string {
+	return fmt.Sprintf("%d|%s|%d|%d", sign, date, int(math.Round(off*60)), days)
+}
 
 var dailySignHouseThemes = [...]string{
 	"самость, тело, инициатива",
@@ -149,12 +174,28 @@ func parseDailySign(s string) (int, bool) {
 // dailySignLoc — пояс запроса: Москва (+3) остаётся Europe/Moscow,
 // остальные — фиксированные целые смещения, как в dailyTextZoneLoc.
 func dailySignLoc(off int) *time.Location {
-	if off == dailyZoneMoscow {
+	return dailySignLocFloat(float64(off))
+}
+
+// dailySignLocFloat — то же для дробных смещений (UTC+05:30 и т.п.):
+// целые часы сохраняют прежние имена зон, дробные получают точное смещение.
+func dailySignLocFloat(off float64) *time.Location {
+	if off == float64(dailyZoneMoscow) {
 		if loc, err := time.LoadLocation(dailyDefaultTZ); err == nil {
 			return loc
 		}
 	}
-	return dailyZoneLoc(off)
+	if off == math.Trunc(off) {
+		return dailyZoneLoc(int(off))
+	}
+	totalMin := int(math.Round(off * 60))
+	sign := "+"
+	if totalMin < 0 {
+		sign = "-"
+		totalMin = -totalMin
+	}
+	name := fmt.Sprintf("UTC%s%02d:%02d", sign, totalMin/60, totalMin%60)
+	return time.FixedZone(name, int(math.Round(off*3600)))
 }
 
 // dailySignEventSigns — знаки участников события. Для exA/r — по долготам,
@@ -586,18 +627,18 @@ func handleDailySign(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	off := dailySignDefaultOff
+	off := float64(dailySignDefaultOff)
 	if s := strings.TrimSpace(q.Get("offset")); s != "" {
-		n, err := strconv.Atoi(s)
-		if err != nil || n < dailyZoneMinOffset || n > dailyZoneMaxOffset {
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < dailySignMinOffset || f > dailySignMaxOffset {
 			writeDailyJSON(w, http.StatusBadRequest, map[string]any{
-				"ok": false, "error": "offset должен быть целым -11…+12",
+				"ok": false, "error": "offset должен быть числом -12…+14 (часы, можно дробный)",
 			})
 			return
 		}
-		off = n
+		off = f
 	}
-	loc := dailySignLoc(off)
+	loc := dailySignLocFloat(off)
 	date := strings.TrimSpace(q.Get("date"))
 	if date == "" {
 		date = time.Now().In(loc).Format("2006-01-02")
@@ -624,6 +665,15 @@ func handleDailySign(w http.ResponseWriter, r *http.Request) {
 	for i := 0; i < days; i++ {
 		want = append(want, first.AddDate(0, 0, i).Format("2006-01-02"))
 	}
+
+	cacheKey := dailySignCacheKey(sign, date, off, days)
+	dailySignCache.Lock()
+	if e, ok := dailySignCache.m[cacheKey]; ok && time.Since(e.at) < dailySignCacheTTL {
+		dailySignCache.Unlock()
+		writeDailyJSON(w, http.StatusOK, e.resp)
+		return
+	}
+	dailySignCache.Unlock()
 
 	// Календарь на дни — тяжёлый CGO-расчёт: тот же семафор, что у
 	// /api/v1/calendar и /api/daily?sign=…; при занятости — 503 + Retry-After.
@@ -655,7 +705,7 @@ func handleDailySign(w http.ResponseWriter, r *http.Request) {
 		}
 		data = append(data, buildDailySignDay(d, sign, moonSign, byDay[d], all, bg[d], loc))
 	}
-	writeDailyJSON(w, http.StatusOK, dailySignResponse{
+	resp := dailySignResponse{
 		OK:       true,
 		Sign:     sign,
 		SignName: astro.GetSignRu(sign),
@@ -663,5 +713,12 @@ func handleDailySign(w http.ResponseWriter, r *http.Request) {
 		Start:    date,
 		TZ:       loc.String(),
 		Data:     data,
-	})
+	}
+	dailySignCache.Lock()
+	if len(dailySignCache.m) > 512 {
+		dailySignCache.m = map[string]dailySignCacheEntry{}
+	}
+	dailySignCache.m[cacheKey] = dailySignCacheEntry{at: time.Now(), resp: resp}
+	dailySignCache.Unlock()
+	writeDailyJSON(w, http.StatusOK, resp)
 }
