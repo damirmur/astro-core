@@ -324,7 +324,7 @@ func forecastPersonalYearPromptEx(f *PersonalForecastFacts, opts ForecastPromptO
 		"sign_forecast": forecastSignForecastPrompt(f, 0),
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз по натальной карте", string(b)) + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + opts.extraPrompt()
 }
 
 func forecastPersonalMonthPromptEx(f *PersonalForecastFacts, m int, opts ForecastPromptOptions) string {
@@ -341,7 +341,7 @@ func forecastPersonalMonthPromptEx(f *PersonalForecastFacts, m int, opts Forecas
 		"sign_forecast":    forecastSignForecastPrompt(f, m),
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз по натальной карте", string(b)) + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + opts.extraPrompt()
 }
 
 func forecastPersonalPromptConfigs(cs []astro.Configuration) []map[string]any {
@@ -360,7 +360,8 @@ func forecastPersonalPromptConfigs(cs []astro.Configuration) []map[string]any {
 	return out
 }
 
-const forecastDefaultPersonalYearPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по натальной карте.
+const forecastDefaultPersonalYearPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по транзитам к натальной карте.
+Натальная карта — постоянная основа (темы, предрасположенности, дома); события периода показывают транзиты к ней. Не пиши, что натальная карта сама показывает события дня, месяца или года.
 Факты (JSON): натал (точки, кластеры, фигуры, конфигурации), события года, окна резонанса (транзитные планеты к натальным точкам с оценкой силы).
 {{DATA}}
 
@@ -368,7 +369,8 @@ const forecastDefaultPersonalYearPrompt = `Ты — опытный астрол�
 {"summary":"1–2 абзаца, 400–900 символов — главная тема года для этого человека","highlights":[{"date":"YYYY-MM-DD","fact":"id события из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"120–350 символов","resonance_note":"80–250 символов — как внутренние тенденции поддерживаются внешними транзитами, со ссылкой на самые сильные окна резонанса","semantic":{"score":0,"support":["..."],"conflict":["..."],"note":"60–200 символов — насколько публичный прогноз знака-якоря поддерживает или спорит с личными тенденциями"}}
 Правила: highlights — 3–6 событий, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; spheres — только те сферы из career, love, money, health, home, growth, для которых есть основания (150–450 символов); semantic — смысловое сравнение с sign_forecast: score 0–100 (100 — полное согласие тем), support/conflict — 1–3 коротких пункта со ссылкой на темы, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON, не выдумывай; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
 
-const forecastDefaultPersonalMonthPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по натальной карте.
+const forecastDefaultPersonalMonthPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по транзитам к натальной карте.
+Натальная карта — постоянная основа (темы, предрасположенности, дома); события периода показывают транзиты к ней. Не пиши, что натальная карта сама показывает события дня, месяца или года.
 Факты месяца (JSON): натал, события месяца, окна резонанса, транзитные конфигурации.
 {{DATA}}
 

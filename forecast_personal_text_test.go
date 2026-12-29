@@ -97,3 +97,15 @@ func TestForecastPersonalPromptHasSignForecast(t *testing.T) {
 		t.Fatal("в промпте нет требования semantic")
 	}
 }
+
+func TestForecastPersonalPromptTerminology(t *testing.T) {
+	f := &PersonalForecastFacts{Year: 2027, Months: map[string]PersonalUnitFacts{"1": {}}}
+	for _, p := range []string{forecastPersonalYearPrompt(f), forecastPersonalMonthPrompt(f, 1)} {
+		if !strings.Contains(p, "по транзитам к натальной карте") {
+			t.Fatalf("промпт не говорит, что прогноз строится по транзитам к натальной карте: %.300s", p)
+		}
+		if !strings.Contains(p, "натальная карта сама показывает события") {
+			t.Fatalf("в промпте нет запрета путать натальную карту с событиями периода: %.300s", p)
+		}
+	}
+}
