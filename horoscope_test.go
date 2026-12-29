@@ -57,6 +57,133 @@ func TestHoroscopeParseAndValidateSections(t *testing.T) {
 	}
 }
 
+func TestHoroscopeWeeklySectionLimits(t *testing.T) {
+	// Регрессия 29.12.2026: недельная вычитка Gemma давала love/work/health
+	// 501–594 и general до 944; дневные допуски 100–500/300–900 браковали
+	// такие тексты и запускали fallback на 12B.
+	section540 := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 10)
+	general918 := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 17)
+	sec := horoscopeSections{General: section540, Love: section540, Work: section540, Health: section540}
+	if prob := horoscopeValidateWeeklySections(sec, "ru"); prob != "" {
+		t.Fatalf("недельный текст 540 символов должен приниматься: %s", prob)
+	}
+	if prob := horoscopeValidateSections(sec, "ru"); !strings.Contains(prob, "love") {
+		t.Fatalf("дневной допуск должен браковать 540-символьный love: %q", prob)
+	}
+	sec.General = general918
+	if prob := horoscopeValidateWeeklySections(sec, "ru"); prob != "" {
+		t.Fatalf("недельный general 918 символов должен приниматься: %s", prob)
+	}
+	sec.Love = strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 13)
+	if prob := horoscopeValidateWeeklySections(sec, "ru"); !strings.Contains(prob, "love") {
+		t.Fatalf("слишком длинный недельный love не отловлен: %q", prob)
+	}
+	sec.Love = section540
+	sec.General = strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 19)
+	if prob := horoscopeValidateWeeklySections(sec, "ru"); !strings.Contains(prob, "general") {
+		t.Fatalf("слишком длинный недельный general не отловлен: %q", prob)
+	}
+}
+
+func TestHoroscopeNoFallbackOnContentReject(t *testing.T) {
+	good := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 10)
+	bad := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 13)
+	mk := func(sec horoscopeSections) llmReply {
+		b, _ := json.Marshal(sec)
+		return llmReply{Text: string(b)}
+	}
+	oldChat, oldModels := horoscopeChat, horoscopeModelList
+	t.Cleanup(func() { horoscopeChat, horoscopeModelList = oldChat, oldModels })
+	var calls []string
+	horoscopeModelList = func() []string { return []string{"main-model", "fallback-model"} }
+	horoscopeChat = func(model, prompt string, maxTokens int, temp float64) (llmReply, error) {
+		calls = append(calls, model)
+		if model == "main-model" {
+			return mk(horoscopeSections{General: good, Love: bad, Work: good, Health: good}), nil
+		}
+		return mk(horoscopeSections{General: good, Love: good, Work: good, Health: good}), nil
+	}
+	if _, _, err := horoscopeCompleteJSONWithHint("prompt", "ru", "Скорпион", 4000, 0.6, " hint (", horoscopeWeeklyLenLimits()); err == nil {
+		t.Fatal("ожидалась ошибка после двух отбраковок основной модели")
+	}
+	if len(calls) != 2 || calls[0] != "main-model" || calls[1] != "main-model" {
+		t.Fatalf("при браке текста модель не должна переключаться, вызовы: %v", calls)
+	}
+}
+
+func TestHoroscopeFallbackOnCallError(t *testing.T) {
+	good := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 10)
+	mk := func(sec horoscopeSections) llmReply {
+		b, _ := json.Marshal(sec)
+		return llmReply{Text: string(b)}
+	}
+	oldChat, oldModels := horoscopeChat, horoscopeModelList
+	t.Cleanup(func() { horoscopeChat, horoscopeModelList = oldChat, oldModels })
+	horoscopeModelList = func() []string { return []string{"main-model", "fallback-model"} }
+	cases := []struct {
+		name string
+		main func() (llmReply, error)
+	}{
+		{"ошибка вызова", func() (llmReply, error) { return llmReply{}, fmt.Errorf("HTTP 503: модель недоступна") }},
+		{"пустой ответ", func() (llmReply, error) {
+			return llmReply{Text: "  \n", FinishReason: "stop"}, nil
+		}},
+		{"ответ обрезан", func() (llmReply, error) { return llmReply{Text: `{"general":"x"`, FinishReason: "length"}, nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			horoscopeChat = func(model, prompt string, maxTokens int, temp float64) (llmReply, error) {
+				calls = append(calls, model)
+				if model == "main-model" {
+					return tc.main()
+				}
+				return mk(horoscopeSections{General: good, Love: good, Work: good, Health: good}), nil
+			}
+			sec, model, err := horoscopeCompleteJSONWithHint("prompt", "ru", "Скорпион", 4000, 0.6, " hint.", horoscopeWeeklyLenLimits())
+			if err != nil || model != "fallback-model" || sec.General != strings.TrimSpace(good) {
+				t.Fatalf("ожидался fallback: model=%q err=%v", model, err)
+			}
+			if strings.Join(calls, ",") != "main-model,fallback-model" {
+				t.Fatalf("вызовы моделей: %v", calls)
+			}
+		})
+	}
+}
+
+func TestHoroscopeHintNotLeakedOnFallback(t *testing.T) {
+	good := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 10)
+	bad := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 13)
+	b, _ := json.Marshal(horoscopeSections{General: good, Love: bad, Work: good, Health: good})
+	goodJSON, _ := json.Marshal(horoscopeSections{General: good, Love: good, Work: good, Health: good})
+	oldChat, oldModels := horoscopeChat, horoscopeModelList
+	t.Cleanup(func() { horoscopeChat, horoscopeModelList = oldChat, oldModels })
+	horoscopeModelList = func() []string { return []string{"main-model", "fallback-model"} }
+	const prompt, hint = "исходный промпт", " ПОВТОР."
+	var calls, fallbackPrompts []string
+	horoscopeChat = func(model, p string, maxTokens int, temp float64) (llmReply, error) {
+		calls = append(calls, model)
+		if model == "main-model" {
+			if len(calls) == 1 {
+				return llmReply{Text: string(b), FinishReason: "stop"}, nil
+			}
+			return llmReply{}, fmt.Errorf("HTTP 503: модель недоступна")
+		}
+		fallbackPrompts = append(fallbackPrompts, p)
+		return llmReply{Text: string(goodJSON), FinishReason: "stop"}, nil
+	}
+	sec, model, err := horoscopeCompleteJSONWithHint(prompt, "ru", "Скорпион", 4000, 0.6, hint, horoscopeWeeklyLenLimits())
+	if err != nil || model != "fallback-model" || sec.General != strings.TrimSpace(good) {
+		t.Fatalf("ожидался fallback после брака и ошибки вызова: model=%q err=%v", model, err)
+	}
+	if len(calls) != 3 || calls[0] != "main-model" || calls[1] != "main-model" || calls[2] != "fallback-model" {
+		t.Fatalf("вызовы моделей: %v", calls)
+	}
+	if len(fallbackPrompts) != 1 || fallbackPrompts[0] != prompt {
+		t.Fatalf("хинт повтора не должен утекать в запасную модель: %q", fallbackPrompts)
+	}
+}
+
 func TestHoroscopeWindowDatesPriority(t *testing.T) {
 	loc := dailySignLoc(dailyZoneMoscow)
 	now := time.Date(2026, 12, 29, 10, 0, 0, 0, loc)
@@ -588,10 +715,12 @@ func TestHoroscopeProcessWeekRUAndPolish(t *testing.T) {
 	oldChat, oldModels, oldTr := horoscopeChat, horoscopeModelList, horoscopeTranslate
 	t.Cleanup(func() { horoscopeChat, horoscopeModelList, horoscopeTranslate = oldChat, oldModels, oldTr })
 
-	ruGeneral := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 10)
-	ruShort := strings.Repeat("Спокойная неделя. ", 12)
-	enGeneral := strings.Repeat("A calm week supports careful decisions. ", 10)
-	enShort := strings.Repeat("A calm week. ", 12)
+	// Длины выше дневных допусков (500/900), но в недельных (650/1000):
+	// так тест проверяет, что недельный путь использует именно недельные лимиты.
+	ruGeneral := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 17)
+	ruShort := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 10)
+	enGeneral := strings.Repeat("A calm week supports careful decisions. ", 23)
+	enShort := strings.Repeat("A calm week supports careful decisions. ", 14)
 	horoscopeModelList = func() []string { return []string{"test-model"} }
 	horoscopeChat = func(model, prompt string, maxTokens int, temp float64) (llmReply, error) {
 		if strings.Contains(prompt, "weekly horoscope") {
