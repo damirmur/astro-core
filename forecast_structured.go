@@ -165,9 +165,10 @@ func forecastStructuredSpheresAppendix(summary string, needAdvice bool) string {
 		b.WriteString("В этом ответе верни ТОЛЬКО JSON-объект {\"spheres\":{...}}. ")
 	}
 	b.WriteString("В spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах; ")
-	b.WriteString("длина текста каждой сферы строго 90–220 символов (это требование важнее указанного выше диапазона 150–450). ")
+	b.WriteString("если для сферы оснований в фактах нет — верни для неё пустую строку (например \"love\":\"\"). ")
+	b.WriteString("длина текста каждой непустой сферы строго 90–220 символов (это требование важнее указанного выше диапазона 150–450). ")
 	if needAdvice {
-		b.WriteString("advice — короткий совет на год (без markdown). ")
+		b.WriteString("advice — короткий совет на год (без markdown, до 400 символов). ")
 	}
 	b.WriteString("Не повторяй summary и не включай другие поля. Без markdown и пояснений.\n")
 	return b.String()
@@ -202,11 +203,21 @@ func forecastSchemaObject(props map[string]any, required []string) map[string]an
 	}
 }
 
-// forecastSchemaMain — схема summary+highlights с enum номеров фактов.
-func forecastSchemaMain(monthly bool, n int) map[string]any {
+// forecastSchemaMain — схема summary+highlights с enum номеров фактов и
+// maxLength (грамматика llama-server обрывает зацикленные/раздутые строки).
+func forecastSchemaMain(monthly, personal bool, n int) map[string]any {
 	lo, hi := 3, 6
+	summaryMax := 1000
 	if monthly {
 		lo, hi = 2, 4
+		summaryMax = 500
+	}
+	if personal {
+		if monthly {
+			summaryMax = 700
+		} else {
+			summaryMax = 900
+		}
 	}
 	if n == 0 {
 		lo, hi = 0, 0
@@ -222,10 +233,10 @@ func forecastSchemaMain(monthly bool, n int) map[string]any {
 	item := forecastSchemaObject(map[string]any{
 		"date": map[string]any{"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
 		"fact": factProp,
-		"text": map[string]any{"type": "string"},
+		"text": map[string]any{"type": "string", "maxLength": 250},
 	}, []string{"date", "fact", "text"})
 	return forecastSchemaObject(map[string]any{
-		"summary": map[string]any{"type": "string"},
+		"summary": map[string]any{"type": "string", "maxLength": summaryMax},
 		"highlights": map[string]any{
 			"type":     "array",
 			"minItems": lo,
@@ -238,17 +249,21 @@ func forecastSchemaMain(monthly bool, n int) map[string]any {
 func forecastSchemaSpheres(needAdvice bool) map[string]any {
 	props := map[string]any{}
 	for _, k := range forecastSphereKeys {
-		props[k] = map[string]any{"type": "string"}
+		// maxLength обязателен: без него 26B склеивает остальные ключи внутрь
+		// money экранированными кавычками и уходит в зацикливание до 16k токенов.
+		// Пустая строка допустима для сферы без оснований (валидатор её отбросит).
+		props[k] = map[string]any{"type": "string", "maxLength": forecastSphereMaxLen}
 	}
 	spheres := map[string]any{
 		"type":                 "object",
 		"properties":           props,
+		"required":             append([]string(nil), forecastSphereKeys...),
 		"additionalProperties": false,
 	}
 	top := map[string]any{"spheres": spheres}
 	required := []string{"spheres"}
 	if needAdvice {
-		top["advice"] = map[string]any{"type": "string"}
+		top["advice"] = map[string]any{"type": "string", "maxLength": 400}
 		required = append(required, "advice")
 	}
 	return forecastSchemaObject(top, required)
@@ -257,12 +272,12 @@ func forecastSchemaSpheres(needAdvice bool) map[string]any {
 func forecastSchemaSemantic() map[string]any {
 	sem := forecastSchemaObject(map[string]any{
 		"score":    map[string]any{"type": "integer", "minimum": 0, "maximum": 100},
-		"support":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 3},
-		"conflict": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 3},
-		"note":     map[string]any{"type": "string"},
+		"support":  map[string]any{"type": "array", "items": map[string]any{"type": "string", "maxLength": 150}, "maxItems": 3},
+		"conflict": map[string]any{"type": "array", "items": map[string]any{"type": "string", "maxLength": 150}, "maxItems": 3},
+		"note":     map[string]any{"type": "string", "maxLength": 200},
 	}, []string{"score", "support", "conflict", "note"})
 	return forecastSchemaObject(map[string]any{
-		"resonance_note": map[string]any{"type": "string"},
+		"resonance_note": map[string]any{"type": "string", "maxLength": 250},
 		"semantic":       sem,
 	}, []string{"resonance_note", "semantic"})
 }
@@ -374,6 +389,10 @@ func forecastValidateSpheres(in map[string]string) (map[string]string, []string)
 		}
 		s := strings.TrimSpace(v)
 		if s == "" {
+			continue
+		}
+		if strings.Contains(s, `","`) || strings.Contains(s, `":"`) || strings.ContainsAny(s, "\n\r\t") {
+			errs = append(errs, fmt.Sprintf("сфера %s: похоже на склеенные JSON-ключи или переносы — пиши обычный текст", k))
 			continue
 		}
 		n := utf8.RuneCountInString(s)
@@ -591,7 +610,7 @@ func forecastCallUnitStructured(ctx context.Context, req forecastStructuredReque
 	}
 	n := len(req.Facts)
 	mainPrompt := req.Prompt + forecastStructuredMainAppendix(req.Monthly, req.Personal, req.Style, n)
-	mainSchema := forecastSchemaMain(req.Monthly, n)
+	mainSchema := forecastSchemaMain(req.Monthly, req.Personal, n)
 	validateMain := func(text string) []string {
 		_, errs := forecastParseMainPart(text, req.Facts, req.Monthly)
 		return errs
@@ -690,7 +709,7 @@ func forecastCallPersonalUnitStructured(ctx context.Context, req forecastStructu
 	}
 	n := len(req.Facts)
 	mainPrompt := req.Prompt + forecastStructuredMainAppendix(req.Monthly, req.Personal, req.Style, n)
-	mainSchema := forecastSchemaMain(req.Monthly, n)
+	mainSchema := forecastSchemaMain(req.Monthly, req.Personal, n)
 	validateMain := func(text string) []string {
 		_, errs := forecastParseMainPart(text, req.Facts, req.Monthly)
 		return errs
