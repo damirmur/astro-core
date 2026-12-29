@@ -161,6 +161,9 @@ func TestForecastPromptPopularInterpretsConfigs(t *testing.T) {
 		if !strings.Contains(tmpl, "major/key") || !strings.Contains(tmpl, "meaning") {
 			t.Fatal("запасной промпт не требует интерпретации ключевых конфигураций")
 		}
+		if !strings.Contains(tmpl, "без дат") {
+			t.Fatal("запасной промпт не запрещает даты в summary")
+		}
 	}
 }
 
