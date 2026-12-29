@@ -87,28 +87,45 @@ var (
 	horoscopeTranslate = dailyGoogleTranslate
 )
 
-func horoscopeUnitKey(date string, sign int, lang string) string {
-	return fmt.Sprintf("horo|%s|%d|%s", date, sign, lang)
+func horoscopeUnitKey(kind, date string, sign int, lang string) string {
+	return fmt.Sprintf("horo|%s|%s|%d|%s", kind, date, sign, lang)
 }
 
-func horoscopeUnitCooling(date string, sign int, lang string) bool {
+func horoscopeUnitCoolingKind(kind, date string, sign int, lang string) bool {
 	horoscopeFailMu.Lock()
 	defer horoscopeFailMu.Unlock()
-	until, ok := horoscopeFailUntil[horoscopeUnitKey(date, sign, lang)]
+	k := horoscopeUnitKey(kind, date, sign, lang)
+	until, ok := horoscopeFailUntil[k]
 	if !ok {
 		return false
 	}
 	if time.Now().After(until) {
-		delete(horoscopeFailUntil, horoscopeUnitKey(date, sign, lang))
+		delete(horoscopeFailUntil, k)
 		return false
 	}
 	return true
 }
 
-func horoscopeMarkFail(date string, sign int, lang string) {
+func horoscopeMarkFailKind(kind, date string, sign int, lang string) {
 	horoscopeFailMu.Lock()
-	horoscopeFailUntil[horoscopeUnitKey(date, sign, lang)] = time.Now().Add(horoscopeUnitCool)
+	horoscopeFailUntil[horoscopeUnitKey(kind, date, sign, lang)] = time.Now().Add(horoscopeUnitCool)
 	horoscopeFailMu.Unlock()
+}
+
+func horoscopeUnitCooling(date string, sign int, lang string) bool {
+	return horoscopeUnitCoolingKind("d", date, sign, lang)
+}
+
+func horoscopeMarkFail(date string, sign int, lang string) {
+	horoscopeMarkFailKind("d", date, sign, lang)
+}
+
+func horoscopeWeeklyUnitCooling(date string, sign int, lang string) bool {
+	return horoscopeUnitCoolingKind("w", date, sign, lang)
+}
+
+func horoscopeWeeklyMarkFail(date string, sign int, lang string) {
+	horoscopeMarkFailKind("w", date, sign, lang)
 }
 
 func horoscopeResetCooldowns() {
@@ -119,24 +136,28 @@ func horoscopeResetCooldowns() {
 
 // horoscopeTaskConfig — параметры задачи из tasks.json (с дефолтами).
 type horoscopeTaskConfig struct {
-	Enabled  bool
-	Past     int
-	Future   int
-	Langs    []string
-	MaxTok   int
-	Temp     float64
-	PromptRU string
+	Enabled      bool
+	Past         int
+	Future       int
+	Langs        []string
+	WeekLangs    []string
+	MaxTok       int
+	Temp         float64
+	PromptRU     string
+	PromptWeekRU string
 }
 
 func horoscopeParseTaskConfig(p map[string]any) horoscopeTaskConfig {
 	cfg := horoscopeTaskConfig{
-		Enabled:  dailyBool(p, "horoscope_enabled", true),
-		Past:     dailyInt(p, "horoscope_past_days", horoscopePastDays),
-		Future:   dailyInt(p, "horoscope_future_days", horoscopeFutureDays),
-		MaxTok:   dailyInt(p, "horoscope_max_tokens", horoscopeDefaultMaxTok),
-		Temp:     dailyFloat(p, "horoscope_temperature", horoscopeDefaultTemp),
-		Langs:    horoscopeTaskLangs(p),
-		PromptRU: dailyStr(p, "horoscope_prompt_file", "prompts/horoscope_daily.txt"),
+		Enabled:      dailyBool(p, "horoscope_enabled", true),
+		Past:         dailyInt(p, "horoscope_past_days", horoscopePastDays),
+		Future:       dailyInt(p, "horoscope_future_days", horoscopeFutureDays),
+		MaxTok:       dailyInt(p, "horoscope_max_tokens", horoscopeDefaultMaxTok),
+		Temp:         dailyFloat(p, "horoscope_temperature", horoscopeDefaultTemp),
+		Langs:        horoscopeTaskLangs(p),
+		WeekLangs:    horoscopeWeekTaskLangs(p),
+		PromptRU:     dailyStr(p, "horoscope_prompt_file", "prompts/horoscope_daily.txt"),
+		PromptWeekRU: dailyStr(p, "horoscope_weekly_prompt_file", "prompts/horoscope_weekly.txt"),
 	}
 	if cfg.Past < 0 {
 		cfg.Past = horoscopePastDays
@@ -174,6 +195,37 @@ func horoscopeTaskLangs(p map[string]any) []string {
 		out := make([]string, 0, len(dailyLangs))
 		out = append(out, dailyLangs...)
 		return out
+	}
+	seen := map[string]bool{"ru": true}
+	out := []string{"ru"}
+	for _, s := range raw {
+		if l := dailyNormalizeLang(s); l != "" && !seen[l] {
+			seen[l] = true
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// horoscopeWeekTaskLangs — языки недельных прогнозов из
+// params.horoscope_weekly_languages. По умолчанию пока ru/en (остальные
+// подключаются добавлением в параметр); RU всегда первый.
+func horoscopeWeekTaskLangs(p map[string]any) []string {
+	var raw []string
+	if p != nil {
+		switch v := p["horoscope_weekly_languages"].(type) {
+		case []any:
+			for _, x := range v {
+				if s, ok := x.(string); ok {
+					raw = append(raw, s)
+				}
+			}
+		case []string:
+			raw = append(raw, v...)
+		}
+	}
+	if len(raw) == 0 {
+		return []string{"ru", "en"}
 	}
 	seen := map[string]bool{"ru": true}
 	out := []string{"ru"}
@@ -513,6 +565,12 @@ func horoscopeValidateSections(sec horoscopeSections, lang string) string {
 
 // horoscopeCompleteJSON — вызов модели с парсингом/валидацией JSON и повторами.
 func horoscopeCompleteJSON(prompt, lang, signName string, maxTok int, temp float64) (horoscopeSections, string, error) {
+	return horoscopeCompleteJSONWithHint(prompt, lang, signName, maxTok, temp,
+		"\n\nВерни только валидный JSON с ключами general, love, work, health, без markdown. "+
+			"Соблюди длины (general 450–650 символов, остальные 220–320) и язык (")
+}
+
+func horoscopeCompleteJSONWithHint(prompt, lang, signName string, maxTok int, temp float64, retryHint string) (horoscopeSections, string, error) {
 	models := horoscopeModelList()
 	if len(models) == 0 {
 		return horoscopeSections{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
@@ -536,8 +594,11 @@ func horoscopeCompleteJSON(prompt, lang, signName string, maxTok int, temp float
 			lastErr = fmt.Errorf("%s: %w", model, perr)
 			log.Printf("Гороскопы: %s — %s, попытка %d: %v", signName, model, tries+1, perr)
 			if tries == 0 {
-				prompt += "\n\nВерни только валидный JSON с ключами general, love, work, health, без markdown. " +
-					"Соблюди длины (general 450–650 символов, остальные 220–320) и язык (" + lang + ")."
+				if strings.HasSuffix(retryHint, "(") {
+					prompt += retryHint + lang + ")."
+				} else {
+					prompt += retryHint
+				}
 			}
 		}
 	}
@@ -694,12 +755,14 @@ func dailyRollingGeneralPending(t fileTask, now time.Time) bool {
 	return false
 }
 
-// horoscopeUnit — единица работы: дата, знак, язык, режим.
+// horoscopeUnit — единица работы: дата (день или понедельник недели), знак,
+// язык, режим и признак недельного прогноза.
 type horoscopeUnit struct {
-	date string
-	sign horoscopeSignDef
-	lang string
-	mode string // ru | draft | polish
+	date   string
+	sign   horoscopeSignDef
+	lang   string
+	mode   string // ru | draft | polish
+	weekly bool
 }
 
 // horoscopePendingUnits — очередь недостающих единиц в порядке приоритета:
@@ -744,6 +807,43 @@ func horoscopePendingUnits(cfg horoscopeTaskConfig, now time.Time) []horoscopeUn
 	return out
 }
 
+// horoscopeWeeklyPendingUnits — очередь недельных прогнозов: текущая неделя и
+// недели следующего месяца; внутри недели — RU, затем черновики, затем
+// вычитка, как у дней.
+func horoscopeWeeklyPendingUnits(cfg horoscopeTaskConfig, now time.Time) []horoscopeUnit {
+	out := make([]horoscopeUnit, 0)
+	for _, weekStart := range horoscopeWeekDates(now) {
+		var ru, drafts, polish []horoscopeUnit
+		for _, d := range horoscopeSigns {
+			if _, ok := horoscopeWeeklyRead(weekStart, "ru", d); !ok {
+				if !horoscopeWeeklyUnitCooling(weekStart, d.Idx, "ru") {
+					ru = append(ru, horoscopeUnit{date: weekStart, sign: d, lang: "ru", mode: "ru", weekly: true})
+				}
+				continue
+			}
+			for _, lang := range cfg.WeekLangs {
+				if lang == "ru" {
+					continue
+				}
+				f, ok := horoscopeWeeklyRead(weekStart, lang, d)
+				if !ok {
+					if !horoscopeWeeklyUnitCooling(weekStart, d.Idx, lang) {
+						drafts = append(drafts, horoscopeUnit{date: weekStart, sign: d, lang: lang, mode: "draft", weekly: true})
+					}
+					continue
+				}
+				if f.State != horoscopeStatePolish && !horoscopeWeeklyUnitCooling(weekStart, d.Idx, lang) {
+					polish = append(polish, horoscopeUnit{date: weekStart, sign: d, lang: lang, mode: "polish", weekly: true})
+				}
+			}
+		}
+		out = append(out, ru...)
+		out = append(out, drafts...)
+		out = append(out, polish...)
+	}
+	return out
+}
+
 // processHoroscopeRolling — один цикл дневных гороскопов по знакам в текущем
 // окне/приоритете. Вызывается после processDailyRolling; если общие ежедневные
 // прогнозы ещё не закончены — не начинаем (второй приоритет среди ежедневных).
@@ -763,8 +863,10 @@ func processHoroscopeRolling(t fileTask, now time.Time) error {
 		return nil
 	}
 	horoscopePrune(now, cfg.Past, cfg.Future)
+	horoscopePruneWeekly(now)
 
 	units := horoscopePendingUnits(cfg, now)
+	units = append(units, horoscopeWeeklyPendingUnits(cfg, now)...)
 	if len(units) == 0 {
 		return nil
 	}
@@ -806,9 +908,17 @@ func processHoroscopeRolling(t fileTask, now time.Time) error {
 			var gerr error
 			switch u.mode {
 			case "ru":
-				model, gerr = horoscopeProcessRU(cfg, u.date, u.sign)
+				if u.weekly {
+					model, gerr = horoscopeProcessWeekRU(cfg, u.date, u.sign)
+				} else {
+					model, gerr = horoscopeProcessRU(cfg, u.date, u.sign)
+				}
 			case "polish":
-				model, gerr = horoscopeProcessPolish(cfg, u.date, u.sign, u.lang)
+				if u.weekly {
+					model, gerr = horoscopeProcessWeekPolish(cfg, u.date, u.sign, u.lang)
+				} else {
+					model, gerr = horoscopeProcessPolish(cfg, u.date, u.sign, u.lang)
+				}
 			}
 			if release != nil {
 				release()
@@ -818,24 +928,46 @@ func processHoroscopeRolling(t fileTask, now time.Time) error {
 					// Расчётчик занят живым запросом — просто ждём следующий тик.
 					return result()
 				}
-				log.Printf("Гороскопы: %s %s %s (%s): %v", u.date, u.sign.Slug, u.lang, u.mode, gerr)
+				if u.weekly {
+					log.Printf("Гороскопы: неделя %s %s %s (%s): %v", u.date, u.sign.Slug, u.lang, u.mode, gerr)
+				} else {
+					log.Printf("Гороскопы: %s %s %s (%s): %v", u.date, u.sign.Slug, u.lang, u.mode, gerr)
+				}
 				if perr := dailyGemmaProbe(); perr != nil {
 					reportLLMErr(perr)
 					return perr
 				}
-				horoscopeMarkFail(u.date, u.sign.Idx, u.lang)
+				if u.weekly {
+					horoscopeWeeklyMarkFail(u.date, u.sign.Idx, u.lang)
+				} else {
+					horoscopeMarkFail(u.date, u.sign.Idx, u.lang)
+				}
 				lastErr = gerr
 				continue
 			}
-			log.Printf("Гороскопы: %s %s %s (%s): %s", u.date, u.sign.Slug, u.lang, u.mode, model)
+			if u.weekly {
+				log.Printf("Гороскопы: неделя %s %s %s (%s): %s", u.date, u.sign.Slug, u.lang, u.mode, model)
+			} else {
+				log.Printf("Гороскопы: %s %s %s (%s): %s", u.date, u.sign.Slug, u.lang, u.mode, model)
+			}
 			notified = false
 			continue
 		}
 		// Черновик Google — быстро, без слота LLM.
-		if err := horoscopeProcessDraft(u.date, u.sign, u.lang); err != nil {
-			log.Printf("Гороскопы: черновик %s %s %s: %v", u.date, u.sign.Slug, u.lang, err)
-			horoscopeMarkFail(u.date, u.sign.Idx, u.lang)
-			lastDraftErr = err
+		var derr error
+		if u.weekly {
+			derr = horoscopeProcessWeekDraft(u.date, u.sign, u.lang)
+		} else {
+			derr = horoscopeProcessDraft(u.date, u.sign, u.lang)
+		}
+		if derr != nil {
+			log.Printf("Гороскопы: черновик %s %s %s: %v", u.date, u.sign.Slug, u.lang, derr)
+			if u.weekly {
+				horoscopeWeeklyMarkFail(u.date, u.sign.Idx, u.lang)
+			} else {
+				horoscopeMarkFail(u.date, u.sign.Idx, u.lang)
+			}
+			lastDraftErr = derr
 			draftFail++
 			continue
 		}

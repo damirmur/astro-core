@@ -406,3 +406,261 @@ func TestHoroscopeDraftPolishGerman(t *testing.T) {
 		t.Fatalf("de-файл: %+v ok=%v", f, ok)
 	}
 }
+
+func TestHoroscopeWeekDatesWindow(t *testing.T) {
+	loc := dailySignLoc(dailyZoneMoscow)
+	// Вт 29.12.2026: текущая неделя 28.12 + недели января 2027 (пересекают
+	// январь); понедельник 01.02 уже не пересекает январь.
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, loc)
+	got := horoscopeWeekDates(now)
+	want := []string{"2026-12-28", "2027-01-04", "2027-01-11", "2027-01-18", "2027-01-25"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("недели на 29.12.2026: %v, ожидалось %v", got, want)
+	}
+	// Середина месяца: текущая неделя + все недели следующего месяца.
+	now = time.Date(2027, 1, 15, 10, 0, 0, 0, loc)
+	got = horoscopeWeekDates(now)
+	want = []string{"2027-01-11", "2027-02-01", "2027-02-08", "2027-02-15", "2027-02-22"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("недели на 15.01.2027: %v, ожидалось %v", got, want)
+	}
+	// Воскресенье относится к неделе с понедельника.
+	sun := time.Date(2027, 1, 3, 23, 0, 0, 0, loc)
+	if s := horoscopeWeekStartString(sun); s != "2026-12-28" {
+		t.Fatalf("воскресенье 03.01 -> %s, ожидалось 2026-12-28", s)
+	}
+	if _, ok := horoscopeParseWeekStart("2026-12-29"); ok {
+		t.Fatal("вторник не должен приниматься за начало недели")
+	}
+}
+
+func TestHoroscopePruneWeekly(t *testing.T) {
+	t.Setenv("HOROSCOPE_STORE_DIR", t.TempDir())
+	loc := dailySignLoc(dailyZoneMoscow)
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, loc)
+	for _, d := range []string{"2026-12-21", "2026-12-28", "2027-01-04", "2027-01-25", "2027-02-01"} {
+		if err := os.MkdirAll(horoscopeWeeklyDirPath(d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	horoscopePruneWeekly(now)
+	for _, d := range []string{"2026-12-21", "2027-02-01"} {
+		if _, err := os.Stat(horoscopeWeeklyDirPath(d)); !os.IsNotExist(err) {
+			t.Errorf("каталог недели %s не удалён", d)
+		}
+	}
+	for _, d := range []string{"2026-12-28", "2027-01-04", "2027-01-25"} {
+		if _, err := os.Stat(horoscopeWeeklyDirPath(d)); err != nil {
+			t.Errorf("каталог недели %s пропал: %v", d, err)
+		}
+	}
+}
+
+func TestHoroscopeWeeklyReadWriteAndAPI(t *testing.T) {
+	t.Setenv("HOROSCOPE_STORE_DIR", t.TempDir())
+	d := horoscopeSigns[7]
+	long := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 12)
+	short := strings.Repeat("Спокойная неделя. ", 20)
+	f := horoscopeWeeklyFile{
+		WeekStart: "2026-12-28", WeekEnd: "2027-01-03",
+		Sign: d.Idx, Slug: d.Slug, SignName: d.Ru, Lang: "ru",
+		State: horoscopeStateGemma, GeneratedAt: "2026-12-29T03:00:00Z",
+		Sections: horoscopeSections{General: long, Love: short, Work: short, Health: short},
+	}
+	if err := horoscopeWeeklyWrite(f); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := horoscopeWeeklyRead("2026-12-28", "ru", d)
+	if !ok || got.Sections.General != f.Sections.General || got.WeekEnd != "2027-01-03" {
+		t.Fatalf("чтение недели: %+v ok=%v", got, ok)
+	}
+	if _, ok := horoscopeWeeklyRead("2027-01-04", "ru", d); ok {
+		t.Fatal("чужой недели быть не должно")
+	}
+	rec := httptest.NewRecorder()
+	handleHoroscopeWeekly(rec, httptest.NewRequest(http.MethodGet, "/api/v1/horoscope/weekly?sign=scorpio&week=2026-12-28&lang=ru", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("код %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp horoscopeWeeklyResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || !resp.Ready || resp.Sections == nil || resp.WeekEnd != "2027-01-03" || resp.Sections.General != f.Sections.General {
+		t.Fatalf("ответ weekly: %+v", resp)
+	}
+	// EN-черновик не попадает в готовность для sitemap.
+	draft := f
+	draft.Lang, draft.SignName, draft.State = "en", d.En, horoscopeStateDraft
+	if err := horoscopeWeeklyWrite(draft); err != nil {
+		t.Fatal(err)
+	}
+	readReady := func(lang string) []string {
+		rec := httptest.NewRecorder()
+		handleHoroscopeReady(rec, httptest.NewRequest(http.MethodGet, "/api/v1/horoscope/ready?period=week&week=2026-12-28&lang="+lang, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ready %s: код %d", lang, rec.Code)
+		}
+		var out struct {
+			OK    bool     `json:"ok"`
+			Signs []string `json:"signs"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		if !out.OK {
+			t.Fatalf("ready %s: ok=false", lang)
+		}
+		return out.Signs
+	}
+	if got := readReady("ru"); len(got) != 1 || got[0] != "scorpio" {
+		t.Fatalf("ready ru: %v", got)
+	}
+	if got := readReady("en"); len(got) != 0 {
+		t.Fatalf("EN-черновик не должен попадать в ready: %v", got)
+	}
+	draft.State = horoscopeStatePolish
+	if err := horoscopeWeeklyWrite(draft); err != nil {
+		t.Fatal(err)
+	}
+	if got := readReady("en"); len(got) != 1 || got[0] != "scorpio" {
+		t.Fatalf("ready en polished: %v", got)
+	}
+	for _, u := range []string{
+		"/api/v1/horoscope/weekly?sign=unknown&week=2026-12-28&lang=ru",
+		"/api/v1/horoscope/weekly?sign=scorpio&week=2026-12-29&lang=ru",
+		"/api/v1/horoscope/weekly?sign=scorpio&week=2026-12-28&lang=xx",
+	} {
+		rec = httptest.NewRecorder()
+		handleHoroscopeWeekly(rec, httptest.NewRequest(http.MethodGet, u, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: код %d, ожидалось 400", u, rec.Code)
+		}
+	}
+}
+
+func TestHoroscopeWeekTaskLangsAndPending(t *testing.T) {
+	if got := horoscopeWeekTaskLangs(nil); len(got) != 2 || got[0] != "ru" || got[1] != "en" {
+		t.Fatalf("языки недель по умолчанию: %v", got)
+	}
+	if got := horoscopeWeekTaskLangs(map[string]any{"horoscope_weekly_languages": []any{"en", "fr", "de"}}); len(got) != 4 || got[0] != "ru" || got[1] != "en" || got[2] != "fr" || got[3] != "de" {
+		t.Fatalf("языки недель из параметра: %v", got)
+	}
+	t.Setenv("HOROSCOPE_STORE_DIR", t.TempDir())
+	horoscopeResetCooldowns()
+	loc := dailySignLoc(dailyZoneMoscow)
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, loc)
+	cfg := horoscopeParseTaskConfig(nil)
+	// Без файлов первыми идут RU-единицы недель, затем черновики.
+	units := horoscopeWeeklyPendingUnits(cfg, now)
+	if len(units) == 0 || !units[0].weekly || units[0].lang != "ru" || units[0].mode != "ru" {
+		t.Fatalf("первая единица недель: %+v", units[0])
+	}
+	// Готовое RU за 28.12 даёт EN-черновик, но не fr (пока не включён).
+	d := horoscopeSigns[7]
+	long := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 12)
+	short := strings.Repeat("Спокойная неделя. ", 20)
+	if err := horoscopeWeeklyWrite(horoscopeWeeklyFile{
+		WeekStart: "2026-12-28", WeekEnd: "2027-01-03", Sign: d.Idx, Slug: d.Slug, SignName: d.Ru, Lang: "ru",
+		State: horoscopeStateGemma, Sections: horoscopeSections{General: long, Love: short, Work: short, Health: short},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	units = horoscopeWeeklyPendingUnits(cfg, now)
+	foundDraft, foundFr := false, false
+	for _, u := range units {
+		if u.date == "2026-12-28" && u.sign.Idx == 7 && u.mode == "draft" {
+			if u.lang == "en" {
+				foundDraft = true
+			}
+			if u.lang == "fr" {
+				foundFr = true
+			}
+		}
+	}
+	if !foundDraft {
+		t.Fatal("нет EN-черновика для готового RU недели")
+	}
+	if foundFr {
+		t.Fatal("fr не должен генерироваться, пока не включён")
+	}
+}
+
+func TestHoroscopeProcessWeekRUAndPolish(t *testing.T) {
+	t.Setenv("HOROSCOPE_STORE_DIR", t.TempDir())
+	horoscopeResetCooldowns()
+	oldChat, oldModels, oldTr := horoscopeChat, horoscopeModelList, horoscopeTranslate
+	t.Cleanup(func() { horoscopeChat, horoscopeModelList, horoscopeTranslate = oldChat, oldModels, oldTr })
+
+	ruGeneral := strings.Repeat("Спокойная неделя располагает к внимательным решениям. ", 10)
+	ruShort := strings.Repeat("Спокойная неделя. ", 12)
+	enGeneral := strings.Repeat("A calm week supports careful decisions. ", 10)
+	enShort := strings.Repeat("A calm week. ", 12)
+	horoscopeModelList = func() []string { return []string{"test-model"} }
+	horoscopeChat = func(model, prompt string, maxTokens int, temp float64) (llmReply, error) {
+		if strings.Contains(prompt, "weekly horoscope") {
+			if !strings.Contains(prompt, "2026-12-28") || !strings.Contains(prompt, "Scorpio") {
+				return llmReply{}, fmt.Errorf("кривой недельный промпт вычитки")
+			}
+			b, _ := json.Marshal(map[string]string{
+				"general": enGeneral, "love": enShort, "work": enShort, "health": enShort,
+			})
+			return llmReply{Text: string(b)}, nil
+		}
+		if !strings.Contains(prompt, "Неделя: 2026-12-28 — 2027-01-03") || !strings.Contains(prompt, "2026-12-28, Понедельник") {
+			return llmReply{}, fmt.Errorf("в недельном промпте нет фактов недели")
+		}
+		b, _ := json.Marshal(map[string]string{
+			"general": ruGeneral, "love": ruShort, "work": ruShort, "health": ruShort,
+		})
+		return llmReply{Text: string(b)}, nil
+	}
+	var translated []string
+	horoscopeTranslate = func(text, lang string) (string, error) {
+		translated = append(translated, lang)
+		return strings.Repeat("A calm week. ", 20), nil
+	}
+	cfg := horoscopeTaskConfig{Enabled: true, WeekLangs: []string{"ru", "en"}, MaxTok: 4000, Temp: 0.6}
+	d := horoscopeSigns[7]
+	if _, err := horoscopeProcessWeekRU(cfg, "2026-12-28", d); err != nil {
+		t.Fatalf("RU неделя: %v", err)
+	}
+	ru, ok := horoscopeWeeklyRead("2026-12-28", "ru", d)
+	if !ok || ru.State != horoscopeStateGemma || ru.WeekEnd != "2027-01-03" || ru.Model != "test-model" {
+		t.Fatalf("RU-файл недели: %+v ok=%v", ru, ok)
+	}
+	if err := horoscopeProcessWeekDraft("2026-12-28", d, "en"); err != nil {
+		t.Fatalf("EN-черновик недели: %v", err)
+	}
+	if len(translated) != 4 || translated[0] != "en" {
+		t.Fatalf("переводы: %v", translated)
+	}
+	draft, ok := horoscopeWeeklyRead("2026-12-28", "en", d)
+	if !ok || draft.State != horoscopeStateDraft {
+		t.Fatalf("EN-черновик недели: %+v ok=%v", draft, ok)
+	}
+	if _, err := horoscopeProcessWeekPolish(cfg, "2026-12-28", d, "en"); err != nil {
+		t.Fatalf("EN-вычитка недели: %v", err)
+	}
+	en, ok := horoscopeWeeklyRead("2026-12-28", "en", d)
+	if !ok || en.State != horoscopeStatePolish || en.SignName != "Scorpio" {
+		t.Fatalf("EN-вычитка недели: %+v ok=%v", en, ok)
+	}
+}
+
+func TestHoroscopeWeeklyCooldownIsolated(t *testing.T) {
+	horoscopeResetCooldowns()
+	horoscopeMarkFail("2026-12-29", 7, "en")
+	if horoscopeWeeklyUnitCooling("2026-12-29", 7, "en") {
+		t.Fatal("дневной кулдаун не должен блокировать недельную единицу")
+	}
+	if !horoscopeUnitCooling("2026-12-29", 7, "en") {
+		t.Fatal("дневной кулдаун должен действовать на дневную единицу")
+	}
+	horoscopeWeeklyMarkFail("2026-12-28", 7, "en")
+	if horoscopeUnitCooling("2026-12-28", 7, "en") {
+		t.Fatal("недельный кулдаун не должен блокировать дневную единицу")
+	}
+	if !horoscopeWeeklyUnitCooling("2026-12-28", 7, "en") {
+		t.Fatal("недельный кулдаун должен действовать на недельную единицу")
+	}
+	horoscopeResetCooldowns()
+}

@@ -88,6 +88,36 @@ func handleHoroscopeReady(w http.ResponseWriter, r *http.Request) {
 		writeDailyJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "lang: неподдерживаемый язык"})
 		return
 	}
+	// period=week — готовность недельных прогнозов (week=понедельник или
+	// текущая неделя по Москве); без него — дневные, как раньше.
+	if strings.EqualFold(strings.TrimSpace(q.Get("period")), "week") || strings.TrimSpace(q.Get("week")) != "" {
+		week := strings.TrimSpace(q.Get("week"))
+		if week == "" {
+			week = horoscopeWeekStartString(time.Now())
+		}
+		start, ok := horoscopeParseWeekStart(week)
+		if !ok {
+			writeDailyJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "week должна быть датой понедельника YYYY-MM-DD"})
+			return
+		}
+		weekStart := start.Format("2006-01-02")
+		signs := make([]string, 0, len(horoscopeSigns))
+		for _, d := range horoscopeSigns {
+			f, ok := horoscopeWeeklyRead(weekStart, lang, d)
+			if !ok {
+				continue
+			}
+			if lang != "ru" && f.State != horoscopeStatePolish {
+				continue
+			}
+			signs = append(signs, d.Slug)
+		}
+		writeDailyJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "period": "week", "week_start": weekStart,
+			"week_end": horoscopeWeekEndString(start), "lang": lang, "signs": signs,
+		})
+		return
+	}
 	loc := dailySignLoc(dailyZoneMoscow)
 	date := strings.TrimSpace(q.Get("date"))
 	if date == "" {
