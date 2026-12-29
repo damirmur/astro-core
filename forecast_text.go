@@ -4,7 +4,7 @@ package main
 //
 // Тексты хранятся отдельно от фактов: texts.ru.json и texts.en.json рядом с
 // facts.json. Каждый юнит — годовой (summary, highlights, spheres, advice)
-// или месячный (summary, highlights). Английский получается переводом
+// или месячный (summary, highlights, spheres). Английский получается переводом
 // русского через тот же сервис, что и /api/translate.
 
 import (
@@ -647,8 +647,8 @@ const forecastDefaultYearPrompt = `Ты — опытный астролог. С�
 const forecastDefaultMonthPrompt = `Ты — опытный астролог. Составь прогноз на {{PERIOD}} для {{SUBJECT}}.
 Данные (факты месяца): {{DATA}}
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
-{"summary":"связный текст 200–500 символов — только главная тема месяца, без дат, периодов и названий конфигураций","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}]}
-Правила: summary — 1 абзац о главной теме месяца и общем смысле ключевых влияний (major/key и поле meaning — как основа, без дат, периодов from–to, пиков peak и названий конфигураций: они уже выводятся в highlights); не дублируй список событий и не выдумывай отсутствующие в JSON; highlights — 2–4 события, fact — id из events, дата совпадает, точная дата — пик или начало влияния, пиши о периоде. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+{"summary":"связный текст 200–500 символов — только главная тема месяца, без дат, периодов и названий конфигураций","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."}}
+Правила: summary — 1 абзац о главной теме месяца и общем смысле ключевых влияний (major/key и поле meaning — как основа, без дат, периодов from–to, пиков peak и названий конфигураций: они уже выводятся в highlights); не дублируй список событий и не выдумывай отсутствующие в JSON; highlights — 2–4 события, fact — id из events, дата совпадает, точная дата — пик или начало влияния, пиши о периоде; spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах месяца, по 90–220 символов, в каждой свяжи тему с подходящими событиями/конфигурациями/именными аспектами и при необходимости назови период или пик. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
 
 func forecastReadPrompt(file, fallback string) string {
 	if data, err := os.ReadFile(file); err == nil && len(bytes.TrimSpace(data)) > 0 {
@@ -760,8 +760,7 @@ func forecastParseMonthDraft(reply string, facts []ForecastFact) (ForecastTextUn
 	if !ok {
 		return ForecastTextUnit{}, false
 	}
-	// У месяца только summary и highlights.
-	unit.Spheres = nil
+	// У месяца summary, highlights и spheres; совета нет.
 	unit.Advice = ""
 	return unit, true
 }
