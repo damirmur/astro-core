@@ -114,11 +114,9 @@ func forecastRunUnit(ctx context.Context, prompt string, facts []ForecastFact, m
 	unit.Summary = strings.TrimSpace(unit.Summary)
 	unit.Advice = strings.TrimSpace(unit.Advice)
 	unit.Highlights = forecastNormalizeHighlights(unit.Highlights, facts)
+	unit.Spheres = forecastCleanSpheres(unit.Spheres)
 	if monthly {
-		unit.Spheres = nil
 		unit.Advice = ""
-	} else {
-		unit.Spheres = forecastCleanSpheres(unit.Spheres)
 	}
 	return unit, model, nil
 }

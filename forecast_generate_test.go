@@ -36,13 +36,11 @@ func TestForecastGenerateTextsWithStubs(t *testing.T) {
 				{Date: "2027-01-01", Text: "Ключевое событие периода с опорой на факт."},
 			},
 			Advice: "Совет на период без лишних обещаний.",
-		}
-		if !monthly {
-			u.Spheres = map[string]string{
+			Spheres: map[string]string{
 				"career": "Карьера и дело в этом периоде опираются на факты.",
 				"money":  "Деньги и ресурсы в этом периоде опираются на факты.",
 				"bogus":  "Эту сферу валидатор должен выбросить.",
-			}
+			},
 		}
 		if len(facts) > 0 {
 			f := facts[0]
@@ -87,6 +85,15 @@ func TestForecastGenerateTextsWithStubs(t *testing.T) {
 	}
 	if _, ok := ru.General.Year.Spheres["bogus"]; ok {
 		t.Fatal("неизвестная сфера не выброшена")
+	}
+	if ru.General.Months["1"].Spheres["career"] == "" || ru.General.Months["1"].Spheres["bogus"] != "" {
+		t.Fatalf("сферы месяца не сохранены/не очищены: %+v", ru.General.Months["1"].Spheres)
+	}
+	if ru.General.Months["1"].Advice != "" {
+		t.Fatal("совет месяца должен очищаться")
+	}
+	if en.General.Months["1"].Spheres["career"] == "" {
+		t.Fatalf("сферы месяца не переведены: %+v", en.General.Months["1"].Spheres)
 	}
 	if ru.General.Year.Highlights[0].Fact == "" {
 		t.Fatal("ссылка на факт не сохранилась")
@@ -158,5 +165,35 @@ func TestForecastVariantPopularAndSchool(t *testing.T) {
 	// Дефолтные пути не ломаются.
 	if !strings.Contains(forecastTextsPathVariant(2027, "ru", ForecastVariant{Style: "astro", School: "free"}), "texts.ru.json") {
 		t.Fatal("дефолтный путь текстов изменился")
+	}
+}
+
+func TestForecastMonthSpheresPromptAndParse(t *testing.T) {
+	facts := &ForecastFacts{Year: 2027}
+	facts.Months = map[string]ForecastUnitFacts{"1": {Events: []ForecastFact{{ID: "e1", Date: "2027-01-10", Type: "aspect"}}}}
+	p := forecastMonthPrompt(facts, nil, 1)
+	if !strings.Contains(p, `"spheres"`) || !strings.Contains(p, "career") || !strings.Contains(p, "growth") {
+		t.Fatalf("в месячном промпте нет сфер: %.400s", p)
+	}
+	if strings.Contains(p, `"advice"`) {
+		t.Fatal("в месячном промпте не должно быть advice")
+	}
+	unit, ok := forecastParseMonthDraft(`{"summary":"Тема месяца.","highlights":[{"date":"2027-01-10","fact":"e1","text":"Событие месяца."}],"spheres":{"career":"Карьера опирается на событие января.","bogus":"лишнее"},"advice":"Совет."}`, facts.Months["1"].Events)
+	if !ok {
+		t.Fatal("месячный JSON не разобрался")
+	}
+	if unit.Spheres["career"] == "" || unit.Spheres["bogus"] != "" {
+		t.Fatalf("сферы месяца не очищены: %+v", unit.Spheres)
+	}
+	if unit.Advice != "" {
+		t.Fatalf("совет месяца не вычищен: %q", unit.Advice)
+	}
+}
+
+func TestForecastDefaultMonthPromptMentionsSpheres(t *testing.T) {
+	for _, tmpl := range []string{forecastDefaultMonthPrompt, forecastDefaultPersonalMonthPrompt} {
+		if !strings.Contains(tmpl, `"spheres"`) || !strings.Contains(tmpl, "career") || !strings.Contains(tmpl, "growth") {
+			t.Fatal("запасной месячный промпт не требует сфер")
+		}
 	}
 }
