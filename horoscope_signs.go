@@ -16,6 +16,7 @@ import (
 const (
 	horoscopeSchema      = 1
 	horoscopeDailyDir    = "daily"
+	horoscopeWeeklyDir   = "weekly"
 	horoscopeStateGemma  = "gemma"
 	horoscopeStateDraft  = "google_draft"
 	horoscopeStatePolish = "polished"
@@ -103,4 +104,15 @@ func horoscopeDailyPath(date, lang, slug string) string {
 // horoscopeDailyDirPath — каталог дня (для очистки устаревших дат).
 func horoscopeDailyDirPath(date string) string {
 	return filepath.Join(horoscopeStoreDir(), horoscopeDailyDir, date)
+}
+
+// horoscopeWeeklyPath — файл недельного прогноза знака:
+// <store>/weekly/<YYYY-MM-DD>/<lang>/<slug>.json (дата — понедельник недели).
+func horoscopeWeeklyPath(weekStart, lang, slug string) string {
+	return filepath.Join(horoscopeStoreDir(), horoscopeWeeklyDir, weekStart, lang, slug+".json")
+}
+
+// horoscopeWeeklyDirPath — каталог недели (для очистки устаревших недель).
+func horoscopeWeeklyDirPath(weekStart string) string {
+	return filepath.Join(horoscopeStoreDir(), horoscopeWeeklyDir, weekStart)
 }
