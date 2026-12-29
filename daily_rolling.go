@@ -11,6 +11,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,6 +37,14 @@ const (
 	dailyRollingPastDays    = 1
 
 	dailyGoogleTimeout = 30 * time.Second
+)
+
+// Ретраи бесплатного Google Translate: эндпоинт периодически отдаёт 200 с
+// пустым переводом ([null]/[""]) или битым JSON — одна неудачная попытка не
+// должна ронять черновик и час держать единицу в кулдауне.
+var (
+	dailyGoogleAttempts   = 3
+	dailyGoogleRetryDelay = 400 * time.Millisecond
 )
 
 // dailyGoogleEndpoint — база неофициального бесплатного Google Translate
@@ -338,40 +347,93 @@ func dailyGoogleTranslate(text, lang string) (string, error) {
 	// 600 рун кириллицы ≈ 3,6 КБ URL-encoded — безопасно для GET Google.
 	chunks := dailyTextChunks(text, 600)
 	out := make([]string, 0, len(chunks))
+	client := &http.Client{Timeout: dailyGoogleTimeout}
 	for _, ch := range chunks {
-		u := fmt.Sprintf("%s&sl=ru&tl=%s&q=%s",
-			dailyGoogleEndpoint, url.QueryEscape(to), url.QueryEscape(ch))
-		client := &http.Client{Timeout: dailyGoogleTimeout}
-		resp, err := client.Get(u)
+		tr, err := dailyGoogleTranslateChunk(client, ch, to)
 		if err != nil {
-			return "", fmt.Errorf("google translate: %w", err)
-		}
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return "", fmt.Errorf("google translate: HTTP %d", resp.StatusCode)
-		}
-		var arr []any
-		if err := json.Unmarshal(raw, &arr); err != nil || len(arr) == 0 {
-			return "", fmt.Errorf("google translate: плохой ответ")
-		}
-		var tr string
-		switch v := arr[0].(type) {
-		case string:
-			tr = v
-		case []any:
-			if len(v) > 0 {
-				if s, ok := v[0].(string); ok {
-					tr = s
-				}
-			}
-		}
-		if strings.TrimSpace(tr) == "" {
-			return "", fmt.Errorf("google translate: пустой перевод")
+			return "", err
 		}
 		out = append(out, tr)
 	}
 	return strings.Join(out, "\n\n"), nil
+}
+
+// dailyGoogleTranslateChunk переводит один кусок с ретраями на транзиентные
+// сбои (сеть, 429/5xx, битый JSON, пустой перевод). Общий дедлайн на все
+// попытки — dailyGoogleTimeout, чтобы зависший Google не блокировал тик.
+func dailyGoogleTranslateChunk(client *http.Client, chunk, to string) (string, error) {
+	u := fmt.Sprintf("%s&sl=ru&tl=%s&q=%s",
+		dailyGoogleEndpoint, url.QueryEscape(to), url.QueryEscape(chunk))
+	ctx, cancel := context.WithTimeout(context.Background(), dailyGoogleTimeout)
+	defer cancel()
+	attempts := dailyGoogleAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		tr, retry, err := dailyGoogleTranslateOnce(ctx, client, u)
+		if err == nil {
+			return tr, nil
+		}
+		lastErr = err
+		if !retry || attempt == attempts || ctx.Err() != nil {
+			break
+		}
+		timer := time.NewTimer(dailyGoogleRetryDelay * time.Duration(attempt))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", lastErr
+		case <-timer.C:
+		}
+	}
+	return "", lastErr
+}
+
+func dailyGoogleTranslateOnce(ctx context.Context, client *http.Client, u string) (string, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", false, fmt.Errorf("google translate: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", ctx.Err() == nil, fmt.Errorf("google translate: %w", err)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		retry := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		return "", retry, fmt.Errorf("google translate: HTTP %d", resp.StatusCode)
+	}
+	var arr []any
+	if err := json.Unmarshal(raw, &arr); err != nil || len(arr) == 0 {
+		return "", true, fmt.Errorf("google translate: плохой ответ (%s)", dailyGoogleBodySnippet(raw))
+	}
+	var tr string
+	switch v := arr[0].(type) {
+	case string:
+		tr = v
+	case []any:
+		if len(v) > 0 {
+			if s, ok := v[0].(string); ok {
+				tr = s
+			}
+		}
+	}
+	if strings.TrimSpace(tr) == "" {
+		return "", true, fmt.Errorf("google translate: пустой перевод (%s)", dailyGoogleBodySnippet(raw))
+	}
+	return tr, false, nil
+}
+
+func dailyGoogleBodySnippet(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	r := []rune(s)
+	if len(r) > 120 {
+		s = string(r[:120]) + "…"
+	}
+	return fmt.Sprintf("%q", s)
 }
 
 // dailyTextChunks режет текст по абзацам/предложениям на куски не длиннее max
@@ -740,7 +802,7 @@ func dailyRollingMissingDrafts(targets []dailyRollingTarget, city string, langs 
 				continue
 			}
 			for _, lang := range langs {
-				if lang == "ru" {
+				if lang == "ru" || dailyUnitCooling(tg.off, d, lang) {
 					continue
 				}
 				if strings.TrimSpace(dd.Interpretations[lang]) == "" {
@@ -1082,6 +1144,7 @@ func processDailyRolling(t fileTask, now time.Time) error {
 			}
 			if err := dailyRollingProcessDraft(unit, city); err != nil {
 				log.Printf("Задачи: %s — Google-черновик %s %s UTC%+d: %v", t.ID, unit.lang, unit.date, unit.tg.off, err)
+				dailyMarkUnitFail(unit.tg.off, unit.date, unit.lang)
 				continue
 			}
 			progress = true

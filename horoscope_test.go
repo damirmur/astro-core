@@ -329,6 +329,23 @@ func TestHandleHoroscopeReady(t *testing.T) {
 	}
 }
 
+func TestHoroscopeRollingResult(t *testing.T) {
+	gemma := fmt.Errorf("gemma: таймаут")
+	draft := fmt.Errorf("google translate: пустой перевод")
+	if got := horoscopeRollingResult(gemma, draft, 5, 1); got != gemma {
+		t.Fatalf("ошибка Gemma должна побеждать: %v", got)
+	}
+	if got := horoscopeRollingResult(nil, draft, 5, 1); got != nil {
+		t.Fatalf("единичный сбой черновика при успешных других не валит таймер: %v", got)
+	}
+	if got := horoscopeRollingResult(nil, draft, 0, 3); got != draft {
+		t.Fatalf("все черновики упали — ошибка: %v", got)
+	}
+	if got := horoscopeRollingResult(nil, nil, 3, 0); got != nil {
+		t.Fatalf("без ошибок: %v", got)
+	}
+}
+
 func TestHoroscopePolishPromptLanguages(t *testing.T) {
 	p := horoscopePolishPrompt("Scorpio", "2026-12-29", "fr", `{"general":"x"}`, `{"general":"y"}`)
 	for _, want := range []string{"in French", "Scorpio", "2026-12-29", `{"general":"x"}`, `{"general":"y"}`} {
