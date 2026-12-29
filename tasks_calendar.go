@@ -1494,77 +1494,39 @@ func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmRe
 // chatCompleteLLMExCtx — вызов ежедневного контура (Gemma): daily.llm.* и
 // dailyKey() (DAILY_LLM_API_KEY/LOCAL_LLM_API_KEY). Здесь ничего не меняется.
 func chatCompleteLLMExCtx(ctx context.Context, model, prompt string, maxTokens int, temp float64) (llmReply, error) {
+	baseURL, _ := dailyLLMConfig()
+	return chatCompleteLLMOpts(ctx, baseURL, dailyKey(), model, prompt, maxTokens, temp, nil)
+}
+
+// chatCompleteLLMOpts — вызов chat/completions с явными адресом/ключом и
+// необязательным response_format (JSON Schema, llama-server).
+func chatCompleteLLMOpts(ctx context.Context, baseURL, key, model, prompt string, maxTokens int, temp float64, responseFormat any) (llmReply, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key := dailyKey()
 	if key == "" {
 		return llmReply{}, fmt.Errorf("не задан DAILY_LLM_API_KEY")
 	}
-	baseURL, _ := dailyLLMConfig()
 	if strings.TrimSpace(baseURL) == "" {
 		return llmReply{}, fmt.Errorf("не задан адрес ИИ в bl_site_defaults (daily.llm.base_url / ai.default.base_url)")
 	}
 	if strings.TrimSpace(model) == "" {
 		return llmReply{}, fmt.Errorf("не задана модель в bl_site_defaults (daily.llm.models / ai.default.model)")
 	}
-	return chatCompleteAt(ctx, baseURL, key, model, prompt, maxTokens, temp)
-}
-
-// chatCompleteLLMEngineCtx — chat/completions движка годовых прогнозов.
-// routerai (по умолчанию) — ai.default.base_url/model + ROUTERAI_API_KEY;
-// local — daily.llm.* (Gemma) + LOCAL_LLM_API_KEY. Профили и ключи не смешиваются.
-func chatCompleteLLMEngineCtx(ctx context.Context, engine, model, prompt string, maxTokens int, temp float64) (llmReply, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	e, ok := llmEngineOf(engine)
-	if !ok {
-		return llmReply{}, fmt.Errorf("неизвестный движок ИИ: %q", engine)
-	}
-	var key, baseURL, baseErr, keyErr, modelErr string
-	if e == llmEngineLocal {
-		key = localKey()
-		keyErr = "не задан LOCAL_LLM_API_KEY"
-		baseURL, _ = localLLMConfig()
-		baseErr = "не задан адрес локальной модели в bl_site_defaults (daily.llm.base_url)"
-		modelErr = "не задана модель локальной Gemma в bl_site_defaults (daily.llm.models)"
-	} else {
-		key = routeraiKey()
-		keyErr = "не задан ROUTERAI_API_KEY (или AI_DEFAULT_KEY)"
-		baseURL, _ = routeraiLLMConfig()
-		baseErr = "не задан адрес RouterAI в bl_site_defaults (ai.default.base_url)"
-		modelErr = "не задана модель RouterAI в bl_site_defaults (ai.default.model)"
-	}
-	if key == "" {
-		return llmReply{}, fmt.Errorf("%s", keyErr)
-	}
-	if strings.TrimSpace(baseURL) == "" {
-		return llmReply{}, fmt.Errorf("%s", baseErr)
-	}
-	if e == llmEngineLocal && !dailyLocalLLMBase(baseURL) {
-		// site-cloud отдаёт daily.llm.* с фолбэком на ai.default.*, если
-		// daily.llm не задан: не отправляем локальный ключ на RouterAI.
-		return llmReply{}, fmt.Errorf("движок local: daily.llm.base_url должен быть локальным или приватным (%s)", baseURL)
-	}
-	if strings.TrimSpace(model) == "" {
-		return llmReply{}, fmt.Errorf("%s", modelErr)
-	}
-	return chatCompleteAt(ctx, baseURL, key, model, prompt, maxTokens, temp)
-}
-
-// chatCompleteAt — один POST /chat/completions к выбранному профилю.
-func chatCompleteAt(ctx context.Context, baseURL, key, model, prompt string, maxTokens int, temp float64) (llmReply, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	body, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"model":       model,
 		"messages":    []map[string]string{{"role": "user", "content": prompt}},
 		"max_tokens":  maxTokens,
 		"temperature": temp,
 		"stream":      false,
-	})
+	}
+	if responseFormat != nil {
+		payload["response_format"] = responseFormat
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return llmReply{}, fmt.Errorf("%s: не удалось собрать запрос: %v", model, err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, llmURL(baseURL, "/chat/completions"), bytes.NewReader(body))
 	if err != nil {
 		return llmReply{}, err
@@ -1613,6 +1575,48 @@ func chatCompleteAt(ctx context.Context, baseURL, key, model, prompt string, max
 		CompletionTokens: parsed.Usage.CompletionTokens,
 		CachedTokens:     parsed.Usage.PromptTokensDetails.CachedTokens,
 	}, nil
+}
+
+// chatCompleteLLMEngineCtx — chat/completions движка годовых прогнозов.
+// routerai (по умолчанию) — ai.default.base_url/model + ROUTERAI_API_KEY;
+// local — daily.llm.* (Gemma) + LOCAL_LLM_API_KEY. Профили и ключи не смешиваются.
+func chatCompleteLLMEngineCtx(ctx context.Context, engine, model, prompt string, maxTokens int, temp float64) (llmReply, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e, ok := llmEngineOf(engine)
+	if !ok {
+		return llmReply{}, fmt.Errorf("неизвестный движок ИИ: %q", engine)
+	}
+	var key, baseURL, baseErr, keyErr, modelErr string
+	if e == llmEngineLocal {
+		key = localKey()
+		keyErr = "не задан LOCAL_LLM_API_KEY"
+		baseURL, _ = localLLMConfig()
+		baseErr = "не задан адрес локальной модели в bl_site_defaults (daily.llm.base_url)"
+		modelErr = "не задана модель локальной Gemma в bl_site_defaults (daily.llm.models)"
+	} else {
+		key = routeraiKey()
+		keyErr = "не задан ROUTERAI_API_KEY (или AI_DEFAULT_KEY)"
+		baseURL, _ = routeraiLLMConfig()
+		baseErr = "не задан адрес RouterAI в bl_site_defaults (ai.default.base_url)"
+		modelErr = "не задана модель RouterAI в bl_site_defaults (ai.default.model)"
+	}
+	if key == "" {
+		return llmReply{}, fmt.Errorf("%s", keyErr)
+	}
+	if strings.TrimSpace(baseURL) == "" {
+		return llmReply{}, fmt.Errorf("%s", baseErr)
+	}
+	if e == llmEngineLocal && !dailyLocalLLMBase(baseURL) {
+		// site-cloud отдаёт daily.llm.* с фолбэком на ai.default.*, если
+		// daily.llm не задан: не отправляем локальный ключ на RouterAI.
+		return llmReply{}, fmt.Errorf("движок local: daily.llm.base_url должен быть локальным или приватным (%s)", baseURL)
+	}
+	if strings.TrimSpace(model) == "" {
+		return llmReply{}, fmt.Errorf("%s", modelErr)
+	}
+	return chatCompleteLLMOpts(ctx, baseURL, key, model, prompt, maxTokens, temp, nil)
 }
 
 func interpretWithPrompt(p map[string]any, prompt string) (string, string, error) {

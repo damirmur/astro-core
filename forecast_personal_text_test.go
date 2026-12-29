@@ -15,6 +15,7 @@ func TestForecastPersonalTextsWithStubs(t *testing.T) {
 		t.Skip("нет каталога эфемерид")
 	}
 	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	t.Setenv("FORECAST_LLM_MODE", "legacy")
 	calc := astro.NewCalculator(GetEphePath())
 	defer calc.Close()
 	ctx := context.Background()
@@ -106,6 +107,7 @@ func TestForecastPersonalSemanticParse(t *testing.T) {
 
 func TestForecastPersonalPromptHasSignForecast(t *testing.T) {
 	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	t.Setenv("FORECAST_LLM_MODE", "legacy")
 	// Без файлов знака sign_forecast = null, промпт всё равно строится.
 	f := &PersonalForecastFacts{Year: 2027, AscSign: 5, SunSign: 2, Months: map[string]PersonalUnitFacts{"1": {}}}
 	p := forecastPersonalYearPrompt(f)

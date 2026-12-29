@@ -85,8 +85,11 @@ func forecastLoadTexts(year int, lang string) *ForecastTextsFile {
 }
 
 // forecastPromptEvent — компактное событие для промпта (человекочитаемо).
+// В structured-режиме вместо длинного ID в промпт идёт короткий номер N
+// (1..len(events)); обратное сопоставление делает код.
 type forecastPromptEvent struct {
-	ID     string  `json:"id"`
+	ID     string  `json:"id,omitempty"`
+	N      int     `json:"n,omitempty"`
 	Date   string  `json:"date"`
 	Type   string  `json:"type"`
 	Planet string  `json:"planet,omitempty"`
@@ -217,9 +220,19 @@ func forecastFactToPrompt(f ForecastFact) forecastPromptEvent {
 }
 
 func forecastPromptEvents(facts []ForecastFact) []forecastPromptEvent {
+	return forecastPromptEventsEx(facts, false)
+}
+
+// forecastPromptEventsEx: short=true заменяет длинные id на номера n=1..N.
+func forecastPromptEventsEx(facts []ForecastFact, short bool) []forecastPromptEvent {
 	out := make([]forecastPromptEvent, 0, len(facts))
-	for _, f := range facts {
-		out = append(out, forecastFactToPrompt(f))
+	for i, f := range facts {
+		pe := forecastFactToPrompt(f)
+		if short {
+			pe.ID = ""
+			pe.N = i + 1
+		}
+		out = append(out, pe)
 	}
 	return out
 }
@@ -611,8 +624,12 @@ func forecastPromptKeyNamedAspects(ivs []ForecastNamedAspect) []ForecastNamedAsp
 
 // forecastPromptData — payload для промпта: единый JSON с полями юнита.
 func forecastPromptData(unit ForecastUnitFacts, configs []ForecastConfigInterval, named []ForecastNamedAspect, retros []ForecastRetrograde, jones *astro.JonesFigure) string {
+	return forecastPromptDataEx(unit, configs, named, retros, jones, false)
+}
+
+func forecastPromptDataEx(unit ForecastUnitFacts, configs []ForecastConfigInterval, named []ForecastNamedAspect, retros []ForecastRetrograde, jones *astro.JonesFigure, shortEvents bool) string {
 	payload := map[string]any{
-		"events": forecastPromptEvents(unit.Events),
+		"events": forecastPromptEventsEx(unit.Events, shortEvents),
 	}
 	if len(configs) > 0 {
 		payload["configurations"] = forecastPromptConfigs(configs)
