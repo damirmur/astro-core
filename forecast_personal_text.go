@@ -484,7 +484,7 @@ func forecastSemanticBand(score int) string {
 
 // forecastCallPersonalUnitLLM — вызов модели для личного юнита.
 func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (PersonalTextUnit, string, error) {
-	models := resolveChatModels()
+	models := resolveChatModelsCtx(ctx)
 	if len(models) == 0 {
 		return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
 	}
@@ -596,7 +596,7 @@ func forecastRunPersonalUnit(ctx context.Context, f *PersonalForecastFacts, mont
 		legacyPrompt = forecastPersonalMonthPromptEx(f, month, opts)
 		facts = f.Months[strconv.Itoa(month)].Events
 	}
-	if forecastPersonalLLMCallIsStub() || !forecastStructuredEnabled() {
+	if forecastPersonalLLMCallIsStub() || !forecastStructuredEnabledCtx(ctx) {
 		return forecastPersonalLLMCall(ctx, legacyPrompt, facts, monthly, usage)
 	}
 	var basePrompt string

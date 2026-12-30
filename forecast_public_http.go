@@ -79,6 +79,20 @@ func forecastParseYearParam(r *http.Request) (int, error) {
 	return y, nil
 }
 
+// forecastPublicRunningProgress — активная публичная генерация варианта:
+// облачная (год|стиль|школа) или локальная (|local).
+func forecastPublicRunningProgress(year int, variant ForecastVariant) (*forecastProgress, bool) {
+	base := forecastPublicKey(year, variant)
+	for _, k := range []string{base, base + "|local"} {
+		if pv, ok := forecastRunningJobs.Load(k); ok {
+			if p, ok := pv.(*forecastProgress); ok {
+				return p, true
+			}
+		}
+	}
+	return nil, false
+}
+
 func handleForecastPublicStatus(w http.ResponseWriter, r *http.Request) {
 	year, err := forecastParseYearParam(r)
 	if err != nil {
@@ -88,10 +102,8 @@ func handleForecastPublicStatus(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	variant := forecastNormalizeVariant(q.Get("style"), q.Get("school"))
 	lang := forecastPublicLang(q.Get("lang"))
-	key := forecastPublicKey(year, variant)
 	if lang == "ru" || lang == "en" {
-		if pv, ok := forecastRunningJobs.Load(key); ok {
-			p := pv.(*forecastProgress)
+		if p, ok := forecastPublicRunningProgress(year, variant); ok {
 			stage, done, total := p.snapshot()
 			forecastHTTPJSON(w, http.StatusOK, forecastPublicStatus{
 				OK: true, Exists: false, Running: true, Stage: stage, Done: done, Total: total,
@@ -214,6 +226,7 @@ type forecastPublicGenerateReq struct {
 	School  string `json:"school"`
 	Persona string `json:"persona"`
 	Lang    string `json:"lang"`
+	Local   bool   `json:"local"`
 }
 
 func forecastReadPublicGenReq(r *http.Request) forecastPublicGenerateReq {
@@ -239,6 +252,12 @@ func forecastReadPublicGenReq(r *http.Request) forecastPublicGenerateReq {
 	if req.Persona == "" {
 		req.Persona = q.Get("persona")
 	}
+	if !req.Local {
+		switch strings.ToLower(strings.TrimSpace(q.Get("local"))) {
+		case "1", "true", "yes":
+			req.Local = true
+		}
+	}
 	return req
 }
 
@@ -254,8 +273,25 @@ func handleForecastPublicGenerate(w http.ResponseWriter, r *http.Request) {
 		year = time.Now().Year()
 	}
 	variant := forecastNormalizeVariant(req.Style, req.School)
-	key := forecastPublicKey(year, variant)
+	baseKey := forecastPublicKey(year, variant)
+	key := baseKey
+	if req.Local {
+		key = baseKey + "|local"
+		// Локальная генерация не должна присоединяться к облачной и
+		// получить её результат как «локальный» (и наоборот).
+		if _, busy := forecastPublicGenMu.Load(baseKey); busy {
+			writeJSONError(w, http.StatusConflict, "Идёт облачная генерация этого прогноза; повторите позже")
+			return
+		}
+	} else if _, busy := forecastPublicGenMu.Load(baseKey + "|local"); busy {
+		writeJSONError(w, http.StatusConflict, "Идёт локальная генерация этого прогноза; повторите позже")
+		return
+	}
 	if _, busy := forecastPublicGenMu.LoadOrStore(key, struct{}{}); busy {
+		if req.Local {
+			writeJSONError(w, http.StatusConflict, "Локальная генерация этого прогноза уже выполняется")
+			return
+		}
 		forecastHTTPJSON(w, http.StatusOK, map[string]any{"ok": true, "already_running": true, "year": year,
 			"style": variant.Style, "school": variant.School})
 		return
@@ -267,15 +303,29 @@ func handleForecastPublicGenerate(w http.ResponseWriter, r *http.Request) {
 	defer forecastRunningJobs.Delete(key)
 	progress.set("facts", 0, 0)
 
+	// local=1 — генерация локальной моделью из articles.llm.* (bl_site_defaults),
+	// без фолбэка на облачный API; для admin (проверяется в site-cloud).
+	genCtx := r.Context()
+	if req.Local {
+		base, models, cfgErr := forecastLocalModelConfig()
+		if cfgErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, cfgErr.Error())
+			return
+		}
+		genCtx = withForecastLLMOverride(genCtx, &forecastLLMOverride{
+			BaseURL: base, Models: models, Key: localKey(),
+		})
+	}
+
 	calc := astro.NewCalculator(GetEphePath())
 	defer calc.Close()
-	if err := forecastEnsureFacts(r.Context(), calc, year, false); err != nil {
+	if err := forecastEnsureFacts(genCtx, calc, year, false); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("факты года: %v", err))
 		return
 	}
 	opts := ForecastPromptOptions{Variant: variant, PersonaPrompt: strings.TrimSpace(req.Persona)}
 	progress.set("ru", 0, 169)
-	ctx := forecastWithProgress(r.Context(), progress)
+	ctx := forecastWithProgress(genCtx, progress)
 	n, usage, err := forecastGenerateTextsEx(ctx, year, variant, opts)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("генерация текстов: %v", err))

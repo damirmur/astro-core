@@ -1455,6 +1455,12 @@ func resolveChatModels() []string {
 	return models
 }
 
+// resolveChatModelsCtx — модели с учётом override контекста (local=1).
+func resolveChatModelsCtx(ctx context.Context) []string {
+	_, models := forecastLLMConfigCtx(ctx)
+	return models
+}
+
 // llmReply — ответ chat/completions с метаданными: finish_reason и число
 // reasoning-токенов нужны, чтобы отличить настоящий ответ от пустого,
 // в котором reasoning-модель съела весь max_tokens.
@@ -1482,8 +1488,8 @@ func chatCompleteLLMEx(model, prompt string, maxTokens int, temp float64) (llmRe
 // chatCompleteLLMExCtx — тот же вызов с отменой запроса контекстом (обрыв
 // клиента/таймаут фоновой генерации останавливает ожидание ответа).
 func chatCompleteLLMExCtx(ctx context.Context, model, prompt string, maxTokens int, temp float64) (llmReply, error) {
-	baseURL, _ := dailyLLMConfig()
-	return chatCompleteLLMOpts(ctx, baseURL, dailyKey(), model, prompt, maxTokens, temp, nil)
+	baseURL, _ := forecastLLMConfigCtx(ctx)
+	return chatCompleteLLMOpts(ctx, baseURL, forecastLLMKeyCtx(ctx), model, prompt, maxTokens, temp, nil)
 }
 
 // chatCompleteLLMOpts — вызов chat/completions с явными адресом/ключом и

@@ -368,7 +368,7 @@ func handleForecastPublicTranslate(w http.ResponseWriter, r *http.Request) {
 	// Один перевод на вариант за раз: иначе запрос на другой язык встанет
 	// в очередь на forecastLockVariant на всё время чужого перевода.
 	pubKey := forecastPublicKey(year, variant)
-	if _, running := forecastRunningJobs.Load(pubKey); running {
+	if _, running := forecastPublicRunningProgress(year, variant); running {
 		writeJSONError(w, http.StatusConflict, "тексты этого варианта сейчас генерируются")
 		return
 	}

@@ -127,7 +127,7 @@ func forecastRunUnitJob(ctx context.Context, j forecastGenJob, usage *forecastUs
 	if forecastLLMCallIsStub() {
 		return forecastRunUnit(ctx, j.prompt, j.facts, j.monthly, usage)
 	}
-	if forecastStructuredEnabled() && j.basePrompt != "" {
+	if forecastStructuredEnabledCtx(ctx) && j.basePrompt != "" {
 		req := forecastStructuredRequest{
 			Prompt: j.basePrompt, Facts: j.facts, Monthly: j.monthly,
 			Style: j.style,
@@ -319,7 +319,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 	}
 	changed := 0
 	progress := forecastProgressFromContext(ctx)
-	structured := !forecastLLMCallIsStub() && forecastStructuredEnabled()
+	structured := !forecastLLMCallIsStub() && forecastStructuredEnabledCtx(ctx)
 
 	// --- Русские тексты ---
 	ru := forecastLoadTextsVariant(year, "ru", variant)

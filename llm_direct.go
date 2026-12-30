@@ -70,6 +70,10 @@ func llmURL(base, path string) string {
 type dailySettings struct {
 	BaseURL string
 	Models  []string
+	// ArticlesBaseURL/ArticlesModels — конфигурация статей (articles.llm.*):
+	// её использует локальная модель админской генерации календаря.
+	ArticlesBaseURL string
+	ArticlesModels  []string
 }
 
 // internalHTTP — общий клиент внутренних вызовов, таймаут обязателен.
@@ -107,6 +111,10 @@ func fetchDailySettings() (dailySettings, error) {
 			BaseURL string   `json:"base_url"`
 			Models  []string `json:"models"`
 		} `json:"daily"`
+		Articles struct {
+			BaseURL string   `json:"base_url"`
+			Models  []string `json:"models"`
+		} `json:"articles"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return dailySettings{}, err
@@ -117,9 +125,17 @@ func fetchDailySettings() (dailySettings, error) {
 			models = append(models, m)
 		}
 	}
+	var artModels []string
+	for _, m := range out.Articles.Models {
+		if m = strings.TrimSpace(m); m != "" {
+			artModels = append(artModels, m)
+		}
+	}
 	return dailySettings{
-		BaseURL: strings.TrimRight(strings.TrimSpace(out.Daily.BaseURL), "/"),
-		Models:  models,
+		BaseURL:         strings.TrimRight(strings.TrimSpace(out.Daily.BaseURL), "/"),
+		Models:          models,
+		ArticlesBaseURL: strings.TrimRight(strings.TrimSpace(out.Articles.BaseURL), "/"),
+		ArticlesModels:  artModels,
 	}, nil
 }
 
@@ -158,4 +174,38 @@ func resetDailySettingsCache() {
 func dailyLLMConfig() (baseURL string, models []string) {
 	st := dailySettingsCurrent()
 	return st.BaseURL, st.Models
+}
+
+// articlesLLMConfig — базовый URL и цепочка моделей статей (локальная Gemma
+// для админской генерации календаря). Без констант в коде: всё из
+// bl_site_defaults через /internal/llm-settings.
+func articlesLLMConfig() (baseURL string, models []string) {
+	st := dailySettingsCurrent()
+	return st.ArticlesBaseURL, st.ArticlesModels
+}
+
+// forecastLocalModelConfig — конфигурация локальной модели для admin-генераций
+// (articles.llm.* из bl_site_defaults). Требует непустые URL/модели и локальный
+// (loopback/private IP) адрес: облачный URL в local-режиме запрещён, чтобы не
+// было молчаливого фолбэка на облачную модель.
+func forecastLocalModelConfig() (string, []string, error) {
+	base, models := articlesLLMConfig()
+	if strings.TrimSpace(base) == "" || len(models) == 0 {
+		return "", nil, fmt.Errorf("Локальная модель не настроена: задайте articles.llm.base_url и articles.llm.model в bl_site_defaults")
+	}
+	if !forecastIsLocalURL(base) {
+		return "", nil, fmt.Errorf("Локальная модель должна быть на локальном адресе (articles.llm.base_url), получено: %s", base)
+	}
+	return base, models, nil
+}
+
+// localKey — ключ локального llama-server (может быть пустым у самого
+// сервера, но HTTP-клиент требует непустой ключ: подставляем заглушку).
+func localKey() string {
+	for _, name := range []string{"LOCAL_LLM_API_KEY", "ARTICLES_LLM_API_KEY", "DAILY_LLM_API_KEY"} {
+		if k := strings.TrimSpace(os.Getenv(name)); k != "" {
+			return k
+		}
+	}
+	return "local"
 }
