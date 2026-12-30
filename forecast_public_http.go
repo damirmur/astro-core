@@ -227,6 +227,7 @@ type forecastPublicGenerateReq struct {
 	Persona string `json:"persona"`
 	Lang    string `json:"lang"`
 	Local   bool   `json:"local"`
+	Engine  string `json:"engine"`
 }
 
 func forecastReadPublicGenReq(r *http.Request) forecastPublicGenerateReq {
@@ -256,6 +257,19 @@ func forecastReadPublicGenReq(r *http.Request) forecastPublicGenerateReq {
 		switch strings.ToLower(strings.TrimSpace(q.Get("local"))) {
 		case "1", "true", "yes":
 			req.Local = true
+		}
+	}
+	if !req.Local && strings.EqualFold(strings.TrimSpace(req.Engine), llmEngineLocal) {
+		req.Local = true
+	}
+	if !req.Local {
+		e := strings.TrimSpace(q.Get("engine"))
+		if strings.EqualFold(e, llmEngineLocal) {
+			req.Local = true
+		} else if e != "" {
+			if _, ok := llmEngineOf(e); !ok {
+				req.Local = false
+			}
 		}
 	}
 	return req

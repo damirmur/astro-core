@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,4 +64,13 @@ func TestForecastPersonalSmoke(t *testing.T) {
 	t.Logf("месячные score: %v", scores)
 	b2, _ := json.Marshal(pf.Annual)
 	t.Logf("annual facts %d КБ", len(b2)/1024)
+}
+
+func TestForecastPersonalHTTPRejectsUnknownEngine(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/forecast/personal?date=1990-06-15&time=11:30&hsys=P&engine=bogus", nil)
+	w := httptest.NewRecorder()
+	handleForecastPersonal(w, req)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Неизвестный движок") {
+		t.Fatalf("код %d, тело %s", w.Code, w.Body.String())
+	}
 }

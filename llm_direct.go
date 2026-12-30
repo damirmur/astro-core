@@ -25,14 +25,46 @@ import (
 // dailySettingsTTL — как часто перечитывать модели из админки.
 const dailySettingsTTL = 5 * time.Minute
 
-// dailyKey — ключ поставщика для ежедневного прогноза (только env, без фолбэков).
+// Движки ИИ. RouterAI — по умолчанию; локальная Gemma (llama-server) — только
+// при явном engine=local.
+const (
+	llmEngineRouterAI = "routerai"
+	llmEngineLocal    = "local"
+)
+
+// llmEngineOf нормализует имя движка; неизвестное значение → false.
+func llmEngineOf(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", llmEngineRouterAI:
+		return llmEngineRouterAI, true
+	case llmEngineLocal:
+		return llmEngineLocal, true
+	default:
+		return "", false
+	}
+}
+
+// dailyKey — ключ ежедневного контура (Gemma/бесплатные вызовы): как раньше,
+// DAILY_LLM_API_KEY, иначе LOCAL_LLM_API_KEY.
 func dailyKey() string {
 	if k := strings.TrimSpace(os.Getenv("DAILY_LLM_API_KEY")); k != "" {
 		return k
 	}
-	// Локальная Gemma: платный ключ DAILY_LLM_API_KEY можно очистить, а ключ
-	// локального llama-server держать отдельно.
 	return strings.TrimSpace(os.Getenv("LOCAL_LLM_API_KEY"))
+}
+
+// localKey — ключ локального llama-server (engine=local в прогнозах).
+func localKey() string {
+	return strings.TrimSpace(os.Getenv("LOCAL_LLM_API_KEY"))
+}
+
+// routeraiKey — ключ RouterAI для прогнозов (по умолчанию). AI_DEFAULT_KEY —
+// фолбэк, если в astro-core задано общее имя ключа чата.
+func routeraiKey() string {
+	if k := strings.TrimSpace(os.Getenv("ROUTERAI_API_KEY")); k != "" {
+		return k
+	}
+	return strings.TrimSpace(os.Getenv("AI_DEFAULT_KEY"))
 }
 
 // siteCloudURL — адрес site-cloud для внутренних эндпоинтов (настройки LLM,
@@ -68,10 +100,12 @@ func llmURL(base, path string) string {
 
 // dailySettings — несекретная часть настроек LLM из админки.
 type dailySettings struct {
-	BaseURL string
-	Models  []string
-	// ArticlesBaseURL/ArticlesModels — конфигурация статей (articles.llm.*):
-	// её использует локальная модель админской генерации календаря.
+	BaseURL       string
+	Models        []string
+	RouterBaseURL string
+	RouterModels  []string
+	// ArticlesBaseURL/ArticlesModels — локальная модель статей
+	// (articles.llm.*); её же использует админская генерация календаря.
 	ArticlesBaseURL string
 	ArticlesModels  []string
 }
@@ -111,6 +145,10 @@ func fetchDailySettings() (dailySettings, error) {
 			BaseURL string   `json:"base_url"`
 			Models  []string `json:"models"`
 		} `json:"daily"`
+		RouterAI struct {
+			BaseURL string   `json:"base_url"`
+			Models  []string `json:"models"`
+		} `json:"routerai"`
 		Articles struct {
 			BaseURL string   `json:"base_url"`
 			Models  []string `json:"models"`
@@ -119,23 +157,22 @@ func fetchDailySettings() (dailySettings, error) {
 	if err := json.Unmarshal(body, &out); err != nil {
 		return dailySettings{}, err
 	}
-	var models []string
-	for _, m := range out.Daily.Models {
-		if m = strings.TrimSpace(m); m != "" {
-			models = append(models, m)
+	clean := func(in []string) []string {
+		var resp []string
+		for _, m := range in {
+			if m = strings.TrimSpace(m); m != "" {
+				resp = append(resp, m)
+			}
 		}
-	}
-	var artModels []string
-	for _, m := range out.Articles.Models {
-		if m = strings.TrimSpace(m); m != "" {
-			artModels = append(artModels, m)
-		}
+		return resp
 	}
 	return dailySettings{
 		BaseURL:         strings.TrimRight(strings.TrimSpace(out.Daily.BaseURL), "/"),
-		Models:          models,
+		Models:          clean(out.Daily.Models),
+		RouterBaseURL:   strings.TrimRight(strings.TrimSpace(out.RouterAI.BaseURL), "/"),
+		RouterModels:    clean(out.RouterAI.Models),
 		ArticlesBaseURL: strings.TrimRight(strings.TrimSpace(out.Articles.BaseURL), "/"),
-		ArticlesModels:  artModels,
+		ArticlesModels:  clean(out.Articles.Models),
 	}, nil
 }
 
@@ -176,20 +213,24 @@ func dailyLLMConfig() (baseURL string, models []string) {
 	return st.BaseURL, st.Models
 }
 
-// articlesLLMConfig — базовый URL и цепочка моделей статей (локальная Gemma
-// для админской генерации календаря). Без констант в коде: всё из
-// bl_site_defaults через /internal/llm-settings.
-func articlesLLMConfig() (baseURL string, models []string) {
+// localLLMConfig — профиль локальной Gemma: сначала articles.llm.*
+// (как при создании статей; без констант в коде), иначе daily.llm.*
+// (тот же локальный llama-server у ежедневного контура). На routerai не
+// фолбэкает.
+func localLLMConfig() (baseURL string, models []string) {
 	st := dailySettingsCurrent()
-	return st.ArticlesBaseURL, st.ArticlesModels
+	if strings.TrimSpace(st.ArticlesBaseURL) != "" && len(st.ArticlesModels) > 0 {
+		return st.ArticlesBaseURL, st.ArticlesModels
+	}
+	return st.BaseURL, st.Models
 }
 
 // forecastLocalModelConfig — конфигурация локальной модели для admin-генераций
-// (articles.llm.* из bl_site_defaults). Требует непустые URL/модели и локальный
-// (loopback/private IP) адрес: облачный URL в local-режиме запрещён, чтобы не
-// было молчаливого фолбэка на облачную модель.
+// календаря. Требует непустые URL/модели и локальный (loopback/private IP) адрес:
+// облачный URL в local-режиме запрещён, чтобы не было молчаливого фолбэка на
+// облачную модель.
 func forecastLocalModelConfig() (string, []string, error) {
-	base, models := articlesLLMConfig()
+	base, models := localLLMConfig()
 	if strings.TrimSpace(base) == "" || len(models) == 0 {
 		return "", nil, fmt.Errorf("Локальная модель не настроена: задайте articles.llm.base_url и articles.llm.model в bl_site_defaults")
 	}
@@ -199,13 +240,9 @@ func forecastLocalModelConfig() (string, []string, error) {
 	return base, models, nil
 }
 
-// localKey — ключ локального llama-server (может быть пустым у самого
-// сервера, но HTTP-клиент требует непустой ключ: подставляем заглушку).
-func localKey() string {
-	for _, name := range []string{"LOCAL_LLM_API_KEY", "ARTICLES_LLM_API_KEY", "DAILY_LLM_API_KEY"} {
-		if k := strings.TrimSpace(os.Getenv(name)); k != "" {
-			return k
-		}
-	}
-	return "local"
+// routeraiLLMConfig — профиль RouterAI для прогнозов (по умолчанию):
+// ai.default.base_url / ai.default.model.
+func routeraiLLMConfig() (baseURL string, models []string) {
+	st := dailySettingsCurrent()
+	return st.RouterBaseURL, st.RouterModels
 }

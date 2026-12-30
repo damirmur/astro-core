@@ -637,9 +637,7 @@ func TestForecastPublicGenerateLocalRequiresArticlesConfig(t *testing.T) {
 	dailySettingsCache.Lock()
 	dailySettingsCache.hit = true
 	dailySettingsCache.at = time.Now()
-	dailySettingsCache.val = dailySettings{
-		BaseURL: "https://routerai.ru/api/v1", Models: []string{"deepseek"},
-	}
+	dailySettingsCache.val = dailySettings{}
 	dailySettingsCache.Unlock()
 
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate?local=1", nil)
@@ -685,9 +683,9 @@ func TestForecastPublicGenerateLocalRequiresArticlesConfig(t *testing.T) {
 	dailySettingsCache.val.ArticlesBaseURL = "http://10.66.66.5:8080/v1"
 	dailySettingsCache.val.ArticlesModels = []string{"gemma-4-26b-a4b", "gemma-4-12b"}
 	dailySettingsCache.Unlock()
-	base, models := articlesLLMConfig()
+	base, models := localLLMConfig()
 	if base != "http://10.66.66.5:8080/v1" || len(models) != 2 || models[0] != "gemma-4-26b-a4b" {
-		t.Fatalf("articlesLLMConfig: %q %v", base, models)
+		t.Fatalf("localLLMConfig: %q %v", base, models)
 	}
 	if b, m, err := forecastLocalModelConfig(); err != nil || b != base || len(m) != 2 {
 		t.Fatalf("forecastLocalModelConfig: %q %v %v", b, m, err)

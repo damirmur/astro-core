@@ -792,9 +792,9 @@ const (
 // forecastCallUnitLLM вызывает модель и разбирает годовой/месячный юнит.
 // Повторяет запрос при обрезанном ответе (finish=length) и невалидном JSON.
 func forecastCallUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (ForecastTextUnit, string, error) {
-	models := resolveChatModelsCtx(ctx)
+	models := resolveForecastModelsCtx(ctx, llmEngineRouterAI)
 	if len(models) == 0 {
-		return ForecastTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
+		return ForecastTextUnit{}, "", fmt.Errorf("нет доступных моделей RouterAI: задайте ai.default.model в bl_site_defaults")
 	}
 	var lastErr error
 	for _, model := range models {
@@ -804,7 +804,7 @@ func forecastCallUnitLLM(ctx context.Context, prompt string, facts []ForecastFac
 			if err := ctx.Err(); err != nil {
 				return ForecastTextUnit{}, "", err
 			}
-			reply, err := chatCompleteLLMExCtx(ctx, model, q, limit, 0.6)
+			reply, err := chatCompleteLLMEngineCtx(ctx, llmEngineRouterAI, model, q, limit, 0.6)
 			if err != nil {
 				lastErr = err
 				break

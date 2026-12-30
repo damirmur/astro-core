@@ -127,7 +127,7 @@ func forecastRunUnitJob(ctx context.Context, j forecastGenJob, usage *forecastUs
 	if forecastLLMCallIsStub() {
 		return forecastRunUnit(ctx, j.prompt, j.facts, j.monthly, usage)
 	}
-	if forecastStructuredEnabledCtx(ctx) && j.basePrompt != "" {
+	if forecastStructuredEnabledForCtx(ctx, llmEngineRouterAI) && j.basePrompt != "" {
 		req := forecastStructuredRequest{
 			Prompt: j.basePrompt, Facts: j.facts, Monthly: j.monthly,
 			Style: j.style,
@@ -319,7 +319,9 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 	}
 	changed := 0
 	progress := forecastProgressFromContext(ctx)
-	structured := !forecastLLMCallIsStub() && forecastStructuredEnabledCtx(ctx)
+	// Публичные годовые прогнозы по умолчанию идут через RouterAI (legacy);
+	// structured-режим остаётся для локальной Gemma в личном прогнозе.
+	structured := !forecastLLMCallIsStub() && forecastStructuredEnabledForCtx(ctx, llmEngineRouterAI)
 
 	// --- Русские тексты ---
 	ru := forecastLoadTextsVariant(year, "ru", variant)

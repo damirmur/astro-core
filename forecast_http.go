@@ -28,12 +28,22 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 		_ = rc.SetWriteDeadline(time.Now().Add(forecastPersonalTimeout))
 	}
 	q := r.URL.Query()
-	// local=1 — генерация только локальной моделью (articles.llm.* из
-	// bl_site_defaults), без фолбэка на облачный API. Используется для admin
-	// на /calendar_annual.html.
+	engine, okEngine := llmEngineOf(q.Get("engine"))
+	if !okEngine {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Неизвестный движок ИИ: %q", q.Get("engine")))
+		return
+	}
+	// local=1 (или engine=local) — генерация только локальной моделью
+	// (articles.llm.* из bl_site_defaults), без фолбэка на облачный API.
 	localMode := false
 	if v := strings.ToLower(strings.TrimSpace(q.Get("local"))); v == "1" || v == "true" || v == "yes" {
 		localMode = true
+	}
+	if engine == llmEngineLocal {
+		localMode = true
+	}
+	if localMode {
+		engine = llmEngineLocal
 	}
 	genCtx := r.Context()
 	if localMode {
@@ -88,6 +98,7 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 	promptOpts := ForecastPromptOptions{
 		Variant:       variant,
 		PersonaPrompt: strings.TrimSpace(q.Get("persona")),
+		Engine:        engine,
 	}
 	withText := true
 	if v := strings.TrimSpace(q.Get("with_text")); v == "0" || v == "false" {

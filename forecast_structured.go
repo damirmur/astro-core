@@ -154,6 +154,35 @@ func forecastStructuredEnabledCtx(ctx context.Context) bool {
 	return forecastIsLocalURL(baseURL)
 }
 
+// forecastStructuredEnabledFor — structured-пайплайн (JSON Schema, короткие
+// номера фактов, split) применяется только к локальной Gemma (engine=local).
+// Для RouterAI остаётся legacy-путь без JSON Schema и с длинными id.
+func forecastStructuredEnabledFor(engine string) bool {
+	return forecastStructuredEnabledForCtx(context.Background(), engine)
+}
+
+// forecastStructuredEnabledForCtx — как forecastStructuredEnabledFor, но с
+// контекстом: явный локальный override (local=1) всегда structured, а для
+// engine=local проверяется локальный профиль (articles.llm.* / daily.llm.*).
+func forecastStructuredEnabledForCtx(ctx context.Context, engine string) bool {
+	if forecastLLMOverrideOf(ctx) != nil {
+		return true
+	}
+	e, ok := llmEngineOf(engine)
+	if !ok || e != llmEngineLocal {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("FORECAST_LLM_MODE")))
+	switch mode {
+	case "structured", "new", "on", "1", "true":
+		return true
+	case "legacy", "old", "off", "0", "false":
+		return false
+	}
+	baseURL, _ := localLLMConfig()
+	return forecastIsLocalURL(baseURL)
+}
+
 func forecastEnvFloat(name string, def float64) float64 {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
