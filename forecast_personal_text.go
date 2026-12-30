@@ -485,7 +485,7 @@ func forecastSemanticBand(score int) string {
 // forecastCallPersonalUnitLLM — вызов модели для личного юнита.
 func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage, engine string) (PersonalTextUnit, string, error) {
 	engine, _ = llmEngineOf(engine)
-	models := resolveForecastModels(engine)
+	models := resolveForecastModelsCtx(ctx, engine)
 	if len(models) == 0 {
 		if engine == llmEngineLocal {
 			return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей локальной Gemma: задайте daily.llm.models в bl_site_defaults")
@@ -601,7 +601,7 @@ func forecastRunPersonalUnit(ctx context.Context, f *PersonalForecastFacts, mont
 		facts = f.Months[strconv.Itoa(month)].Events
 	}
 	engine, _ := llmEngineOf(opts.Engine)
-	if forecastPersonalLLMCallIsStub() || !forecastStructuredEnabledFor(engine) {
+	if forecastPersonalLLMCallIsStub() || !forecastStructuredEnabledForCtx(ctx, engine) {
 		return forecastPersonalLLMCall(ctx, legacyPrompt, facts, monthly, usage, engine)
 	}
 	var basePrompt string

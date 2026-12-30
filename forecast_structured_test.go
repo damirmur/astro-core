@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -419,6 +421,48 @@ func TestForecastStructuredModeFlagAndLocalURL(t *testing.T) {
 	}
 }
 
+func TestForecastLLMOverrideContext(t *testing.T) {
+	oldCfg, oldKey := forecastLLMConfigFn, forecastLLMKeyFn
+	defer func() { forecastLLMConfigFn, forecastLLMKeyFn = oldCfg, oldKey }()
+	forecastLLMConfigFn = func() (string, []string) {
+		return "https://routerai.ru/api/v1", []string{"deepseek"}
+	}
+	forecastLLMKeyFn = func() string { return "cloud-key" }
+	t.Setenv("FORECAST_LLM_MODE", "legacy")
+	ctx := withForecastLLMOverride(context.Background(), &forecastLLMOverride{
+		BaseURL: "http://10.66.66.5:8080/v1",
+		Models:  []string{"gemma-4-26b-a4b", "gemma-4-12b"},
+		Key:     "local-key",
+	})
+	if !forecastStructuredEnabledCtx(ctx) {
+		t.Fatal("явный локальный override должен включать structured даже при FORECAST_LLM_MODE=legacy")
+	}
+	if forecastStructuredEnabledCtx(context.Background()) {
+		t.Fatal("без override legacy-режим не должен включать structured")
+	}
+	base, models := forecastLLMConfigCtx(ctx)
+	if base != "http://10.66.66.5:8080/v1" || len(models) != 2 || models[0] != "gemma-4-26b-a4b" || models[1] != "gemma-4-12b" {
+		t.Fatalf("override конфиг: %q %v", base, models)
+	}
+	if forecastLLMKeyCtx(ctx) != "local-key" {
+		t.Fatalf("override ключ: %q", forecastLLMKeyCtx(ctx))
+	}
+	base2, models2 := forecastLLMConfigCtx(context.Background())
+	if base2 != "https://routerai.ru/api/v1" || len(models2) != 1 || models2[0] != "deepseek" {
+		t.Fatalf("штатный конфиг изменён: %q %v", base2, models2)
+	}
+	if forecastLLMKeyCtx(context.Background()) != "cloud-key" {
+		t.Fatal("штатный ключ изменён")
+	}
+	// Явный override остаётся structured и для доменного имени (не IP).
+	ctxHost := withForecastLLMOverride(context.Background(), &forecastLLMOverride{
+		BaseURL: "http://gemma.local:8080/v1", Models: []string{"gemma-4-26b-a4b"},
+	})
+	if !forecastStructuredEnabledCtx(ctxHost) {
+		t.Fatal("явный override с доменом должен включать structured")
+	}
+}
+
 func TestForecastPersonalStructuredYearSplit(t *testing.T) {
 	withStructuredConfig(t)
 	facts := testFacts()
@@ -584,5 +628,86 @@ func TestForecastStructuredNoFactsEmptyHighlights(t *testing.T) {
 	}
 	if len(u.Highlights) != 0 {
 		t.Fatalf("highlights: %+v", u.Highlights)
+	}
+}
+
+func TestForecastPublicGenerateLocalRequiresArticlesConfig(t *testing.T) {
+	resetDailySettingsCache()
+	defer resetDailySettingsCache()
+	dailySettingsCache.Lock()
+	dailySettingsCache.hit = true
+	dailySettingsCache.at = time.Now()
+	dailySettingsCache.val = dailySettings{}
+	dailySettingsCache.Unlock()
+
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate?local=1", nil)
+	if req := forecastReadPublicGenReq(r); !req.Local {
+		t.Fatal("local=1 из query не прочитан")
+	}
+	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027,"local":true}`))
+	if req := forecastReadPublicGenReq(r2); !req.Local {
+		t.Fatal("local=true из JSON не прочитан")
+	}
+
+	// Без articles.llm.* — 503 с понятным сообщением, без вызова облака.
+	r3 := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027,"local":true}`))
+	w := httptest.NewRecorder()
+	handleForecastPublicGenerate(w, r3)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "Локальная модель не настроена") {
+		t.Fatalf("без articles-конфига: %d %s", w.Code, w.Body.String())
+	}
+
+	// Облачный URL в local-режиме отклоняется (без молчаливого фолбэка на облако).
+	dailySettingsCache.Lock()
+	dailySettingsCache.val.ArticlesBaseURL = "https://routerai.ru/api/v1"
+	dailySettingsCache.val.ArticlesModels = []string{"gemma-4-26b-a4b"}
+	dailySettingsCache.Unlock()
+	if _, _, err := forecastLocalModelConfig(); err == nil || !strings.Contains(err.Error(), "локальном адресе") {
+		t.Fatalf("облачный articles URL должен отклоняться: %v", err)
+	}
+	rCloud := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027,"local":true}`))
+	wCloud := httptest.NewRecorder()
+	handleForecastPublicGenerate(wCloud, rCloud)
+	if wCloud.Code != http.StatusServiceUnavailable || !strings.Contains(wCloud.Body.String(), "локальном адресе") {
+		t.Fatalf("public local с облачным URL: %d %s", wCloud.Code, wCloud.Body.String())
+	}
+	rPersCloud := httptest.NewRequest(http.MethodGet, "/api/v1/forecast/personal?local=1", nil)
+	wPersCloud := httptest.NewRecorder()
+	handleForecastPersonal(wPersCloud, rPersCloud)
+	if wPersCloud.Code != http.StatusServiceUnavailable || !strings.Contains(wPersCloud.Body.String(), "локальном адресе") {
+		t.Fatalf("personal local с облачным URL: %d %s", wPersCloud.Code, wPersCloud.Body.String())
+	}
+
+	// С articles.llm.* конфиг берётся из той же секции, что у статей.
+	dailySettingsCache.Lock()
+	dailySettingsCache.val.ArticlesBaseURL = "http://10.66.66.5:8080/v1"
+	dailySettingsCache.val.ArticlesModels = []string{"gemma-4-26b-a4b", "gemma-4-12b"}
+	dailySettingsCache.Unlock()
+	base, models := localLLMConfig()
+	if base != "http://10.66.66.5:8080/v1" || len(models) != 2 || models[0] != "gemma-4-26b-a4b" {
+		t.Fatalf("localLLMConfig: %q %v", base, models)
+	}
+	if b, m, err := forecastLocalModelConfig(); err != nil || b != base || len(m) != 2 {
+		t.Fatalf("forecastLocalModelConfig: %q %v %v", b, m, err)
+	}
+
+	// Локальная и облачная публичные генерации не присоединяются друг к другу.
+	baseKey := forecastPublicKey(2027, forecastNormalizeVariant("astro", "free"))
+	forecastPublicGenMu.Store(baseKey, struct{}{})
+	defer forecastPublicGenMu.Delete(baseKey)
+	rConflict := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027,"local":true}`))
+	wConflict := httptest.NewRecorder()
+	handleForecastPublicGenerate(wConflict, rConflict)
+	if wConflict.Code != http.StatusConflict {
+		t.Fatalf("local при облачной генерации: %d %s", wConflict.Code, wConflict.Body.String())
+	}
+	forecastPublicGenMu.Delete(baseKey)
+	forecastPublicGenMu.Store(baseKey+"|local", struct{}{})
+	defer forecastPublicGenMu.Delete(baseKey + "|local")
+	rBusy := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027}`))
+	wBusy := httptest.NewRecorder()
+	handleForecastPublicGenerate(wBusy, rBusy)
+	if wBusy.Code != http.StatusConflict || !strings.Contains(wBusy.Body.String(), "локальная генерация") {
+		t.Fatalf("облачная при локальной генерации: %d %s", wBusy.Code, wBusy.Body.String())
 	}
 }

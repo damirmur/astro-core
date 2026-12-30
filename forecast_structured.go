@@ -32,7 +32,7 @@ var (
 	// forecastStructuredHTTP — один HTTP-вызов с response_format; тесты и
 	// бенчмарк могут подменить транспорт.
 	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
-		baseURL, _ := forecastLLMConfigFn()
+		baseURL, _ := forecastLLMConfigCtx(ctx)
 		var rf any
 		if schema != nil && forecastSchemaEnabled() {
 			rf = map[string]any{
@@ -44,9 +44,56 @@ var (
 				},
 			}
 		}
-		return chatCompleteLLMOpts(ctx, baseURL, forecastLLMKeyFn(), model, prompt, maxTokens, temp, rf)
+		return chatCompleteLLMOpts(ctx, baseURL, forecastLLMKeyCtx(ctx), model, prompt, maxTokens, temp, rf)
 	}
 )
+
+// forecastLLMOverride — явная конфигурация LLM на один запрос: локальная
+// модель админской генерации (articles.llm.*), без фолбэка на облачную.
+type forecastLLMOverride struct {
+	BaseURL string
+	Models  []string
+	Key     string
+}
+
+type forecastLLMOverrideKey struct{}
+
+func withForecastLLMOverride(ctx context.Context, o *forecastLLMOverride) context.Context {
+	if o == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, forecastLLMOverrideKey{}, o)
+}
+
+func forecastLLMOverrideOf(ctx context.Context) *forecastLLMOverride {
+	if ctx == nil {
+		return nil
+	}
+	if o, ok := ctx.Value(forecastLLMOverrideKey{}).(*forecastLLMOverride); ok {
+		return o
+	}
+	return nil
+}
+
+// forecastLLMConfigCtx — URL и модели: override из контекста (local=1) или
+// штатная конфигурация из bl_site_defaults.
+func forecastLLMConfigCtx(ctx context.Context) (string, []string) {
+	if o := forecastLLMOverrideOf(ctx); o != nil {
+		return o.BaseURL, o.Models
+	}
+	return forecastLLMConfigFn()
+}
+
+// forecastLLMKeyCtx — ключ: override из контекста или штатный dailyKey.
+func forecastLLMKeyCtx(ctx context.Context) string {
+	if o := forecastLLMOverrideOf(ctx); o != nil {
+		if strings.TrimSpace(o.Key) != "" {
+			return o.Key
+		}
+		return localKey()
+	}
+	return forecastLLMKeyFn()
+}
 
 const (
 	forecastSphereMinLen = 90
@@ -84,6 +131,18 @@ func forecastIsLocalURL(raw string) bool {
 // forecastStructuredEnabled — фича-флаг: FORECAST_LLM_MODE=structured|legacy
 // (иначе авто по локальному URL из bl_site_defaults).
 func forecastStructuredEnabled() bool {
+	return forecastStructuredEnabledCtx(context.Background())
+}
+
+// forecastStructuredEnabledCtx — как forecastStructuredEnabled, но учитывает
+// override контекста: явный локальный режим всегда structured (локальная
+// Gemma работает через JSON Schema; legacy-путь для неё не используем).
+func forecastStructuredEnabledCtx(ctx context.Context) bool {
+	// Явный override (local=1) — всегда structured: локальная Gemma работает
+	// через JSON Schema независимо от формы host в articles.llm.base_url.
+	if forecastLLMOverrideOf(ctx) != nil {
+		return true
+	}
 	mode := strings.ToLower(strings.TrimSpace(os.Getenv("FORECAST_LLM_MODE")))
 	switch mode {
 	case "structured", "new", "on", "1", "true":
@@ -91,7 +150,7 @@ func forecastStructuredEnabled() bool {
 	case "legacy", "old", "off", "0", "false":
 		return false
 	}
-	baseURL, _ := forecastLLMConfigFn()
+	baseURL, _ := forecastLLMConfigCtx(ctx)
 	return forecastIsLocalURL(baseURL)
 }
 
@@ -99,11 +158,29 @@ func forecastStructuredEnabled() bool {
 // номера фактов, split) применяется только к локальной Gemma (engine=local).
 // Для RouterAI остаётся legacy-путь без JSON Schema и с длинными id.
 func forecastStructuredEnabledFor(engine string) bool {
+	return forecastStructuredEnabledForCtx(context.Background(), engine)
+}
+
+// forecastStructuredEnabledForCtx — как forecastStructuredEnabledFor, но с
+// контекстом: явный локальный override (local=1) всегда structured, а для
+// engine=local проверяется локальный профиль (articles.llm.* / daily.llm.*).
+func forecastStructuredEnabledForCtx(ctx context.Context, engine string) bool {
+	if forecastLLMOverrideOf(ctx) != nil {
+		return true
+	}
 	e, ok := llmEngineOf(engine)
 	if !ok || e != llmEngineLocal {
 		return false
 	}
-	return forecastStructuredEnabled()
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("FORECAST_LLM_MODE")))
+	switch mode {
+	case "structured", "new", "on", "1", "true":
+		return true
+	case "legacy", "old", "off", "0", "false":
+		return false
+	}
+	baseURL, _ := localLLMConfig()
+	return forecastIsLocalURL(baseURL)
 }
 
 func forecastEnvFloat(name string, def float64) float64 {
@@ -615,7 +692,7 @@ func forecastParseSpheresPart(text string, needAdvice bool) (map[string]string, 
 
 // forecastCallUnitStructured — структурированный пайплайн публичного юнита.
 func forecastCallUnitStructured(ctx context.Context, req forecastStructuredRequest, usage *forecastUsage) (ForecastTextUnit, string, error) {
-	_, models := forecastLLMConfigFn()
+	_, models := forecastLLMConfigCtx(ctx)
 	if len(models) == 0 {
 		return ForecastTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
 	}
@@ -714,7 +791,7 @@ func forecastParseSemanticPart(text string) (string, *ForecastSemanticResonance,
 // часть 1 summary+highlights; часть 2 сферы+совет (для года); затем
 // resonance_note+semantic отдельным вызовом с ретраем только этой части.
 func forecastCallPersonalUnitStructured(ctx context.Context, req forecastStructuredRequest, usage *forecastUsage) (PersonalTextUnit, string, error) {
-	_, models := forecastLLMConfigFn()
+	_, models := forecastLLMConfigCtx(ctx)
 	if len(models) == 0 {
 		return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
 	}

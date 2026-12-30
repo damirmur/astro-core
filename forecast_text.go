@@ -792,7 +792,7 @@ const (
 // forecastCallUnitLLM вызывает модель и разбирает годовой/месячный юнит.
 // Повторяет запрос при обрезанном ответе (finish=length) и невалидном JSON.
 func forecastCallUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (ForecastTextUnit, string, error) {
-	models := resolveForecastModels(llmEngineRouterAI)
+	models := resolveForecastModelsCtx(ctx, llmEngineRouterAI)
 	if len(models) == 0 {
 		return ForecastTextUnit{}, "", fmt.Errorf("нет доступных моделей RouterAI: задайте ai.default.model в bl_site_defaults")
 	}

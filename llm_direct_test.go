@@ -387,3 +387,60 @@ func TestForecastPublicCallUsesRouterAI(t *testing.T) {
 		t.Fatalf("локальная Gemma вызывалась %d раз", localCalls)
 	}
 }
+
+func TestFetchDailySettingsArticles(t *testing.T) {
+	var payload string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/llm-settings" || r.Header.Get("X-Internal-Key") != "test-key" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer srv.Close()
+	t.Setenv("SITE_CLOUD_URL", srv.URL)
+	t.Setenv("NOTIFY_KEY", "test-key")
+
+	// Явные articles.llm.* приходят в секции articles и приоритетны для local.
+	payload = `{"ok":true,"daily":{"base_url":"https://cloud/api/v1","models":["cloud"]},"routerai":{"base_url":"https://router/api/v1","models":["router"]},"articles":{"base_url":"http://10.66.66.5:8080/v1","models":["gemma-4-26b-a4b","gemma-4-12b"]}}`
+	st, err := fetchDailySettings()
+	if err != nil {
+		t.Fatalf("fetchDailySettings: %v", err)
+	}
+	if st.ArticlesBaseURL != "http://10.66.66.5:8080/v1" || len(st.ArticlesModels) != 2 ||
+		st.ArticlesModels[0] != "gemma-4-26b-a4b" || st.ArticlesModels[1] != "gemma-4-12b" {
+		t.Fatalf("articles: %q %v", st.ArticlesBaseURL, st.ArticlesModels)
+	}
+	if st.BaseURL != "https://cloud/api/v1" || st.RouterBaseURL != "https://router/api/v1" {
+		t.Fatalf("daily/routerai: %q %q", st.BaseURL, st.RouterBaseURL)
+	}
+	resetDailySettingsCache()
+	base, models := localLLMConfig()
+	if base != "http://10.66.66.5:8080/v1" || len(models) != 2 || models[0] != "gemma-4-26b-a4b" {
+		t.Fatalf("localLLMConfig должен брать articles: %q %v", base, models)
+	}
+
+	// Пустая секция articles — локальная модель берёт daily (если он локальный).
+	payload = `{"ok":true,"daily":{"base_url":"http://10.66.66.5:8080/v1","models":["gemma-4-12b"]},"articles":{"base_url":"","models":[]}}`
+	resetDailySettingsCache()
+	st, err = fetchDailySettings()
+	if err != nil {
+		t.Fatalf("fetchDailySettings пустой articles: %v", err)
+	}
+	if st.ArticlesBaseURL != "" || len(st.ArticlesModels) != 0 {
+		t.Fatalf("ожидали пустые articles: %q %v", st.ArticlesBaseURL, st.ArticlesModels)
+	}
+	resetDailySettingsCache()
+	base, models = localLLMConfig()
+	if base != "http://10.66.66.5:8080/v1" || len(models) != 1 || models[0] != "gemma-4-12b" {
+		t.Fatalf("localLLMConfig fallback daily: %q %v", base, models)
+	}
+
+	// Ошибка HTTP — ошибка, без подстановки daily.
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no", http.StatusInternalServerError)
+	})
+	if _, err := fetchDailySettings(); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("ошибка HTTP не проброшена: %v", err)
+	}
+}
