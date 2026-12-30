@@ -74,7 +74,7 @@ func forecastYearPromptBaseEx(facts *ForecastFacts, sf *ForecastSignFacts, opts 
 		subject = forecastSignSubject(sf)
 	}
 	data := forecastPromptDataEx(unit, forecastPromptKeyConfigs(configs), forecastPromptKeyNamedAspects(facts.General.NamedAspects), facts.Sky.Retrogrades, jones, shortIDs)
-	return forecastFillPrompt(tmpl, period, subject, data) + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, period, subject, data) + forecastChronologyPromptRule + opts.extraPrompt()
 }
 
 func forecastMonthPromptEx(facts *ForecastFacts, sf *ForecastSignFacts, month int, opts ForecastPromptOptions) string {
@@ -101,7 +101,7 @@ func forecastMonthPromptBaseEx(facts *ForecastFacts, sf *ForecastSignFacts, mont
 	configs = forecastClipConfigsToWindow(configs, monthStart, monthEnd)
 	named := forecastClipNamedAspectsToWindow(facts.Months[key].NamedAspects, monthStart, monthEnd)
 	data := forecastPromptDataEx(unit, configs, named, nil, nil, shortIDs)
-	return forecastFillPrompt(tmpl, period, subject, data) + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, period, subject, data) + forecastChronologyPromptRule + opts.extraPrompt()
 }
 
 // forecastRunUnit — вызов модели (через подменяемую переменную) и нормализация
@@ -114,7 +114,8 @@ func forecastRunUnit(ctx context.Context, prompt string, facts []ForecastFact, m
 	unit.Summary = strings.TrimSpace(unit.Summary)
 	unit.Advice = strings.TrimSpace(unit.Advice)
 	unit.Highlights = forecastNormalizeHighlights(unit.Highlights, facts)
-	unit.Spheres = forecastCleanSpheres(unit.Spheres)
+	uy, um := forecastFactsYearMonth(facts)
+	unit.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(unit.Spheres), uy, um)
 	if monthly {
 		unit.Advice = ""
 	}
@@ -139,7 +140,8 @@ func forecastRunUnitJob(ctx context.Context, j forecastGenJob, usage *forecastUs
 		unit.Summary = strings.TrimSpace(unit.Summary)
 		unit.Advice = strings.TrimSpace(unit.Advice)
 		unit.Highlights = forecastNormalizeHighlights(unit.Highlights, j.facts)
-		unit.Spheres = forecastCleanSpheres(unit.Spheres)
+		uy, um := forecastFactsYearMonth(j.facts)
+		unit.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(unit.Spheres), uy, um)
 		if j.monthly {
 			unit.Advice = ""
 		}
