@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -172,8 +173,15 @@ func forecastAspectRuAngle(angle float64) string {
 }
 
 func forecastResonancePrompt(res ForecastResonance) map[string]any {
-	wins := make([]map[string]any, 0, len(res.Windows))
-	for _, w := range res.Windows {
+	ordered := append([]ForecastResonanceWindow(nil), res.Windows...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].From != ordered[j].From {
+			return ordered[i].From < ordered[j].From
+		}
+		return ordered[i].To < ordered[j].To
+	})
+	wins := make([]map[string]any, 0, len(ordered))
+	for _, w := range ordered {
 		hits := make([]map[string]any, 0, len(w.Hits))
 		hs := append([]ForecastResonanceHit(nil), w.Hits...)
 		// Для промпта — не больше 8 самых сильных попаданий окна.
@@ -186,6 +194,7 @@ func forecastResonancePrompt(res ForecastResonance) map[string]any {
 			}
 			hs = hs[:8]
 		}
+		sort.SliceStable(hs, func(i, j int) bool { return hs[i].Exact < hs[j].Exact })
 		for _, h := range hs {
 			hm := map[string]any{
 				"date":   forecastDateYMD(h.Exact),
@@ -337,7 +346,7 @@ func forecastPersonalYearPromptBaseEx(f *PersonalForecastFacts, opts ForecastPro
 		"sign_forecast": forecastSignForecastPrompt(f, 0),
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
 }
 
 func forecastPersonalMonthPromptEx(f *PersonalForecastFacts, m int, opts ForecastPromptOptions) string {
@@ -358,7 +367,7 @@ func forecastPersonalMonthPromptBaseEx(f *PersonalForecastFacts, m int, opts For
 		"sign_forecast":    forecastSignForecastPrompt(f, m),
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
 }
 
 func forecastPersonalPromptConfigs(cs []astro.Configuration) []map[string]any {
@@ -411,7 +420,8 @@ func forecastParsePersonalUnitDraft(reply string, facts []ForecastFact) (Persona
 	}
 	u.Summary = strings.TrimSpace(u.Summary)
 	u.Advice = strings.TrimSpace(u.Advice)
-	u.Spheres = forecastCleanSpheres(u.Spheres)
+	uy, um := forecastFactsYearMonth(facts)
+	u.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(u.Spheres), uy, um)
 	u.Highlights = forecastNormalizeHighlights(u.Highlights, facts)
 	if u.Summary == "" {
 		return PersonalTextUnit{}, false
@@ -681,7 +691,7 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 				} else {
 					// У месяца есть сферы, но нет совета.
 					u.Advice = ""
-					u.Spheres = forecastCleanSpheres(u.Spheres)
+					u.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(u.Spheres), f.Year, j.month)
 					ru.Months[strconv.Itoa(j.month)] = u
 				}
 				mu.Unlock()

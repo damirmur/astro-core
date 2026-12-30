@@ -132,14 +132,18 @@ func TestForecastPromptNamedAspectsKeyAndMeaning(t *testing.T) {
 	if len(out) != 2 {
 		t.Fatalf("именных аспектов %d: %+v", len(out), out)
 	}
-	if out[0]["key"] != true || out[0]["pair"].([]string)[0] != "Юпитер" {
-		t.Fatalf("ключевой именной аспект не первый: %+v", out[0])
+	// Промпт отдаёт именные аспекты хронологически: февраль раньше марта.
+	if out[0]["pair"].([]string)[0] != "Венера" || out[1]["pair"].([]string)[0] != "Юпитер" {
+		t.Fatalf("именные аспекты не по дате: %+v", out)
 	}
-	if mn, _ := out[0]["meaning"].(string); mn == "" || !strings.Contains(mn, "структур") {
-		t.Fatalf("нет смысла именного аспекта: %+v", out[0])
+	if out[1]["key"] != true {
+		t.Fatalf("ключевой именной аспект потерял пометку key: %+v", out[1])
 	}
-	if _, has := out[1]["key"]; has {
-		t.Fatalf("Венера–Марс не должна быть ключевой парой: %+v", out[1])
+	if mn, _ := out[1]["meaning"].(string); mn == "" || !strings.Contains(mn, "структур") {
+		t.Fatalf("нет смысла именного аспекта: %+v", out[1])
+	}
+	if _, has := out[0]["key"]; has {
+		t.Fatalf("Венера–Марс не должна быть ключевой парой: %+v", out[0])
 	}
 }
 

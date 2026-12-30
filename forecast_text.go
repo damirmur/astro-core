@@ -349,6 +349,16 @@ func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
 		}
 		list = kept
 	}
+	// После отбора (приоритет/сила) отдаём модели строго хронологически.
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].iv.From != list[j].iv.From {
+			return list[i].iv.From < list[j].iv.From
+		}
+		if list[i].iv.To != list[j].iv.To {
+			return list[i].iv.To < list[j].iv.To
+		}
+		return forecastConfigIntervalKey(list[i].iv) < forecastConfigIntervalKey(list[j].iv)
+	})
 	out := make([]map[string]any, 0, len(list))
 	for _, a := range list {
 		iv := a.iv
@@ -441,6 +451,15 @@ func forecastPromptNamedAspects(ivs []ForecastNamedAspect) []map[string]any {
 		}
 		list = kept
 	}
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].From != list[j].From {
+			return list[i].From < list[j].From
+		}
+		if list[i].To != list[j].To {
+			return list[i].To < list[j].To
+		}
+		return forecastNamedAspectKey(list[i]) < forecastNamedAspectKey(list[j])
+	})
 	out := make([]map[string]any, 0, len(list))
 	for _, na := range list {
 		pair := make([]string, 0, len(na.Pair))
@@ -606,6 +625,12 @@ func forecastPromptKeyConfigs(ivs []ForecastConfigInterval) []ForecastConfigInte
 		}
 		out = append(out, fallback...)
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].From != out[j].From {
+			return out[i].From < out[j].From
+		}
+		return forecastConfigIntervalKey(out[i]) < forecastConfigIntervalKey(out[j])
+	})
 	return out
 }
 
@@ -619,6 +644,12 @@ func forecastPromptKeyNamedAspects(ivs []ForecastNamedAspect) []ForecastNamedAsp
 			out = append(out, iv)
 		}
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].From != out[j].From {
+			return out[i].From < out[j].From
+		}
+		return forecastNamedAspectKey(out[i]) < forecastNamedAspectKey(out[j])
+	})
 	return out
 }
 
@@ -741,7 +772,7 @@ func forecastNormalizeHighlights(hs []ForecastHighlight, facts []ForecastFact) [
 			out = append(out, h)
 		}
 	}
-	return out
+	return forecastSortHighlights(out)
 }
 
 func minInt(a, b int) int {
@@ -763,7 +794,8 @@ func forecastParseYearDraft(reply string, facts []ForecastFact) (ForecastTextUni
 	}
 	d.Summary = strings.TrimSpace(d.Summary)
 	d.Advice = strings.TrimSpace(d.Advice)
-	d.Spheres = forecastCleanSpheres(d.Spheres)
+	uy, um := forecastFactsYearMonth(facts)
+	d.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(d.Spheres), uy, um)
 	d.Highlights = forecastNormalizeHighlights(d.Highlights, facts)
 	if d.Summary == "" {
 		return ForecastTextUnit{}, false

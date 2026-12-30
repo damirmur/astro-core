@@ -783,7 +783,10 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 	yearResDisplay := yearRes
 	if len(yearResDisplay.Windows) > 12 {
 		yearResDisplay.Windows = append([]ForecastResonanceWindow(nil), yearResDisplay.Windows[:12]...)
+	} else {
+		yearResDisplay.Windows = append([]ForecastResonanceWindow(nil), yearResDisplay.Windows...)
 	}
+	yearResDisplay.Windows = forecastSortResonanceWindows(yearResDisplay.Windows)
 
 	// Факты календаря года с домами натала. Если публичные факты ещё не
 	// посчитаны (раннер не успел/выключен), считаем их здесь в памяти.
@@ -837,7 +840,7 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 			if len(mw) > 8 {
 				mw = mw[:8]
 			}
-			mr.Windows = mw
+			mr.Windows = forecastSortResonanceWindows(mw)
 		} else {
 			mr.Band = "weak"
 		}
