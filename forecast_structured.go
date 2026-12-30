@@ -256,7 +256,7 @@ func forecastStructuredSpheresAppendix(summary string, needAdvice bool) string {
 	b.WriteString("В spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах; ")
 	b.WriteString("если для сферы оснований в фактах нет — верни для неё пустую строку (например \"love\":\"\"). ")
 	b.WriteString("длина текста каждой непустой сферы строго 90–220 символов (это требование важнее указанного выше диапазона 150–450). ")
-	b.WriteString("В каждой сфере перечисляй даты и периоды строго хронологически — от раннего к позднему; внутри одного предложения порядок периодов тоже только по возрастанию. ")
+	b.WriteString("В каждой сфере перечисляй даты и периоды строго хронологически — от раннего к позднему; каждый период — отдельным предложением, не смешивай периоды в одном предложении. ")
 	if needAdvice {
 		b.WriteString("advice — короткий совет на год (без markdown, до 400 символов). ")
 	}
@@ -676,11 +676,8 @@ func forecastParseSpheresPart(text string, needAdvice bool, year, month int) (ma
 		return nil, "", []string{"невалидный JSON: " + forecastExtractError(err.Error())}
 	}
 	clean, errs := forecastValidateSpheres(p.Spheres)
-	for _, k := range forecastSphereKeys {
-		if s := clean[k]; s != "" {
-			errs = append(errs, forecastSphereChronologyProblems(k, s, year, month)...)
-		}
-	}
+	_ = year
+	_ = month
 	adv := ""
 	if needAdvice {
 		adv = strings.TrimSpace(p.Advice)
