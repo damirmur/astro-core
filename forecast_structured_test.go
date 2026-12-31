@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,10 +24,10 @@ func testFacts() []ForecastFact {
 }
 
 func validSphereText(seed string) string {
-	s := strings.Repeat(seed+"; опора на ключевые периоды и спокойные шаги. ", 4)
-	r := []rune(s)
-	if len(r) > 160 {
-		s = string(r[:160])
+	sentence := seed + " опирается на ключевые периоды и спокойные шаги."
+	s := sentence
+	for utf8.RuneCountInString(s+" "+sentence) <= 200 {
+		s += " " + sentence
 	}
 	return s
 }
@@ -98,8 +99,8 @@ func TestForecastSchemas(t *testing.T) {
 		if !ok {
 			t.Fatalf("в схеме сфер нет %s", k)
 		}
-		if v["maxLength"] != forecastSphereMaxLen {
-			t.Fatalf("у сферы %s нет maxLength=%d: %+v", k, forecastSphereMaxLen, v)
+		if v["maxLength"] != forecastSphereMaxLen+forecastSchemaPad {
+			t.Fatalf("у сферы %s нет maxLength=%d: %+v", k, forecastSphereMaxLen+forecastSchemaPad, v)
 		}
 	}
 	reqSph, _ := spp["required"].([]string)
@@ -107,23 +108,23 @@ func TestForecastSchemas(t *testing.T) {
 		t.Fatalf("в схеме сфер required должен перечислять все сферы: %v", spp["required"])
 	}
 	// summary ограничен maxLength по типу юнита, текст highlight — 250
-	if got := props["summary"].(map[string]any)["maxLength"]; got != 500 {
-		t.Fatalf("maxLength summary месяца = %v, ждём 500", got)
+	if got := props["summary"].(map[string]any)["maxLength"]; got != 500+forecastSchemaPad {
+		t.Fatalf("maxLength summary месяца = %v, ждём %d", got, 500+forecastSchemaPad)
 	}
-	if got := item["properties"].(map[string]any)["text"].(map[string]any)["maxLength"]; got != 250 {
-		t.Fatalf("maxLength highlight text = %v, ждём 250", got)
+	if got := item["properties"].(map[string]any)["text"].(map[string]any)["maxLength"]; got != 250+forecastSchemaPad {
+		t.Fatalf("maxLength highlight text = %v, ждём %d", got, 250+forecastSchemaPad)
 	}
-	if got := forecastSchemaMain(false, true, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 900 {
-		t.Fatalf("maxLength summary личного года = %v, ждём 900", got)
+	if got := forecastSchemaMain(false, true, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 900+forecastSchemaPad {
+		t.Fatalf("maxLength summary личного года = %v, ждём %d", got, 900+forecastSchemaPad)
 	}
-	if got := forecastSchemaMain(true, true, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 700 {
-		t.Fatalf("maxLength summary личного месяца = %v, ждём 700", got)
+	if got := forecastSchemaMain(true, true, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 700+forecastSchemaPad {
+		t.Fatalf("maxLength summary личного месяца = %v, ждём %d", got, 700+forecastSchemaPad)
 	}
 	if spp["additionalProperties"] != false {
 		t.Fatal("схема сфер должна запрещать лишние поля")
 	}
-	if adv, ok := sp["properties"].(map[string]any)["advice"].(map[string]any); !ok || adv["maxLength"] != 400 {
-		t.Fatalf("схема года должна требовать advice с maxLength 400: %v", sp["properties"])
+	if adv, ok := sp["properties"].(map[string]any)["advice"].(map[string]any); !ok || adv["maxLength"] != 400+forecastSchemaPad {
+		t.Fatalf("схема года должна требовать advice с maxLength %d: %v", 400+forecastSchemaPad, sp["properties"])
 	}
 	spMonth := forecastSchemaSpheres(false)
 	mp := spMonth["properties"].(map[string]any)
@@ -136,20 +137,20 @@ func TestForecastSchemas(t *testing.T) {
 	}
 	for k, raw := range msph["properties"].(map[string]any) {
 		v := raw.(map[string]any)
-		if v["maxLength"] != forecastSphereMaxLen {
-			t.Fatalf("месячная сфера %s без maxLength=%d", k, forecastSphereMaxLen)
+		if v["maxLength"] != forecastSphereMaxLen+forecastSchemaPad {
+			t.Fatalf("месячная сфера %s без maxLength=%d", k, forecastSphereMaxLen+forecastSchemaPad)
 		}
 	}
-	if got := forecastSchemaMain(false, false, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 1000 {
-		t.Fatalf("maxLength summary общего года = %v, ждём 1000", got)
+	if got := forecastSchemaMain(false, false, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 1000+forecastSchemaPad {
+		t.Fatalf("maxLength summary общего года = %v, ждём %d", got, 1000+forecastSchemaPad)
 	}
 	semP := forecastSchemaSemantic()["properties"].(map[string]any)
-	if got := semP["resonance_note"].(map[string]any)["maxLength"]; got != 250 {
-		t.Fatalf("maxLength resonance_note = %v, ждём 250", got)
+	if got := semP["resonance_note"].(map[string]any)["maxLength"]; got != 250+forecastSchemaPad {
+		t.Fatalf("maxLength resonance_note = %v, ждём %d", got, 250+forecastSchemaPad)
 	}
 	semInner := semP["semantic"].(map[string]any)["properties"].(map[string]any)
-	if got := semInner["note"].(map[string]any)["maxLength"]; got != 200 {
-		t.Fatalf("maxLength semantic.note = %v, ждём 200", got)
+	if got := semInner["note"].(map[string]any)["maxLength"]; got != 200+forecastSchemaPad {
+		t.Fatalf("maxLength semantic.note = %v, ждём %d", got, 200+forecastSchemaPad)
 	}
 	if !strings.Contains(forecastStructuredSpheresAppendix("s", false), "пустую строку") {
 		t.Fatal("в appendix нет инструкции про пустую строку для сферы без оснований")
@@ -215,13 +216,99 @@ func TestForecastValidators(t *testing.T) {
 		t.Fatalf("склеенные ключи сфер через экранированные кавычки не отклонены: %v", errs)
 	}
 	// обычные кавычки для выделения — не ошибка
-	if _, errs := forecastValidateSpheres(map[string]string{"career": validSphereText("Карьера") + ` "рост"`}); len(errs) != 0 {
+	quoteText := strings.Replace(validSphereText("Карьера"), "спокойные шаги", "спокойные «шаги»", 1)
+	if _, errs := forecastValidateSpheres(map[string]string{"career": quoteText}); len(errs) != 0 {
 		t.Fatalf("нормальные кавычки в тексте сферы отклонены: %v", errs)
+	}
+	// обрезка без конца предложения и иероглифы отклоняются
+	cut := fmt.Sprintf("%s С двадцать пятого по триつ", strings.TrimSuffix(validSphereText("Карьера"), "."))
+	if _, errs := forecastValidateSpheres(map[string]string{"growth": cut}); len(errs) == 0 {
+		t.Fatal("обрезанная сфера с иероглифом не отклонена")
+	} else if joined := strings.Join(errs, " "); !strings.Contains(joined, "иероглифы") {
+		t.Fatalf("ошибка про иероглифы неконкретная: %v", errs)
+	}
+	if args := forecastValidateSpheres; args == nil {
+		t.Fatal("недостижимо")
+	}
+	noEnd := strings.TrimSuffix(validSphereText("Карьера"), ".")
+	if _, errs := forecastValidateSpheres(map[string]string{"career": noEnd}); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "обрывается") {
+		t.Fatalf("сфера без конца предложения не отклонена: %v", errs)
 	}
 	// пустая сфера допустима (required в схеме, но валидатор её отбрасывает)
 	clean, errs = forecastValidateSpheres(map[string]string{"career": okText, "love": ""})
 	if len(errs) != 0 || len(clean) != 1 || clean["career"] == "" {
 		t.Fatalf("пустая сфера должна отбрасываться без ошибки: clean=%v errs=%v", clean, errs)
+	}
+}
+
+func TestForecastArtifactValidators(t *testing.T) {
+	facts := testFacts()
+	longText := strings.Repeat("Длинный текст события. ", 15)
+	if _, errs := forecastMapHighlights([]ForecastHighlight{{Date: "2027-01-03", Fact: "1", Text: longText}}, facts, true); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "максимум 250") {
+		t.Fatalf("длинный highlight не отклонён: %v", errs)
+	}
+	if _, errs := forecastMapHighlights([]ForecastHighlight{{Date: "2027-01-03", Fact: "1", Text: "Текст с つ."}}, facts, true); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "иероглифы") {
+		t.Fatalf("highlight с иероглифом не отклонён: %v", errs)
+	}
+	if _, errs := forecastMapHighlights([]ForecastHighlight{{Date: "2027-01-03", Fact: "1", Text: "Текст без конца"}}, facts, true); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "обрывается") {
+		t.Fatalf("highlight без конца предложения не отклонён: %v", errs)
+	}
+
+	sp := validSphereText("Карьера")
+	advice := func(a string) []string {
+		b, _ := json.Marshal(map[string]any{"spheres": map[string]string{"career": sp}, "advice": a})
+		_, _, errs := forecastParseSpheresPart(string(b), true, 2027, 0)
+		return errs
+	}
+	if errs := advice(strings.Repeat("Совет на год. ", 40)); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "максимум 400") {
+		t.Fatalf("длинный advice не отклонён: %v", errs)
+	}
+	if errs := advice("Совет с つ."); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "иероглифы") {
+		t.Fatalf("advice с иероглифом не отклонён: %v", errs)
+	}
+	if errs := advice("Совет без конца"); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "обрывается") {
+		t.Fatalf("advice без конца не отклонён: %v", errs)
+	}
+
+	semantic := func(note string) []string {
+		b, _ := json.Marshal(map[string]any{
+			"resonance_note": "Внешние транзиты поддерживают внутренние тенденции.",
+			"semantic": map[string]any{
+				"score": 50, "support": []string{"карьера"}, "conflict": []string{}, "note": note,
+			},
+		})
+		_, _, errs := forecastParseSemanticPart(string(b))
+		return errs
+	}
+	if errs := semantic(strings.Repeat("Заметка о знаке. ", 20)); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "максимум 200") {
+		t.Fatalf("длинный semantic.note не отклонён: %v", errs)
+	}
+	if errs := semantic("Заметка с つ."); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "иероглифы") {
+		t.Fatalf("semantic.note с иероглифом не отклонён: %v", errs)
+	}
+	if errs := semantic("Заметка без конца"); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "обрывается") {
+		t.Fatalf("semantic.note без конца не отклонён: %v", errs)
+	}
+
+	if probs := forecastSummaryProblems("Главная тема года — рост и спокойные решения"); len(probs) == 0 || !strings.Contains(strings.Join(probs, " "), "обрывается") {
+		t.Fatalf("summary без конца предложения не отклонён: %v", probs)
+	}
+	// Слишком длинный summary отклоняется в parseMainPart (максимум зависит от юнита).
+	hs := []map[string]any{
+		{"date": "2027-01-03", "fact": "1", "text": "Период важных договорённостей и перемен."},
+		{"date": "2027-01-15", "fact": "2", "text": "Спокойное время для выводов и честных разговоров."},
+		{"date": "2027-02-04", "fact": "3", "text": "Яркое событие месяца, которое задаёт новый вектор."},
+	}
+	mainJSON, _ := json.Marshal(map[string]any{"summary": strings.Repeat("Тема года. ", 130), "highlights": hs})
+	if _, errs := forecastParseMainPart(string(mainJSON), facts, false, false); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "максимум 1000") {
+		t.Fatalf("длинный summary не отклонён: %v", errs)
+	}
+	// Точка в конце, но с закрывающей кавычкой/скобкой — валидно; CJK-пунктуация — нет.
+	if !forecastEndsSentence("Текст в кавычках «вот так».") || forecastEndsSentence("Текст без точки") {
+		t.Fatal("forecastEndsSentence работает неверно")
+	}
+	if !forecastHasCJK("текст。") || !forecastHasCJK("текст𠀀") {
+		t.Fatal("forecastHasCJK не ловит CJK-пунктуацию/расширение B")
 	}
 }
 
