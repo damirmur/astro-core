@@ -1542,6 +1542,15 @@ func chatCompleteLLMOpts(ctx context.Context, baseURL, key, model, prompt string
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
+	// Локальные вызовы (прогноз, ежедневный календарь, гороскопы, админские
+	// генерации) сериализуем общим слотом; таймаут HTTP стартует после него.
+	if llmIsLocalBase(baseURL) {
+		release, werr := llmWaitLocalSlot(ctx)
+		if werr != nil {
+			return llmReply{}, werr
+		}
+		defer release()
+	}
 	client := &http.Client{Timeout: dailyLLMTimeout}
 	resp, err := client.Do(req)
 	if err != nil {

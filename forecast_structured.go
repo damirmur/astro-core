@@ -14,9 +14,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
-	"net"
-	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -96,8 +95,20 @@ func forecastLLMKeyCtx(ctx context.Context) string {
 }
 
 const (
-	forecastSphereMinLen = 90
-	forecastSphereMaxLen = 220
+	forecastSphereMinLen       = 90
+	forecastSphereMaxLen       = 260
+	forecastSphereTargetMinLen = 110
+	forecastSphereTargetMaxLen = 200
+	forecastHighlightMaxLen    = 250
+	forecastAdviceMaxLen       = 400
+	forecastResonanceNoteMax   = 250
+	forecastSemanticNoteMax    = 200
+	forecastSemanticItemMax    = 150
+	// Лимиты summary по типу юнита (мягкий предел валидатора и промпта).
+	forecastSummaryMaxYear          = 1000
+	forecastSummaryMaxMonth         = 500
+	forecastSummaryMaxPersonalYear  = 900
+	forecastSummaryMaxPersonalMonth = 700
 	// Запас схемы поверх мягких лимитов: JSON Schema maxLength в llama-server
 	// обрывает строку молча (вплоть до середины слова/иероглифа), поэтому
 	// грамматика должна пропускать полный текст, а длину проверяет валидатор
@@ -105,32 +116,30 @@ const (
 	forecastSchemaPad = 200
 )
 
+// forecastSummaryMaxLen — мягкий лимит summary для типа юнита.
+func forecastSummaryMaxLen(monthly, personal bool) int {
+	switch {
+	case personal && monthly:
+		return forecastSummaryMaxPersonalMonth
+	case personal:
+		return forecastSummaryMaxPersonalYear
+	case monthly:
+		return forecastSummaryMaxMonth
+	default:
+		return forecastSummaryMaxYear
+	}
+}
+
 func forecastSchemaEnabled() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv("FORECAST_LLM_SCHEMA")))
 	return !(v == "0" || v == "off" || v == "false" || v == "no")
 }
 
-// forecastIsLocalURL — URL модели локальный/приватный (не внешний платный API).
+// forecastIsLocalURL — URL модели локальный/приватный (не внешний платный
+// API): loopback/приватные IP, localhost/.local и DAILY_LLM_LOCAL_HOSTS
+// (единая классификация с dailyLocalLLMBase).
 func forecastIsLocalURL(raw string) bool {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return false
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	h := strings.ToLower(u.Hostname())
-	if h == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(h)
-	if ip == nil {
-		return false
-	}
-	// Только IP-литерал: 127.0.0.1/::1 (loopback) и приватные сети
-	// 10/8, 172.16/12, 192.168/16 — не внешний платный API.
-	return ip.IsLoopback() || ip.IsPrivate()
+	return dailyLocalLLMBase(raw)
 }
 
 // forecastStructuredEnabled — фича-флаг: FORECAST_LLM_MODE=structured|legacy
@@ -234,14 +243,14 @@ func forecastStructuredMainAppendix(monthly, personal bool, style string, n int)
 	} else {
 		b.WriteString("Верни JSON-объект с полями summary и highlights: ")
 	}
-	b.WriteString("{\"summary\":\"...\",\"highlights\":[{\"date\":\"YYYY-MM-DD\",\"fact\":\"номер\",\"text\":\"80–250 символов\"}]}.\n")
+	b.WriteString(fmt.Sprintf("{\"summary\":\"...\",\"highlights\":[{\"date\":\"YYYY-MM-DD\",\"fact\":\"номер\",\"text\":\"80–%d символов\"}]}.\n", forecastHighlightMaxLen))
 	b.WriteString("highlights — " + count + " ключевых событий; fact — число из поля n; даты/периоды пиши в highlights, а не в summary. ")
 	b.WriteString("Список highlights расположи строго по возрастанию даты (от раннего события к позднему).\n")
-	b.WriteString("summary — только главная тема и общий смысл: без дат, без периодов (не пиши «с …», «до …», «пик», годы и названия месяцев), без названий конфигураций, фигур и аспектов")
+	b.WriteString("summary — только главная тема и общий смысл: строго без дат, месяцев, годов, периодов и пиков (не пиши «с …», «до …», «пик», названия месяцев, годы и даты), без названий конфигураций, фигур и аспектов")
 	if style == "popular" {
-		b.WriteString(", без астрологических терминов")
+		b.WriteString("; простой язык без астрологических терминов")
 	}
-	b.WriteString(". Без markdown и пояснений.\n")
+	b.WriteString(". Это правило действует для всех стилей, включая популярный. Без markdown и пояснений.\n")
 	return b.String()
 }
 
@@ -260,10 +269,11 @@ func forecastStructuredSpheresAppendix(summary string, needAdvice bool) string {
 	}
 	b.WriteString("В spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах; ")
 	b.WriteString("если для сферы оснований в фактах нет — верни для неё пустую строку (например \"love\":\"\"). ")
-	b.WriteString("длина текста каждой непустой сферы строго 90–220 символов (это требование важнее указанного выше диапазона 150–450). ")
+	b.WriteString(fmt.Sprintf("длина текста каждой непустой сферы строго %d–%d символов, цель %d–%d символов: пиши 2–3 законченных предложения и не приближайся к верхней границе %d (это только крайний предел; требование важнее общих формулировок выше). ",
+		forecastSphereMinLen, forecastSphereMaxLen, forecastSphereTargetMinLen, forecastSphereTargetMaxLen, forecastSphereMaxLen))
 	b.WriteString("В каждой сфере перечисляй даты и периоды строго хронологически — от раннего к позднему; каждый период — отдельным предложением, не смешивай периоды в одном предложении. ")
 	if needAdvice {
-		b.WriteString("advice — короткий совет на год (без markdown, до 400 символов). ")
+		b.WriteString(fmt.Sprintf("advice — короткий совет на год (без markdown, 150–%d символов). ", forecastAdviceMaxLen))
 	}
 	b.WriteString("Не повторяй summary и не включай другие поля. Без markdown и пояснений.\n")
 	return b.String()
@@ -276,7 +286,12 @@ func forecastStructuredSemanticAppendix(summary string, monthly bool) string {
 	b.WriteString("\n\n=== СТРУКТУРИРОВАННЫЙ ОТВЕТ (часть 3: резонанс и сравнение) ===\n")
 	b.WriteString("Summary уже готов: " + forecastCompact(summary) + "\n")
 	b.WriteString("В этом ответе верни ТОЛЬКО JSON-объект с полями resonance_note и semantic: ")
-	b.WriteString("{\"resonance_note\":\"60–200 символов\",\"semantic\":{\"score\":0,\"support\":[\"...\"],\"conflict\":[\"...\"],\"note\":\"60–200 символов\"}}. ")
+	resLo := 80
+	if monthly {
+		resLo = 60
+	}
+	b.WriteString(fmt.Sprintf("{\"resonance_note\":\"%d–%d символов\",\"semantic\":{\"score\":0,\"support\":[\"...\"],\"conflict\":[\"...\"],\"note\":\"60–%d символов\"}}. ",
+		resLo, forecastResonanceNoteMax, forecastSemanticNoteMax))
 	b.WriteString("score — целое 0–100; support/conflict — до 3 коротких пунктов; если sign_forecast null — score 0 и note «Прогноз для знака ещё не готов». ")
 	b.WriteString("Не включай summary, highlights, spheres и advice. Без markdown и пояснений.\n")
 	return b.String()
@@ -298,18 +313,10 @@ func forecastSchemaObject(props map[string]any, required []string) map[string]an
 // maxLength (грамматика llama-server обрывает зацикленные/раздутые строки).
 func forecastSchemaMain(monthly, personal bool, n int) map[string]any {
 	lo, hi := 3, 6
-	summaryMax := 1000
 	if monthly {
 		lo, hi = 2, 4
-		summaryMax = 500
 	}
-	if personal {
-		if monthly {
-			summaryMax = 700
-		} else {
-			summaryMax = 900
-		}
-	}
+	summaryMax := forecastSummaryMaxLen(monthly, personal)
 	if n == 0 {
 		lo, hi = 0, 0
 	}
@@ -324,7 +331,7 @@ func forecastSchemaMain(monthly, personal bool, n int) map[string]any {
 	item := forecastSchemaObject(map[string]any{
 		"date": map[string]any{"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
 		"fact": factProp,
-		"text": map[string]any{"type": "string", "maxLength": 250 + forecastSchemaPad},
+		"text": map[string]any{"type": "string", "maxLength": forecastHighlightMaxLen + forecastSchemaPad},
 	}, []string{"date", "fact", "text"})
 	return forecastSchemaObject(map[string]any{
 		"summary": map[string]any{"type": "string", "maxLength": summaryMax + forecastSchemaPad},
@@ -354,7 +361,7 @@ func forecastSchemaSpheres(needAdvice bool) map[string]any {
 	top := map[string]any{"spheres": spheres}
 	required := []string{"spheres"}
 	if needAdvice {
-		top["advice"] = map[string]any{"type": "string", "maxLength": 400 + forecastSchemaPad}
+		top["advice"] = map[string]any{"type": "string", "maxLength": forecastAdviceMaxLen + forecastSchemaPad}
 		required = append(required, "advice")
 	}
 	return forecastSchemaObject(top, required)
@@ -363,12 +370,12 @@ func forecastSchemaSpheres(needAdvice bool) map[string]any {
 func forecastSchemaSemantic() map[string]any {
 	sem := forecastSchemaObject(map[string]any{
 		"score":    map[string]any{"type": "integer", "minimum": 0, "maximum": 100},
-		"support":  map[string]any{"type": "array", "items": map[string]any{"type": "string", "maxLength": 150 + forecastSchemaPad}, "maxItems": 3},
-		"conflict": map[string]any{"type": "array", "items": map[string]any{"type": "string", "maxLength": 150 + forecastSchemaPad}, "maxItems": 3},
-		"note":     map[string]any{"type": "string", "maxLength": 200 + forecastSchemaPad},
+		"support":  map[string]any{"type": "array", "items": map[string]any{"type": "string", "maxLength": forecastSemanticItemMax + forecastSchemaPad}, "maxItems": 3},
+		"conflict": map[string]any{"type": "array", "items": map[string]any{"type": "string", "maxLength": forecastSemanticItemMax + forecastSchemaPad}, "maxItems": 3},
+		"note":     map[string]any{"type": "string", "maxLength": forecastSemanticNoteMax + forecastSchemaPad},
 	}, []string{"score", "support", "conflict", "note"})
 	return forecastSchemaObject(map[string]any{
-		"resonance_note": map[string]any{"type": "string", "maxLength": 250 + forecastSchemaPad},
+		"resonance_note": map[string]any{"type": "string", "maxLength": forecastResonanceNoteMax + forecastSchemaPad},
 		"semantic":       sem,
 	}, []string{"resonance_note", "semantic"})
 }
@@ -462,8 +469,8 @@ func forecastMapHighlights(hs []ForecastHighlight, facts []ForecastFact, short b
 			errs = append(errs, fmt.Sprintf("highlight[%d]: текст обрывается без конца предложения", i+1))
 			continue
 		}
-		if n := utf8.RuneCountInString(h.Text); n > 250 {
-			errs = append(errs, fmt.Sprintf("highlight[%d]: %d символов, максимум 250", i+1, n))
+		if n := utf8.RuneCountInString(h.Text); n > forecastHighlightMaxLen {
+			errs = append(errs, fmt.Sprintf("highlight[%d]: %d символов, максимум %d", i+1, n, forecastHighlightMaxLen))
 			continue
 		}
 		var f ForecastFact
@@ -511,7 +518,47 @@ func forecastHighlightsCountProblems(n int, monthly bool, factCount int) []strin
 	return nil
 }
 
-// forecastValidateSpheres проверяет только известные сферы и длину 90–220.
+// forecastTrimToSentence обрезает строку по последнему концу предложения
+// в допустимом диапазоне [minLen, maxLen] (включая закрывающие кавычки/скобки
+// после точки). Возвращает false, если полного предложения в диапазоне нет.
+func forecastTrimToSentence(s string, minLen, maxLen int) (string, bool) {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxLen {
+		return string(r), len(r) >= minLen
+	}
+	lastEnd := -1
+	for i := 0; i < len(r) && i < maxLen; i++ {
+		if r[i] != '.' && r[i] != '!' && r[i] != '?' && r[i] != '…' {
+			continue
+		}
+		j := i + 1
+		for j < len(r) && j <= maxLen && strings.ContainsRune("»”\"')]", r[j]) {
+			j++
+		}
+		if j < minLen || j > maxLen {
+			continue
+		}
+		// Не считаем концом предложения сокращение/дату вида «3.5» или инициал:
+		// следующая руна после точки должна быть пробелом/концом/закрывающей.
+		if j < len(r) && r[j] != ' ' && r[j] != '\n' && r[j] != '\t' {
+			continue
+		}
+		lastEnd = j
+	}
+	if lastEnd < minLen {
+		return "", false
+	}
+	out := strings.TrimSpace(string(r[:lastEnd]))
+	n := utf8.RuneCountInString(out)
+	if n < minLen || n > maxLen {
+		return "", false
+	}
+	return out, true
+}
+
+// forecastValidateSpheres проверяет только известные сферы и длину 90–260.
+// Слишком длинную сферу с полными предложениями аккуратно обрезаем по последней
+// точке в допустимый диапазон; если такого предложения нет — ошибка и ретрай.
 func forecastValidateSpheres(in map[string]string) (map[string]string, []string) {
 	clean := map[string]string{}
 	allowed := map[string]bool{}
@@ -536,11 +583,18 @@ func forecastValidateSpheres(in map[string]string) (map[string]string, []string)
 			errs = append(errs, fmt.Sprintf("сфера %s: иероглифы/посторонние символы", k))
 			continue
 		}
+		n := utf8.RuneCountInString(s)
+		if n > forecastSphereMaxLen {
+			// Длинную сферу с полными предложениями обрезаем по последней
+			// точке в допустимый диапазон (даже если хвост оборван лимитом).
+			if trimmed, ok := forecastTrimToSentence(s, forecastSphereMinLen, forecastSphereMaxLen); ok {
+				s, n = trimmed, utf8.RuneCountInString(trimmed)
+			}
+		}
 		if !forecastEndsSentence(s) {
 			errs = append(errs, fmt.Sprintf("сфера %s: текст обрывается без конца предложения", k))
 			continue
 		}
-		n := utf8.RuneCountInString(s)
 		if n < forecastSphereMinLen || n > forecastSphereMaxLen {
 			errs = append(errs, fmt.Sprintf("сфера %s: %d символов, нужно %d–%d", k, n, forecastSphereMinLen, forecastSphereMaxLen))
 			continue
@@ -593,27 +647,94 @@ func forecastStructuredSleep(ctx context.Context, attempt int) bool {
 	}
 }
 
+// forecastStageName — «юнит/этап» для логов и ошибок.
+func forecastStageName(label, stage string) string {
+	label = strings.TrimSpace(label)
+	stage = strings.TrimSpace(stage)
+	switch {
+	case label == "":
+		return stage
+	case stage == "":
+		return label
+	default:
+		return label + "/" + stage
+	}
+}
+
+// forecastValidationKinds — типы ошибок валидации для метрик ретраев.
+func forecastValidationKinds(errs []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range errs {
+		low := strings.ToLower(e)
+		k := "other"
+		switch {
+		case strings.Contains(low, "сфера") || strings.Contains(low, "advice"):
+			k = "spheres"
+		case strings.Contains(low, "highlight"):
+			k = "highlights"
+		case strings.Contains(low, "summary"):
+			k = "summary"
+		case strings.Contains(low, "semantic") || strings.Contains(low, "resonance_note"):
+			k = "semantic"
+		case strings.Contains(low, "json"):
+			k = "json"
+		}
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 {
+		out = []string{"other"}
+	}
+	return out
+}
+
 // forecastStructuredPart — вызов одной части по цепочке моделей с ретраями.
 // validate получает сырой текст и возвращает список конкретных ошибок.
+//
+// Политика: ошибка валидации (контент) ретраится на той же модели и после
+// исчерпания попыток возвращается ошибка юнита — на следующую модель не
+// переключаемся (смена модели на локальном сервере с --models-max 1 выгружает
+// 26B, а 12B слабее и чаще бракуется). Fallback на следующую модель — только
+// при ошибке вызова (сеть/таймаут/HTTP/OOM, пустой или обрезанный ответ).
+// forecastStructuredPart — совместимая обёртка без метки юнита/этапа.
 func forecastStructuredPart(ctx context.Context, models []string, prompt string, schema map[string]any, temp float64, usage *forecastUsage, validate func(text string) []string) (string, string, error) {
+	return forecastStructuredPartEx(ctx, models, prompt, schema, temp, usage, "", "", validate)
+}
+
+func forecastStructuredPartEx(ctx context.Context, models []string, prompt string, schema map[string]any, temp float64, usage *forecastUsage, label, stage string, validate func(text string) []string) (string, string, error) {
 	if len(models) == 0 {
 		return "", "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
 	}
+	where := forecastStageName(label, stage)
 	var lastErr error
-	for _, model := range models {
+	lastModel := ""
+	for mi, model := range models {
+		if mi > 0 {
+			log.Printf("Прогноз LLM метрика: fallback stage=%s from=%s to=%s reason=%q", where, models[mi-1], model, fmt.Sprint(lastErr))
+		}
 		limit := forecastLLMInitialTokens
 		q := prompt
 		truncRetried := false
+		validationRejected := false
 		for tries := 0; tries < forecastStructuredAttempts; tries++ {
 			if err := ctx.Err(); err != nil {
-				return "", "", err
+				return "", lastModel, err
 			}
+			started := time.Now()
 			reply, err := forecastStructuredHTTP(ctx, model, q, limit, temp, schema)
+			elapsed := time.Since(started)
 			if err != nil {
-				lastErr = err
+				lastModel = model
+				lastErr = fmt.Errorf("%s [%s]: ошибка вызова: %w", model, where, err)
+				validationRejected = false
+				log.Printf("Прогноз LLM: %s: %s, попытка %d/%d, ошибка вызова за %.1f с: %v",
+					where, model, tries+1, forecastStructuredAttempts, elapsed.Seconds(), err)
 				if tries < forecastStructuredAttempts-1 {
 					if !forecastStructuredSleep(ctx, tries) {
-						return "", "", ctx.Err()
+						return "", lastModel, ctx.Err()
 					}
 					continue
 				}
@@ -621,13 +742,18 @@ func forecastStructuredPart(ctx context.Context, models []string, prompt string,
 			}
 			usage.addReply(model, reply)
 			text := strings.TrimSpace(reply.Text)
+			log.Printf("Прогноз LLM: %s: %s, попытка %d/%d, finish=%s, %.1f с, токены in=%d out=%d (reasoning=%d), симв.=%d",
+				where, model, tries+1, forecastStructuredAttempts, reply.FinishReason, elapsed.Seconds(),
+				reply.PromptTokens, reply.CompletionTokens, reply.ReasoningTokens, utf8.RuneCountInString(text))
 			if reply.FinishReason == "length" {
+				lastModel = model
+				validationRejected = false
 				if truncRetried {
-					lastErr = fmt.Errorf("%s: ответ обрезан после корректирующего повтора (max_tokens=%d)", model, limit)
+					lastErr = fmt.Errorf("%s [%s]: ответ обрезан после корректирующего повтора (max_tokens=%d)", model, where, limit)
 					break
 				}
 				if limit < forecastLLMMaxTokens {
-					lastErr = fmt.Errorf("%s: ответ обрезан (finish=length, reasoning=%d), поднимаем max_tokens", model, reply.ReasoningTokens)
+					lastErr = fmt.Errorf("%s [%s]: ответ обрезан (finish=length, reasoning=%d), поднимаем max_tokens", model, where, reply.ReasoningTokens)
 					next := limit * 2
 					if next > forecastLLMMaxTokens {
 						next = forecastLLMMaxTokens
@@ -636,7 +762,7 @@ func forecastStructuredPart(ctx context.Context, models []string, prompt string,
 					q = prompt
 					continue
 				}
-				lastErr = fmt.Errorf("%s: ответ обрезан на max_tokens=%d", model, limit)
+				lastErr = fmt.Errorf("%s [%s]: ответ обрезан на max_tokens=%d", model, where, limit)
 				// Один корректирующий повтор: просим короче и возвращаем лимит
 				// к стартовому, чтобы не крутить 4 раза один и тот же обрезанный
 				// ответ (редкие зацикливания модели на лимите).
@@ -646,10 +772,12 @@ func forecastStructuredPart(ctx context.Context, models []string, prompt string,
 				continue
 			}
 			if text == "" {
-				lastErr = fmt.Errorf("%s: пустой ответ (finish=%s, reasoning=%d)", model, reply.FinishReason, reply.ReasoningTokens)
+				lastModel = model
+				lastErr = fmt.Errorf("%s [%s]: пустой ответ (finish=%s, reasoning=%d)", model, where, reply.FinishReason, reply.ReasoningTokens)
+				validationRejected = false
 				if tries < forecastStructuredAttempts-1 {
 					if !forecastStructuredSleep(ctx, tries) {
-						return "", "", ctx.Err()
+						return "", lastModel, ctx.Err()
 					}
 					continue
 				}
@@ -659,18 +787,35 @@ func forecastStructuredPart(ctx context.Context, models []string, prompt string,
 			if len(errs) == 0 {
 				return text, model, nil
 			}
-			lastErr = fmt.Errorf("%s: %s", model, strings.Join(errs, "; "))
+			lastModel = model
+			validationRejected = true
+			lastErr = fmt.Errorf("%s [%s]: ошибка валидации (попытка %d/%d): %s",
+				model, where, tries+1, forecastStructuredAttempts, strings.Join(errs, "; "))
+			log.Printf("Прогноз LLM: %s: %s, попытка %d/%d, ошибки валидации: %s",
+				where, model, tries+1, forecastStructuredAttempts, strings.Join(errs, "; "))
+			for _, kind := range forecastValidationKinds(errs) {
+				log.Printf("Прогноз LLM метрика: validation_retry kind=%s model=%s stage=%s attempt=%d",
+					kind, model, where, tries+1)
+			}
+			if tries == forecastStructuredAttempts-1 {
+				// Ошибка контента: не переключаемся на запасную модель.
+				return "", model, lastErr
+			}
 			q = prompt + "\n\nОшибки предыдущего ответа: " + strings.Join(errs, "; ") +
 				". Исправь их и верни снова ТОЛЬКО корректный JSON по схеме, без markdown и пояснений."
 			if limit < forecastLLMMaxTokens {
 				limit = forecastLLMMaxTokens
 			}
 		}
+		if validationRejected {
+			return "", model, lastErr
+		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("все модели недоступны")
 	}
-	return "", "", lastErr
+	log.Printf("Прогноз LLM метрика: failed stage=%s model=%s reason=%q", where, lastModel, fmt.Sprint(lastErr))
+	return "", lastModel, lastErr
 }
 
 // ─── Публичные юниты (общий/знаковый год и месяц) ───────────────────────────
@@ -681,6 +826,8 @@ type forecastStructuredRequest struct {
 	Facts   []ForecastFact
 	Monthly bool
 	Style   string
+	// Label — метка юнита для логов («общий месяц 2027.8», «личный год 2027»).
+	Label string
 	// Personal=true — личный прогноз (дополнительная часть semantic и
 	// нумерация частей ответа).
 	Personal bool
@@ -698,17 +845,7 @@ func forecastParseMainPart(text string, facts []ForecastFact, monthly, personal 
 	var errs []string
 	u.Summary = strings.TrimSpace(u.Summary)
 	errs = append(errs, forecastSummaryProblems(u.Summary)...)
-	summaryMax := 1000
-	if monthly {
-		summaryMax = 500
-	}
-	if personal {
-		if monthly {
-			summaryMax = 700
-		} else {
-			summaryMax = 900
-		}
-	}
+	summaryMax := forecastSummaryMaxLen(monthly, personal)
 	if n := utf8.RuneCountInString(u.Summary); n > summaryMax {
 		errs = append(errs, fmt.Sprintf("summary: %d символов, максимум %d", n, summaryMax))
 	}
@@ -759,8 +896,8 @@ func forecastParseSpheresPart(text string, needAdvice bool, year, month int) (ma
 			errs = append(errs, "advice содержит иероглифы/посторонние символы")
 		} else if !forecastEndsSentence(adv) {
 			errs = append(errs, "advice обрывается без конца предложения")
-		} else if n := utf8.RuneCountInString(adv); n > 400 {
-			errs = append(errs, fmt.Sprintf("advice: %d символов, максимум 400", n))
+		} else if n := utf8.RuneCountInString(adv); n > forecastAdviceMaxLen {
+			errs = append(errs, fmt.Sprintf("advice: %d символов, максимум %d", n, forecastAdviceMaxLen))
 		}
 	}
 	if len(errs) > 0 {
@@ -782,7 +919,7 @@ func forecastCallUnitStructured(ctx context.Context, req forecastStructuredReque
 		_, errs := forecastParseMainPart(text, req.Facts, req.Monthly, req.Personal)
 		return errs
 	}
-	rawMain, model, err := forecastStructuredPart(ctx, models, mainPrompt, mainSchema, forecastTempStruct(), usage, validateMain)
+	rawMain, model, err := forecastStructuredPartEx(ctx, models, mainPrompt, mainSchema, forecastTempStruct(), usage, req.Label, "main", validateMain)
 	if err != nil {
 		return ForecastTextUnit{}, model, err
 	}
@@ -801,7 +938,7 @@ func forecastCallUnitStructured(ctx context.Context, req forecastStructuredReque
 		_, _, errs := forecastParseSpheresPart(text, needAdvice, unitYear, unitMonth)
 		return errs
 	}
-	rawSp, model2, err := forecastStructuredPart(ctx, models, spPrompt, spSchema, forecastTempProse(), usage, validateSpheres)
+	rawSp, model2, err := forecastStructuredPartEx(ctx, models, spPrompt, spSchema, forecastTempProse(), usage, req.Label, "spheres", validateSpheres)
 	if model2 != "" {
 		model = model2
 		models = forecastPreferModel(models, model)
@@ -849,8 +986,8 @@ func forecastParseSemanticPart(text string) (string, *ForecastSemanticResonance,
 		errs = append(errs, "resonance_note содержит иероглифы/посторонние символы")
 	} else if !forecastEndsSentence(note) {
 		errs = append(errs, "resonance_note обрывается без конца предложения")
-	} else if n := utf8.RuneCountInString(note); n > 250 {
-		errs = append(errs, fmt.Sprintf("resonance_note: %d символов, максимум 250", n))
+	} else if n := utf8.RuneCountInString(note); n > forecastResonanceNoteMax {
+		errs = append(errs, fmt.Sprintf("resonance_note: %d символов, максимум %d", n, forecastResonanceNoteMax))
 	}
 	if p.Semantic == nil {
 		errs = append(errs, "нет объекта semantic")
@@ -863,8 +1000,8 @@ func forecastParseSemanticPart(text string) (string, *ForecastSemanticResonance,
 		errs = append(errs, "semantic.note содержит иероглифы/посторонние символы")
 	} else if !forecastEndsSentence(semNote) {
 		errs = append(errs, "semantic.note обрывается без конца предложения")
-	} else if n := utf8.RuneCountInString(semNote); n > 200 {
-		errs = append(errs, fmt.Sprintf("semantic.note: %d символов, максимум 200", n))
+	} else if n := utf8.RuneCountInString(semNote); n > forecastSemanticNoteMax {
+		errs = append(errs, fmt.Sprintf("semantic.note: %d символов, максимум %d", n, forecastSemanticNoteMax))
 	}
 	for _, list := range [][]string{p.Semantic.Support, p.Semantic.Conflict} {
 		for _, item := range list {
@@ -876,8 +1013,8 @@ func forecastParseSemanticPart(text string) (string, *ForecastSemanticResonance,
 				errs = append(errs, "semantic: иероглифы/посторонние символы в пунктах support/conflict")
 				break
 			}
-			if n := utf8.RuneCountInString(it); n > 150 {
-				errs = append(errs, fmt.Sprintf("semantic: пункт %d символов, максимум 150", n))
+			if n := utf8.RuneCountInString(it); n > forecastSemanticItemMax {
+				errs = append(errs, fmt.Sprintf("semantic: пункт %d символов, максимум %d", n, forecastSemanticItemMax))
 				break
 			}
 		}
@@ -910,7 +1047,7 @@ func forecastCallPersonalUnitStructured(ctx context.Context, req forecastStructu
 		_, errs := forecastParseMainPart(text, req.Facts, req.Monthly, req.Personal)
 		return errs
 	}
-	rawMain, model, err := forecastStructuredPart(ctx, models, mainPrompt, mainSchema, forecastTempStruct(), usage, validateMain)
+	rawMain, model, err := forecastStructuredPartEx(ctx, models, mainPrompt, mainSchema, forecastTempStruct(), usage, req.Label, "main", validateMain)
 	if err != nil {
 		return PersonalTextUnit{}, model, err
 	}
@@ -930,7 +1067,7 @@ func forecastCallPersonalUnitStructured(ctx context.Context, req forecastStructu
 		_, _, errs := forecastParseSpheresPart(text, needAdvice, unitYear, unitMonth)
 		return errs
 	}
-	rawSp, model2, err := forecastStructuredPart(ctx, models, spPrompt, spSchema, forecastTempProse(), usage, validateSpheres)
+	rawSp, model2, err := forecastStructuredPartEx(ctx, models, spPrompt, spSchema, forecastTempProse(), usage, req.Label, "spheres", validateSpheres)
 	if model2 != "" {
 		model = model2
 		models = forecastPreferModel(models, model)
@@ -954,7 +1091,7 @@ func forecastCallPersonalUnitStructured(ctx context.Context, req forecastStructu
 		_, _, errs := forecastParseSemanticPart(text)
 		return errs
 	}
-	rawSem, model3, err := forecastStructuredPart(ctx, models, semPrompt, semSchema, forecastTempProse(), usage, validateSem)
+	rawSem, model3, err := forecastStructuredPartEx(ctx, models, semPrompt, semSchema, forecastTempProse(), usage, req.Label, "semantic", validateSem)
 	if model3 != "" {
 		model = model3
 	}
