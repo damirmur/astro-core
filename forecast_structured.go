@@ -269,7 +269,7 @@ func forecastStructuredSpheresAppendix(summary string, needAdvice bool) string {
 	}
 	b.WriteString("В spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах; ")
 	b.WriteString("если для сферы оснований в фактах нет — верни для неё пустую строку (например \"love\":\"\"). ")
-	b.WriteString(fmt.Sprintf("длина текста каждой непустой сферы строго %d–%d символов, цель %d–%d символов: пиши 2–3 законченных предложения и не приближайся к верхней границе %d (это только крайний предел; требование важнее общих формулировок выше). ",
+	b.WriteString(fmt.Sprintf("длина текста каждой непустой сферы строго %d–%d символов, цель %d–%d символов: пиши 2–3 законченных предложения и не приближайся к верхней границе %d (это только крайний предел; требование важнее общих формулировок выше). Если событий много — сокращай формулировки, но сохраняй все даты и периоды, не отбрасывай события. ",
 		forecastSphereMinLen, forecastSphereMaxLen, forecastSphereTargetMinLen, forecastSphereTargetMaxLen, forecastSphereMaxLen))
 	b.WriteString("В каждой сфере перечисляй даты и периоды строго хронологически — от раннего к позднему; каждый период — отдельным предложением, не смешивай периоды в одном предложении. ")
 	if needAdvice {
@@ -518,47 +518,10 @@ func forecastHighlightsCountProblems(n int, monthly bool, factCount int) []strin
 	return nil
 }
 
-// forecastTrimToSentence обрезает строку по последнему концу предложения
-// в допустимом диапазоне [minLen, maxLen] (включая закрывающие кавычки/скобки
-// после точки). Возвращает false, если полного предложения в диапазоне нет.
-func forecastTrimToSentence(s string, minLen, maxLen int) (string, bool) {
-	r := []rune(strings.TrimSpace(s))
-	if len(r) <= maxLen {
-		return string(r), len(r) >= minLen
-	}
-	lastEnd := -1
-	for i := 0; i < len(r) && i < maxLen; i++ {
-		if r[i] != '.' && r[i] != '!' && r[i] != '?' && r[i] != '…' {
-			continue
-		}
-		j := i + 1
-		for j < len(r) && j <= maxLen && strings.ContainsRune("»”\"')]", r[j]) {
-			j++
-		}
-		if j < minLen || j > maxLen {
-			continue
-		}
-		// Не считаем концом предложения сокращение/дату вида «3.5» или инициал:
-		// следующая руна после точки должна быть пробелом/концом/закрывающей.
-		if j < len(r) && r[j] != ' ' && r[j] != '\n' && r[j] != '\t' {
-			continue
-		}
-		lastEnd = j
-	}
-	if lastEnd < minLen {
-		return "", false
-	}
-	out := strings.TrimSpace(string(r[:lastEnd]))
-	n := utf8.RuneCountInString(out)
-	if n < minLen || n > maxLen {
-		return "", false
-	}
-	return out, true
-}
-
 // forecastValidateSpheres проверяет только известные сферы и длину 90–260.
-// Слишком длинную сферу с полными предложениями аккуратно обрезаем по последней
-// точке в допустимый диапазон; если такого предложения нет — ошибка и ретрай.
+// Длинную сферу (>260) не обрезаем (можно потерять важные даты/события):
+// возвращаем ошибку с просьбой сократить формулировки — модель получит ретрай
+// на той же модели, сохранив все периоды.
 func forecastValidateSpheres(in map[string]string) (map[string]string, []string) {
 	clean := map[string]string{}
 	allowed := map[string]bool{}
@@ -585,17 +548,18 @@ func forecastValidateSpheres(in map[string]string) (map[string]string, []string)
 		}
 		n := utf8.RuneCountInString(s)
 		if n > forecastSphereMaxLen {
-			// Длинную сферу с полными предложениями обрезаем по последней
-			// точке в допустимый диапазон (даже если хвост оборван лимитом).
-			if trimmed, ok := forecastTrimToSentence(s, forecastSphereMinLen, forecastSphereMaxLen); ok {
-				s, n = trimmed, utf8.RuneCountInString(trimmed)
+			if !forecastEndsSentence(s) {
+				errs = append(errs, fmt.Sprintf("сфера %s: %d символов, нужно %d–%d — текст обрывается без конца предложения; сократи формулировки, сохрани все даты и периоды (не отбрасывай события)", k, n, forecastSphereMinLen, forecastSphereMaxLen))
+			} else {
+				errs = append(errs, fmt.Sprintf("сфера %s: %d символов, нужно %d–%d — сократи формулировки, сохрани все даты и периоды (не отбрасывай события)", k, n, forecastSphereMinLen, forecastSphereMaxLen))
 			}
+			continue
 		}
 		if !forecastEndsSentence(s) {
 			errs = append(errs, fmt.Sprintf("сфера %s: текст обрывается без конца предложения", k))
 			continue
 		}
-		if n < forecastSphereMinLen || n > forecastSphereMaxLen {
+		if n < forecastSphereMinLen {
 			errs = append(errs, fmt.Sprintf("сфера %s: %d символов, нужно %d–%d", k, n, forecastSphereMinLen, forecastSphereMaxLen))
 			continue
 		}
@@ -718,7 +682,6 @@ func forecastStructuredPartEx(ctx context.Context, models []string, prompt strin
 		limit := forecastLLMInitialTokens
 		q := prompt
 		truncRetried := false
-		validationRejected := false
 		for tries := 0; tries < forecastStructuredAttempts; tries++ {
 			if err := ctx.Err(); err != nil {
 				return "", lastModel, err
@@ -729,7 +692,6 @@ func forecastStructuredPartEx(ctx context.Context, models []string, prompt strin
 			if err != nil {
 				lastModel = model
 				lastErr = fmt.Errorf("%s [%s]: ошибка вызова: %w", model, where, err)
-				validationRejected = false
 				log.Printf("Прогноз LLM: %s: %s, попытка %d/%d, ошибка вызова за %.1f с: %v",
 					where, model, tries+1, forecastStructuredAttempts, elapsed.Seconds(), err)
 				if tries < forecastStructuredAttempts-1 {
@@ -747,7 +709,6 @@ func forecastStructuredPartEx(ctx context.Context, models []string, prompt strin
 				reply.PromptTokens, reply.CompletionTokens, reply.ReasoningTokens, utf8.RuneCountInString(text))
 			if reply.FinishReason == "length" {
 				lastModel = model
-				validationRejected = false
 				if truncRetried {
 					lastErr = fmt.Errorf("%s [%s]: ответ обрезан после корректирующего повтора (max_tokens=%d)", model, where, limit)
 					break
@@ -774,7 +735,6 @@ func forecastStructuredPartEx(ctx context.Context, models []string, prompt strin
 			if text == "" {
 				lastModel = model
 				lastErr = fmt.Errorf("%s [%s]: пустой ответ (finish=%s, reasoning=%d)", model, where, reply.FinishReason, reply.ReasoningTokens)
-				validationRejected = false
 				if tries < forecastStructuredAttempts-1 {
 					if !forecastStructuredSleep(ctx, tries) {
 						return "", lastModel, ctx.Err()
@@ -788,7 +748,6 @@ func forecastStructuredPartEx(ctx context.Context, models []string, prompt strin
 				return text, model, nil
 			}
 			lastModel = model
-			validationRejected = true
 			lastErr = fmt.Errorf("%s [%s]: ошибка валидации (попытка %d/%d): %s",
 				model, where, tries+1, forecastStructuredAttempts, strings.Join(errs, "; "))
 			log.Printf("Прогноз LLM: %s: %s, попытка %d/%d, ошибки валидации: %s",
@@ -806,9 +765,6 @@ func forecastStructuredPartEx(ctx context.Context, models []string, prompt strin
 			if limit < forecastLLMMaxTokens {
 				limit = forecastLLMMaxTokens
 			}
-		}
-		if validationRejected {
-			return "", model, lastErr
 		}
 	}
 	if lastErr == nil {
