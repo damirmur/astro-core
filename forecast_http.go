@@ -94,7 +94,7 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 	if lang != "en" {
 		lang = "ru"
 	}
-	variant := forecastNormalizeVariant(q.Get("style"), q.Get("school"))
+	variant := forecastNormalizeVariantDetail(q.Get("style"), q.Get("school"), q.Get("detail"))
 	promptOpts := ForecastPromptOptions{
 		Variant:       variant,
 		PersonaPrompt: strings.TrimSpace(q.Get("persona")),

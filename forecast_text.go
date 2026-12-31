@@ -60,6 +60,7 @@ type ForecastTextsFile struct {
 	Lang        string                       `json:"lang"`
 	Style       string                       `json:"style,omitempty"`
 	School      string                       `json:"school,omitempty"`
+	Detail      string                       `json:"detail,omitempty"`
 	GeneratedAt string                       `json:"generated_at"`
 	Model       string                       `json:"model,omitempty"`
 	General     ForecastTextBlock            `json:"general"`

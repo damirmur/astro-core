@@ -938,3 +938,68 @@ func TestForecastGenConcurrencyLocalDefault(t *testing.T) {
 		t.Fatalf("FORECAST_LLM_CONCURRENCY=4 не применён: %d", got)
 	}
 }
+
+func TestForecastDetailVariantLimitsAndPrompt(t *testing.T) {
+	v := forecastNormalizeVariantDetail("popular", "vronskiy", "detailed")
+	if v.Detail != "detailed" || !v.IsDetailed() {
+		t.Fatalf("detail не нормализован: %+v", v)
+	}
+	if !strings.Contains(forecastTextsPathVariant(2027, "ru", v), "texts.popular.vronskiy.detailed.ru.json") {
+		t.Fatalf("путь detailed-варианта: %s", forecastTextsPathVariant(2027, "ru", v))
+	}
+	if got := forecastTextsPathVariant(2027, "ru", forecastNormalizeVariant("astro", "free")); !strings.Contains(got, "texts.ru.json") {
+		t.Fatalf("дефолтный путь изменился: %s", got)
+	}
+	sp := forecastStructuredSpheresAppendixDetail("s", false, "detailed")
+	if !strings.Contains(sp, "90–2000") || !strings.Contains(sp, "240–450") || !strings.Contains(sp, "подробно") {
+		t.Fatalf("appendix detailed без подробных лимитов: %.400s", sp)
+	}
+	schema := forecastSchemaSpheresDetail(false, "detailed")
+	props := schema["properties"].(map[string]any)["spheres"].(map[string]any)["properties"].(map[string]any)
+	for _, k := range forecastSphereKeys {
+		if got := props[k].(map[string]any)["maxLength"]; got != forecastSphereDetailedMaxLen+forecastSchemaPad {
+			t.Fatalf("maxLength detailed сферы %s = %v", k, got)
+		}
+	}
+	longText := "Карьера растёт благодаря точным решениям и опоре на факты."
+	for utf8.RuneCountInString(longText) < 300 {
+		longText += " Это предложение раскрывает важный период и его детали."
+	}
+	if n := utf8.RuneCountInString(longText); n <= forecastSphereMaxLen || n > forecastSphereDetailedMaxLen {
+		t.Fatalf("тестовый текст длины %d не в (260, 2000]", n)
+	}
+	if _, errs := forecastValidateSpheresDetail(map[string]string{"career": longText}, "detailed"); len(errs) != 0 {
+		t.Fatalf("detailed-режим должен принимать длинную сферу: %v", errs)
+	}
+	if _, errs := forecastValidateSpheres(map[string]string{"career": longText}); len(errs) == 0 {
+		t.Fatal("короткий режим должен отклонять сферу >260")
+	}
+	tooLong := strings.Repeat("Очень длинная сфера про события и периоды. ", 60)
+	if _, errs := forecastValidateSpheresDetail(map[string]string{"career": tooLong}, "detailed"); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "90–2000") {
+		t.Fatalf("detailed-режим должен отклонять >2000: %v", errs)
+	}
+	opts := ForecastPromptOptions{
+		Variant:       v,
+		PersonaPrompt: "Подход астролога-практика",
+	}
+	extra := opts.extraPrompt()
+	if !strings.Contains(extra, "Не упоминай название школы интерпретации, автора или книги") || !strings.Contains(extra, "согласно") {
+		t.Fatalf("в промпте нет запрета упоминать школу/автора: %s", extra)
+	}
+	if !strings.Contains(extra, "Пиши подробно") {
+		t.Fatalf("в detailed-промпте нет указания подробности: %s", extra)
+	}
+	if strings.Contains(opts.extraPrompt(), "Подход школы/автора:") {
+		t.Fatalf("промпт всё ещё подписывает школу/автора: %s", extra)
+	}
+	for _, tc := range []struct{ name, style, school, detail, lang string }{
+		{"texts.popular.vronskiy.detailed.ru.json", "popular", "vronskiy", "detailed", "ru"},
+		{"texts.popular.vronskiy.en.json", "popular", "vronskiy", "", "en"},
+		{"texts.ru.json", "", "", "", "ru"},
+	} {
+		m := forecastPublicTextsRe.FindStringSubmatch(tc.name)
+		if m == nil || m[1] != tc.style || m[2] != tc.school || m[3] != tc.detail || m[4] != tc.lang {
+			t.Fatalf("разбор файла %q: %v", tc.name, m)
+		}
+	}
+}
