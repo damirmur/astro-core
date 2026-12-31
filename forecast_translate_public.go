@@ -349,7 +349,7 @@ func handleForecastPublicTranslate(w http.ResponseWriter, r *http.Request) {
 	if year < 2020 || year > 2100 {
 		year = time.Now().Year()
 	}
-	variant := forecastNormalizeVariant(req.Style, req.School)
+	variant := forecastNormalizeVariantDetail(req.Style, req.School, req.Detail)
 	if strings.TrimSpace(req.Lang) == "" {
 		req.Lang = r.URL.Query().Get("lang")
 	}
@@ -360,7 +360,7 @@ func handleForecastPublicTranslate(w http.ResponseWriter, r *http.Request) {
 	}
 	if forecastFileHasCompleteVariant(year, lang, variant) {
 		forecastHTTPJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "year": year, "style": variant.Style, "school": variant.School,
+			"ok": true, "year": year, "style": variant.Style, "school": variant.School, "detail": variant.DetailKey(),
 			"lang": lang, "exists": true, "cached": true, "changed": 0, "complete": true,
 		})
 		return
@@ -393,7 +393,7 @@ func handleForecastPublicTranslate(w http.ResponseWriter, r *http.Request) {
 	defer unlock()
 	if forecastFileHasCompleteVariant(year, lang, variant) {
 		forecastHTTPJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "year": year, "style": variant.Style, "school": variant.School,
+			"ok": true, "year": year, "style": variant.Style, "school": variant.School, "detail": variant.DetailKey(),
 			"lang": lang, "exists": true, "cached": true, "changed": 0, "complete": true,
 		})
 		return

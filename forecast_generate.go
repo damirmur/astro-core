@@ -131,7 +131,7 @@ func forecastRunUnitJob(ctx context.Context, j forecastGenJob, usage *forecastUs
 	if forecastStructuredEnabledForCtx(ctx, llmEngineRouterAI) && j.basePrompt != "" {
 		req := forecastStructuredRequest{
 			Prompt: j.basePrompt, Facts: j.facts, Monthly: j.monthly,
-			Style: j.style, Label: j.label,
+			Style: j.style, Label: j.label, Detail: j.detail,
 		}
 		unit, model, err := forecastCallUnitStructured(ctx, req, usage)
 		if err != nil {
@@ -188,6 +188,7 @@ type forecastGenJob struct {
 	year       int
 	month      int
 	style      string
+	detail     string
 	apply      func(unit ForecastTextUnit, model string) error
 }
 
@@ -395,7 +396,7 @@ func forecastGenerateTexts(ctx context.Context, year int) (int, error) {
 // forecastGenerateTextsEx — догенерирует недостающие RU-юниты варианта и EN-перевод.
 // Возвращает число сгенерированных/переведённых юнитов и расход токенов LLM.
 func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVariant, opts ForecastPromptOptions) (int, *forecastUsage, error) {
-	variant = forecastNormalizeVariant(variant.Style, variant.School)
+	variant = forecastNormalizeVariantDetail(variant.Style, variant.School, variant.Detail)
 	unlockVariant := forecastLockVariant(year, variant)
 	defer unlockVariant()
 	opts.Variant = variant
@@ -434,7 +435,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 		ruJobs = append(ruJobs, forecastGenJob{
 			label: fmt.Sprintf("общий год %d %s", year, variant.Key()), prompt: forecastYearPromptEx(facts, nil, opts),
 			basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastYearPromptBaseEx(facts, nil, opts, true) }),
-			kind:       "general_year", year: year, style: variant.Style,
+			kind:       "general_year", year: year, style: variant.Style, detail: variant.Detail,
 			facts: facts.General.Events, apply: func(u ForecastTextUnit, model string) error {
 				ru.General.Year = u
 				ru.Model = model
@@ -450,7 +451,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 		ruJobs = append(ruJobs, forecastGenJob{
 			label: fmt.Sprintf("общий месяц %d.%d %s", year, m, variant.Key()), prompt: forecastMonthPromptEx(facts, nil, m, opts),
 			basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastMonthPromptBaseEx(facts, nil, m, opts, true) }),
-			kind:       "general_month", year: year, month: m, style: variant.Style,
+			kind:       "general_month", year: year, month: m, style: variant.Style, detail: variant.Detail,
 			facts: facts.Months[key].Events, monthly: true, apply: func(u ForecastTextUnit, model string) error {
 				if ru.General.Months == nil {
 					ru.General.Months = map[string]ForecastTextUnit{}
@@ -472,7 +473,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 			ruJobs = append(ruJobs, forecastGenJob{
 				label: fmt.Sprintf("знак %d год %d %s", s, year, variant.Key()), prompt: forecastYearPromptEx(facts, sf, opts),
 				basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastYearPromptBaseEx(facts, sf, opts, true) }),
-				kind:       "sign_year", year: year, style: variant.Style,
+				kind:       "sign_year", year: year, style: variant.Style, detail: variant.Detail,
 				facts: sf.Year.Events, apply: func(u ForecastTextUnit, model string) error {
 					b := ru.Signs[skey]
 					if b.Months == nil {
@@ -493,7 +494,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 			ruJobs = append(ruJobs, forecastGenJob{
 				label: fmt.Sprintf("знак %d месяц %d.%d %s", s, year, m, variant.Key()), prompt: forecastMonthPromptEx(facts, sf, m, opts),
 				basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastMonthPromptBaseEx(facts, sf, m, opts, true) }),
-				kind:       "sign_month", year: year, month: m, style: variant.Style,
+				kind:       "sign_month", year: year, month: m, style: variant.Style, detail: variant.Detail,
 				facts: sf.Months[mkey].Events, monthly: true, apply: func(u ForecastTextUnit, model string) error {
 					b := ru.Signs[skey]
 					if b.Months == nil {

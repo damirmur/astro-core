@@ -99,11 +99,16 @@ const (
 	forecastSphereMaxLen       = 260
 	forecastSphereTargetMinLen = 110
 	forecastSphereTargetMaxLen = 200
-	forecastHighlightMaxLen    = 250
-	forecastAdviceMaxLen       = 400
-	forecastResonanceNoteMax   = 250
-	forecastSemanticNoteMax    = 200
-	forecastSemanticItemMax    = 150
+	// Подробный режим (forecastDetail=detailed): запас длины без автoобрезки.
+	forecastSphereDetailedMinLen       = 90
+	forecastSphereDetailedMaxLen       = 2000
+	forecastSphereDetailedTargetMinLen = 240
+	forecastSphereDetailedTargetMaxLen = 450
+	forecastHighlightMaxLen            = 250
+	forecastAdviceMaxLen               = 400
+	forecastResonanceNoteMax           = 250
+	forecastSemanticNoteMax            = 200
+	forecastSemanticItemMax            = 150
 	// Лимиты summary по типу юнита (мягкий предел валидатора и промпта).
 	forecastSummaryMaxYear          = 1000
 	forecastSummaryMaxMonth         = 500
@@ -128,6 +133,15 @@ func forecastSummaryMaxLen(monthly, personal bool) int {
 	default:
 		return forecastSummaryMaxYear
 	}
+}
+
+// forecastSphereBounds — лимиты сфер для режима детализации (short/detailed).
+func forecastSphereBounds(detail string) (minLen, maxLen, targetMin, targetMax int) {
+	if forecastNormalizeDetail(detail) == "detailed" {
+		return forecastSphereDetailedMinLen, forecastSphereDetailedMaxLen,
+			forecastSphereDetailedTargetMinLen, forecastSphereDetailedTargetMaxLen
+	}
+	return forecastSphereMinLen, forecastSphereMaxLen, forecastSphereTargetMinLen, forecastSphereTargetMaxLen
 }
 
 func forecastSchemaEnabled() bool {
@@ -255,6 +269,11 @@ func forecastStructuredMainAppendix(monthly, personal bool, style string, n int)
 }
 
 func forecastStructuredSpheresAppendix(summary string, needAdvice bool) string {
+	return forecastStructuredSpheresAppendixDetail(summary, needAdvice, "")
+}
+
+func forecastStructuredSpheresAppendixDetail(summary string, needAdvice bool, detail string) string {
+	minLen, maxLen, tMin, tMax := forecastSphereBounds(detail)
 	var b strings.Builder
 	if needAdvice {
 		b.WriteString("\n\n=== СТРУКТУРИРОВАННЫЙ ОТВЕТ (часть 2: сферы и совет) ===\n")
@@ -269,8 +288,13 @@ func forecastStructuredSpheresAppendix(summary string, needAdvice bool) string {
 	}
 	b.WriteString("В spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах; ")
 	b.WriteString("если для сферы оснований в фактах нет — верни для неё пустую строку (например \"love\":\"\"). ")
-	b.WriteString(fmt.Sprintf("длина текста каждой непустой сферы строго %d–%d символов, цель %d–%d символов: пиши 2–3 законченных предложения и не приближайся к верхней границе %d (это только крайний предел; требование важнее общих формулировок выше). Если событий много — сокращай формулировки, но сохраняй все даты и периоды, не отбрасывай события. ",
-		forecastSphereMinLen, forecastSphereMaxLen, forecastSphereTargetMinLen, forecastSphereTargetMaxLen, forecastSphereMaxLen))
+	if forecastNormalizeDetail(detail) == "detailed" {
+		b.WriteString(fmt.Sprintf("длина текста каждой непустой сферы строго %d–%d символов, цель %d–%d символов: пиши подробно, 4–6 законченных предложений, раскрывай все важные периоды и события; автoобрезки нет — не сокращай содержание ради длины. ",
+			minLen, maxLen, tMin, tMax))
+	} else {
+		b.WriteString(fmt.Sprintf("длина текста каждой непустой сферы строго %d–%d символов, цель %d–%d символов: пиши 2–3 законченных предложения и не приближайся к верхней границе %d (это только крайний предел; требование важнее общих формулировок выше). Если событий много — сокращай формулировки, но сохраняй все даты и периоды, не отбрасывай события. ",
+			minLen, maxLen, tMin, tMax, maxLen))
+	}
 	b.WriteString("В каждой сфере перечисляй даты и периоды строго хронологически — от раннего к позднему; каждый период — отдельным предложением, не смешивай периоды в одном предложении. ")
 	if needAdvice {
 		b.WriteString(fmt.Sprintf("advice — короткий совет на год (без markdown, 150–%d символов). ", forecastAdviceMaxLen))
@@ -345,12 +369,17 @@ func forecastSchemaMain(monthly, personal bool, n int) map[string]any {
 }
 
 func forecastSchemaSpheres(needAdvice bool) map[string]any {
+	return forecastSchemaSpheresDetail(needAdvice, "")
+}
+
+func forecastSchemaSpheresDetail(needAdvice bool, detail string) map[string]any {
+	_, maxLen, _, _ := forecastSphereBounds(detail)
 	props := map[string]any{}
 	for _, k := range forecastSphereKeys {
 		// maxLength обязателен: без него 26B склеивает остальные ключи внутрь
 		// money экранированными кавычками и уходит в зацикливание до 16k токенов.
 		// Пустая строка допустима для сферы без оснований (валидатор её отбросит).
-		props[k] = map[string]any{"type": "string", "maxLength": forecastSphereMaxLen + forecastSchemaPad}
+		props[k] = map[string]any{"type": "string", "maxLength": maxLen + forecastSchemaPad}
 	}
 	spheres := map[string]any{
 		"type":                 "object",
@@ -521,8 +550,13 @@ func forecastHighlightsCountProblems(n int, monthly bool, factCount int) []strin
 // forecastValidateSpheres проверяет только известные сферы и длину 90–260.
 // Длинную сферу (>260) не обрезаем (можно потерять важные даты/события):
 // возвращаем ошибку с просьбой сократить формулировки — модель получит ретрай
-// на той же модели, сохранив все периоды.
+// на той же модели, сохранив все периоды. Для подробного режима лимит 90–2000.
 func forecastValidateSpheres(in map[string]string) (map[string]string, []string) {
+	return forecastValidateSpheresDetail(in, "")
+}
+
+func forecastValidateSpheresDetail(in map[string]string, detail string) (map[string]string, []string) {
+	minLen, maxLen, _, _ := forecastSphereBounds(detail)
 	clean := map[string]string{}
 	allowed := map[string]bool{}
 	for _, k := range forecastSphereKeys {
@@ -547,11 +581,11 @@ func forecastValidateSpheres(in map[string]string) (map[string]string, []string)
 			continue
 		}
 		n := utf8.RuneCountInString(s)
-		if n > forecastSphereMaxLen {
+		if n > maxLen {
 			if !forecastEndsSentence(s) {
-				errs = append(errs, fmt.Sprintf("сфера %s: %d символов, нужно %d–%d — текст обрывается без конца предложения; сократи формулировки, сохрани все даты и периоды (не отбрасывай события)", k, n, forecastSphereMinLen, forecastSphereMaxLen))
+				errs = append(errs, fmt.Sprintf("сфера %s: %d символов, нужно %d–%d — текст обрывается без конца предложения; сократи формулировки, сохрани все даты и периоды (не отбрасывай события)", k, n, minLen, maxLen))
 			} else {
-				errs = append(errs, fmt.Sprintf("сфера %s: %d символов, нужно %d–%d — сократи формулировки, сохрани все даты и периоды (не отбрасывай события)", k, n, forecastSphereMinLen, forecastSphereMaxLen))
+				errs = append(errs, fmt.Sprintf("сфера %s: %d символов, нужно %d–%d — сократи формулировки, сохрани все даты и периоды (не отбрасывай события)", k, n, minLen, maxLen))
 			}
 			continue
 		}
@@ -559,8 +593,8 @@ func forecastValidateSpheres(in map[string]string) (map[string]string, []string)
 			errs = append(errs, fmt.Sprintf("сфера %s: текст обрывается без конца предложения", k))
 			continue
 		}
-		if n < forecastSphereMinLen {
-			errs = append(errs, fmt.Sprintf("сфера %s: %d символов, нужно %d–%d", k, n, forecastSphereMinLen, forecastSphereMaxLen))
+		if n < minLen {
+			errs = append(errs, fmt.Sprintf("сфера %s: %d символов, нужно %d–%d", k, n, minLen, maxLen))
 			continue
 		}
 		clean[k] = s
@@ -783,7 +817,8 @@ type forecastStructuredRequest struct {
 	Monthly bool
 	Style   string
 	// Label — метка юнита для логов («общий месяц 2027.8», «личный год 2027»).
-	Label string
+	Label  string
+	Detail string // short | detailed
 	// Personal=true — личный прогноз (дополнительная часть semantic и
 	// нумерация частей ответа).
 	Personal bool
@@ -832,6 +867,10 @@ type forecastSpheresPart struct {
 }
 
 func forecastParseSpheresPart(text string, needAdvice bool, year, month int) (map[string]string, string, []string) {
+	return forecastParseSpheresPartDetail(text, needAdvice, year, month, "")
+}
+
+func forecastParseSpheresPartDetail(text string, needAdvice bool, year, month int, detail string) (map[string]string, string, []string) {
 	raw, ok := forecastJSONObject(text)
 	if !ok {
 		return nil, "", []string{"в ответе нет JSON-объекта"}
@@ -840,7 +879,7 @@ func forecastParseSpheresPart(text string, needAdvice bool, year, month int) (ma
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		return nil, "", []string{"невалидный JSON: " + forecastExtractError(err.Error())}
 	}
-	clean, errs := forecastValidateSpheres(p.Spheres)
+	clean, errs := forecastValidateSpheresDetail(p.Spheres, detail)
 	_ = year
 	_ = month
 	adv := ""
@@ -887,11 +926,11 @@ func forecastCallUnitStructured(ctx context.Context, req forecastStructuredReque
 
 	// Часть 2: сферы (у года ещё совет) по готовому summary.
 	needAdvice := !req.Monthly
-	spPrompt := req.Prompt + forecastStructuredSpheresAppendix(unit.Summary, needAdvice)
-	spSchema := forecastSchemaSpheres(needAdvice)
+	spPrompt := req.Prompt + forecastStructuredSpheresAppendixDetail(unit.Summary, needAdvice, req.Detail)
+	spSchema := forecastSchemaSpheresDetail(needAdvice, req.Detail)
 	unitYear, unitMonth := forecastFactsYearMonth(req.Facts)
 	validateSpheres := func(text string) []string {
-		_, _, errs := forecastParseSpheresPart(text, needAdvice, unitYear, unitMonth)
+		_, _, errs := forecastParseSpheresPartDetail(text, needAdvice, unitYear, unitMonth, req.Detail)
 		return errs
 	}
 	rawSp, model2, err := forecastStructuredPartEx(ctx, models, spPrompt, spSchema, forecastTempProse(), usage, req.Label, "spheres", validateSpheres)
@@ -904,7 +943,7 @@ func forecastCallUnitStructured(ctx context.Context, req forecastStructuredReque
 		// следующий прогон повторил генерацию юнита.
 		return ForecastTextUnit{}, model, fmt.Errorf("сферы/совет: %w", err)
 	}
-	sp, adv, errs := forecastParseSpheresPart(rawSp, needAdvice, unitYear, unitMonth)
+	sp, adv, errs := forecastParseSpheresPartDetail(rawSp, needAdvice, unitYear, unitMonth, req.Detail)
 	if len(errs) > 0 {
 		return ForecastTextUnit{}, model, fmt.Errorf("сферы/совет: %s", strings.Join(errs, "; "))
 	}
@@ -1016,11 +1055,11 @@ func forecastCallPersonalUnitStructured(ctx context.Context, req forecastStructu
 
 	// Часть 2: сферы (у года ещё совет) по готовому summary.
 	needAdvice := !req.Monthly
-	spPrompt := req.Prompt + forecastStructuredSpheresAppendix(out.Summary, needAdvice)
-	spSchema := forecastSchemaSpheres(needAdvice)
+	spPrompt := req.Prompt + forecastStructuredSpheresAppendixDetail(out.Summary, needAdvice, req.Detail)
+	spSchema := forecastSchemaSpheresDetail(needAdvice, req.Detail)
 	unitYear, unitMonth := forecastFactsYearMonth(req.Facts)
 	validateSpheres := func(text string) []string {
-		_, _, errs := forecastParseSpheresPart(text, needAdvice, unitYear, unitMonth)
+		_, _, errs := forecastParseSpheresPartDetail(text, needAdvice, unitYear, unitMonth, req.Detail)
 		return errs
 	}
 	rawSp, model2, err := forecastStructuredPartEx(ctx, models, spPrompt, spSchema, forecastTempProse(), usage, req.Label, "spheres", validateSpheres)
@@ -1031,7 +1070,7 @@ func forecastCallPersonalUnitStructured(ctx context.Context, req forecastStructu
 	if err != nil {
 		return PersonalTextUnit{}, model, fmt.Errorf("личные сферы/совет: %w", err)
 	}
-	sp, adv, errs := forecastParseSpheresPart(rawSp, needAdvice, unitYear, unitMonth)
+	sp, adv, errs := forecastParseSpheresPartDetail(rawSp, needAdvice, unitYear, unitMonth, req.Detail)
 	if len(errs) > 0 {
 		return PersonalTextUnit{}, model, fmt.Errorf("личные сферы/совет: %s", strings.Join(errs, "; "))
 	}

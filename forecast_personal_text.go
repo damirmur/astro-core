@@ -626,7 +626,7 @@ func forecastRunPersonalUnit(ctx context.Context, f *PersonalForecastFacts, mont
 	}
 	req := forecastStructuredRequest{
 		Prompt: basePrompt, Facts: facts, Monthly: monthly,
-		Style: opts.Variant.Style, Label: label, Personal: true,
+		Style: opts.Variant.Style, Label: label, Detail: opts.Variant.Detail, Personal: true,
 	}
 	return forecastCallPersonalUnitStructured(ctx, req, usage)
 }
@@ -644,7 +644,7 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 	if lang != "en" {
 		lang = "ru"
 	}
-	opts.Variant = forecastNormalizeVariant(opts.Variant.Style, opts.Variant.School)
+	opts.Variant = forecastNormalizeVariantDetail(opts.Variant.Style, opts.Variant.School, opts.Variant.Detail)
 	usage := &forecastUsage{}
 	ru := &PersonalTextFile{
 		Schema:     personalTextsSchema,
