@@ -2,6 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -195,5 +200,132 @@ func TestForecastDefaultMonthPromptMentionsSpheres(t *testing.T) {
 		if !strings.Contains(tmpl, `"spheres"`) || !strings.Contains(tmpl, "career") || !strings.Contains(tmpl, "growth") {
 			t.Fatal("запасной месячный промпт не требует сфер")
 		}
+	}
+}
+
+func TestRunGenJobsPartialFailureContinues(t *testing.T) {
+	oldLLM := forecastLLMCall
+	defer func() { forecastLLMCall = oldLLM }()
+	forecastLLMCall = func(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (ForecastTextUnit, string, error) {
+		if strings.Contains(prompt, "FAIL") {
+			return ForecastTextUnit{}, "", errors.New("модель вернула брак")
+		}
+		return ForecastTextUnit{Summary: "ok"}, "m", nil
+	}
+	var mu sync.Mutex
+	got := map[string]string{}
+	makeJob := func(label, prompt string) forecastGenJob {
+		return forecastGenJob{label: label, prompt: prompt, apply: func(u ForecastTextUnit, model string) error {
+			mu.Lock()
+			got[label] = u.Summary
+			mu.Unlock()
+			return nil
+		}}
+	}
+	jobs := []forecastGenJob{
+		makeJob("юнит A", "OK A"),
+		makeJob("юнит B", "FAIL B"),
+		makeJob("юнит C", "OK C"),
+	}
+	progress := &forecastProgress{}
+	n, err := runGenJobs(context.Background(), jobs, &forecastUsage{}, progress)
+	if err == nil || !strings.Contains(err.Error(), "юнит B") || !strings.Contains(err.Error(), "не сгенерированы") {
+		t.Fatalf("ошибка должна перечислять упавшие юниты: n=%d err=%v", n, err)
+	}
+	if n != 2 || len(got) != 2 || got["юнит A"] != "ok" || got["юнит C"] != "ok" {
+		t.Fatalf("готовые юниты должны сохраняться, упавший пропускаться: n=%d got=%v", n, got)
+	}
+	if _, ok := got["юнит B"]; ok {
+		t.Fatal("упавший юнит не должен применяться")
+	}
+}
+
+func TestForecastPartialRUNoENAndRetryMissing(t *testing.T) {
+	if GetEphePath() == "" {
+		t.Skip("нет каталога эфемерид")
+	}
+	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	t.Setenv("FORECAST_LLM_MODE", "legacy")
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	ctx := context.Background()
+	if err := forecastEnsureFacts(ctx, calc, 2027, true); err != nil {
+		t.Fatal(err)
+	}
+	oldLLM, oldTr := forecastLLMCall, forecastTranslateFn
+	defer func() { forecastLLMCall, forecastTranslateFn = oldLLM, oldTr }()
+	var failNext atomic.Bool
+	failNext.Store(true)
+	var ruCalls, trCalls atomic.Int32
+	forecastLLMCall = func(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (ForecastTextUnit, string, error) {
+		ruCalls.Add(1)
+		if failNext.CompareAndSwap(true, false) {
+			return ForecastTextUnit{}, "", errors.New("брак валидатора")
+		}
+		return ForecastTextUnit{
+			Summary: "Связный текст прогноза для проверки частичной генерации.",
+			Advice:  "Совет на период.",
+			Spheres: map[string]string{"career": "Карьера опирается на факты периода."},
+		}, "stub", nil
+	}
+	forecastTranslateFn = func(u ForecastTextUnit, from, to string) (ForecastTextUnit, error) {
+		trCalls.Add(1)
+		out := u
+		out.Summary = "EN: " + u.Summary
+		return out, nil
+	}
+	variant := forecastNormalizeVariant("astro", "free")
+	n, _, err := forecastGenerateTextsEx(ctx, 2027, variant, ForecastPromptOptions{Variant: variant})
+	if err == nil || !strings.Contains(err.Error(), "не сгенерированы юниты (1 из 169)") {
+		t.Fatalf("ожидали ошибку со списком упавших юнитов: n=%d err=%v", n, err)
+	}
+	if n != 168 {
+		t.Fatalf("готовые юниты должны сохраняться: n=%d, ожидали 168", n)
+	}
+	if trCalls.Load() != 0 {
+		t.Fatalf("EN-перевод не должен запускаться при неполном RU: вызовов %d", trCalls.Load())
+	}
+	if _, statErr := os.Stat(forecastTextsPathVariant(2027, "en", variant)); statErr == nil {
+		t.Fatal("файл EN не должен появиться при неполном RU")
+	}
+
+	// handler публичной генерации при частичном результате: 502 + partial JSON,
+	// понятная ошибка со списком упавших, прогресс/стадия, RU-файл частичный.
+	failNext.Store(true)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027}`))
+	handleForecastPublicGenerate(w, r)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("частичный результат: HTTP %d %s", w.Code, w.Body.String())
+	}
+	var out map[string]any
+	if jerr := json.Unmarshal(w.Body.Bytes(), &out); jerr != nil {
+		t.Fatalf("ответ не JSON: %v %s", jerr, w.Body.String())
+	}
+	if out["ok"] != false || out["partial"] != true || out["complete"] != false {
+		t.Fatalf("флаги частичного ответа: %v", out)
+	}
+	if msg, _ := out["error"].(string); !strings.Contains(msg, "не сгенерированы юниты") {
+		t.Fatalf("ошибка без списка упавших юнитов: %v", out["error"])
+	}
+
+	// После исправления модели повторный запуск догенерирует только
+	// недостающий RU-юнит и затем EN-перевод.
+	ruCalls.Store(0)
+	trCalls.Store(0)
+	w2 := httptest.NewRecorder()
+	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027}`))
+	handleForecastPublicGenerate(w2, r2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("повторная генерация: HTTP %d %s", w2.Code, w2.Body.String())
+	}
+	if got := ruCalls.Load(); got != 1 {
+		t.Fatalf("повторный запуск должен догенерировать только 1 недостающий RU-юнит, было %d", got)
+	}
+	if got := trCalls.Load(); got != 169 {
+		t.Fatalf("EN-перевод должен пройти 169 юнитов, было %d", got)
+	}
+	if !forecastFileHasCompleteVariant(2027, "ru", variant) || !forecastFileHasCompleteVariant(2027, "en", variant) {
+		t.Fatal("после повтора оба файла должны быть полными")
 	}
 }

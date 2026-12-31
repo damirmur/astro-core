@@ -131,7 +131,7 @@ func forecastRunUnitJob(ctx context.Context, j forecastGenJob, usage *forecastUs
 	if forecastStructuredEnabledForCtx(ctx, llmEngineRouterAI) && j.basePrompt != "" {
 		req := forecastStructuredRequest{
 			Prompt: j.basePrompt, Facts: j.facts, Monthly: j.monthly,
-			Style: j.style,
+			Style: j.style, Label: j.label,
 		}
 		unit, model, err := forecastCallUnitStructured(ctx, req, usage)
 		if err != nil {
@@ -191,15 +191,77 @@ type forecastGenJob struct {
 	apply      func(unit ForecastTextUnit, model string) error
 }
 
-// runGenJobs — параллельная генерация RU-юнитов (лимит forecastGenConcurrency).
+// forecastLocalGenKey — признак локальной генерации в контексте (для
+// concurrency и общего слота локальной модели).
+type forecastLocalGenKey struct{}
+
+func forecastWithLocalGen(ctx context.Context, local bool) context.Context {
+	return context.WithValue(ctx, forecastLocalGenKey{}, local)
+}
+
+func forecastLocalGenCtx(ctx context.Context) bool {
+	if ctx != nil {
+		if v, ok := ctx.Value(forecastLocalGenKey{}).(bool); ok {
+			return v
+		}
+		if forecastLLMOverrideOf(ctx) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// forecastGenConcurrencyFor — лимит параллельных юнитов для конкретного
+// запуска. FORECAST_LLM_CONCURRENCY — ручной override (бенчмарки); по
+// умолчанию локальная однопоточная модель идёт по одному юниту, облачная —
+// по три.
+func forecastGenConcurrencyFor(ctx context.Context, opts ForecastPromptOptions) int {
+	if v := strings.TrimSpace(os.Getenv("FORECAST_LLM_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
+			return n
+		}
+	}
+	local := forecastLocalGenCtx(ctx)
+	if e, _ := llmEngineOf(opts.Engine); e == llmEngineLocal {
+		local = true
+	}
+	if local {
+		return 1
+	}
+	return 3
+}
+
+// forecastGenConcurrency — значение по умолчанию для локальной однопоточной
+// модели (1); FORECAST_LLM_CONCURRENCY — ручной override для бенчмарков.
+// Запуск генерации передаёт контекст и уточняет значение через
+// forecastGenConcurrencyFor (облачная генерация без override — 3).
+func forecastGenConcurrency() int {
+	if v := strings.TrimSpace(os.Getenv("FORECAST_LLM_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
+			return n
+		}
+	}
+	return 1
+}
+
+// runGenJobs — параллельная генерация RU-юнитов (лимит прогноза контекста).
+// Упавшие юниты не обрывают остальные: готовые сохраняются, а в конце
+// возвращается ошибка со списком упавших (label/модель/причина).
 func runGenJobs(ctx context.Context, jobs []forecastGenJob, usage *forecastUsage, progress *forecastProgress) (int, error) {
 	if len(jobs) == 0 {
 		return 0, nil
 	}
-	sem := make(chan struct{}, forecastGenConcurrency())
+	workers := 1
+	if v, ok := ctx.Value(forecastConcurrencyKey{}).(int); ok && v >= 1 {
+		workers = v
+	} else {
+		workers = forecastGenConcurrencyFor(ctx, ForecastPromptOptions{})
+	}
+	sem := make(chan struct{}, workers)
+	local := forecastLocalGenCtx(ctx)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	var firstErr error
+	var failed []string
 	done := 0
 	for _, j := range jobs {
 		wg.Add(1)
@@ -208,41 +270,68 @@ func runGenJobs(ctx context.Context, jobs []forecastGenJob, usage *forecastUsage
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
+				mu.Lock()
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, ctx.Err()))
+				mu.Unlock()
 				return
 			}
 			defer func() { <-sem }()
-			unit, model, err := forecastRunUnitJob(ctx, j, usage)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s: %w", j.label, err)
+			var unit ForecastTextUnit
+			var model string
+			var err error
+			if local && !forecastLLMCallIsStub() {
+				release, serr := forecastAcquireSharedSlot(ctx)
+				if serr != nil {
+					mu.Lock()
+					failed = append(failed, fmt.Sprintf("%s: ожидание слота локальной модели: %v", j.label, serr))
+					mu.Unlock()
+					return
 				}
+				unit, model, err = forecastRunUnitJob(ctx, j, usage)
+				release()
+			} else {
+				unit, model, err = forecastRunUnitJob(ctx, j, usage)
+			}
+			mu.Lock()
+			if err != nil {
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, err))
+				mu.Unlock()
 				return
 			}
 			if err := j.apply(unit, model); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, err))
+				mu.Unlock()
 				return
 			}
 			done++
 			progress.inc("ru")
+			mu.Unlock()
 		}(j)
 	}
 	wg.Wait()
-	return done, firstErr
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		return done, fmt.Errorf("не сгенерированы юниты (%d из %d): %s", len(failed), len(jobs), strings.Join(failed, "; "))
+	}
+	return done, nil
 }
 
 // runEnJobs — параллельный перевод готовых русских юнитов в английские.
+// Ошибки отдельных юнитов не обрывают остальные; в конце — список упавших.
 func runEnJobs(ctx context.Context, jobs []forecastGenJob, progress *forecastProgress) (int, error) {
 	if len(jobs) == 0 {
 		return 0, nil
 	}
-	sem := make(chan struct{}, forecastGenConcurrency())
+	workers := 1
+	if v, ok := ctx.Value(forecastConcurrencyKey{}).(int); ok && v >= 1 {
+		workers = v
+	} else {
+		workers = forecastGenConcurrencyFor(ctx, ForecastPromptOptions{})
+	}
+	sem := make(chan struct{}, workers)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	var firstErr error
+	var failed []string
 	done := 0
 	for _, j := range jobs {
 		wg.Add(1)
@@ -251,6 +340,9 @@ func runEnJobs(ctx context.Context, jobs []forecastGenJob, progress *forecastPro
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
+				mu.Lock()
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, ctx.Err()))
+				mu.Unlock()
 				return
 			}
 			defer func() { <-sem }()
@@ -258,43 +350,40 @@ func runEnJobs(ctx context.Context, jobs []forecastGenJob, progress *forecastPro
 			var src ForecastTextUnit
 			if err := json.Unmarshal([]byte(j.prompt), &src); err != nil {
 				mu.Lock()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s: %w", j.label, err)
-				}
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, err))
 				mu.Unlock()
 				return
 			}
 			unit, err := forecastTranslateFn(src, "ru", "en")
 			mu.Lock()
-			defer mu.Unlock()
 			if err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s: %w", j.label, err)
-				}
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, err))
+				mu.Unlock()
 				return
 			}
 			if err := j.apply(unit, ""); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, err))
+				mu.Unlock()
 				return
 			}
 			done++
 			progress.inc("en")
+			mu.Unlock()
 		}(j)
 	}
 	wg.Wait()
-	return done, firstErr
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		return done, fmt.Errorf("не переведены юниты (%d из %d): %s", len(failed), len(jobs), strings.Join(failed, "; "))
+	}
+	return done, nil
 }
 
-// forecastGenConcurrency — сколько юнитов генерируется/переводится параллельно.
-func forecastGenConcurrency() int {
-	if v := strings.TrimSpace(os.Getenv("FORECAST_LLM_CONCURRENCY")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
-			return n
-		}
-	}
-	return 3
+// forecastConcurrencyKey — контекстный override лимита параллельности запуска.
+type forecastConcurrencyKey struct{}
+
+func forecastWithConcurrency(ctx context.Context, n int) context.Context {
+	return context.WithValue(ctx, forecastConcurrencyKey{}, n)
 }
 
 // forecastGenerateTexts — догенерирует недостающие тексты дефолтного варианта.
@@ -310,6 +399,19 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 	unlockVariant := forecastLockVariant(year, variant)
 	defer unlockVariant()
 	opts.Variant = variant
+	// Локальная модель (override из контекста или engine=local) — один юнит
+	// за раз и общий кросс-процессный слот с daily/статьями/Вики.
+	localGen := forecastLLMOverrideOf(ctx) != nil
+	if e, _ := llmEngineOf(opts.Engine); e == llmEngineLocal {
+		localGen = true
+	}
+	if localGen && forecastLLMOverrideOf(ctx) == nil {
+		if base, models := localLLMConfig(); strings.TrimSpace(base) != "" && len(models) > 0 {
+			ctx = withForecastLLMOverride(ctx, &forecastLLMOverride{BaseURL: base, Models: models, Key: localKey()})
+		}
+	}
+	localCtx := forecastWithLocalGen(ctx, localGen)
+	ctx = forecastWithConcurrency(localCtx, forecastGenConcurrencyFor(localCtx, opts))
 	usage := &forecastUsage{}
 	facts, err := forecastLoadFacts(year)
 	if err != nil {
@@ -413,6 +515,12 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 	}
 	if err := ctx.Err(); err != nil {
 		return changed, usage, err
+	}
+
+	// EN-перевод запускаем только когда RU-файл полный: неполный RU не должен
+	// фиксироваться в EN (повторный запуск догенерирует недостающие RU-юниты).
+	if !forecastVariantComplete(ru) {
+		return changed, usage, fmt.Errorf("русские тексты неполные: английский перевод не запущен")
 	}
 
 	// --- Английские тексты переводом ---

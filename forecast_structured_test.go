@@ -196,19 +196,19 @@ func TestForecastValidators(t *testing.T) {
 	if len(errs) != 0 || len(clean) != 1 {
 		t.Fatalf("валидная сфера отклонена: %v %v", clean, errs)
 	}
-	if utf8.RuneCountInString(okText) < 90 || utf8.RuneCountInString(okText) > 220 {
-		t.Fatalf("тестовый текст вне 90–220: %d", utf8.RuneCountInString(okText))
+	if n := utf8.RuneCountInString(okText); n < forecastSphereMinLen || n > forecastSphereMaxLen {
+		t.Fatalf("тестовый текст вне %d–%d: %d", forecastSphereMinLen, forecastSphereMaxLen, n)
 	}
 	_, errs = forecastValidateSpheres(map[string]string{
 		"career": "Коротко.",
 		"bogus":  okText,
-		"love":   strings.Repeat("Очень длинная сфера про отношения и чувства. ", 10),
+		"love":   strings.Repeat("Очень длинная сфера про отношения и чувства ", 12) + "без точки",
 	})
 	if len(errs) < 3 {
 		t.Fatalf("ожидали 3 конкретные ошибки, получили: %v", errs)
 	}
 	joined := strings.Join(errs, " ")
-	if !strings.Contains(joined, "career") || !strings.Contains(joined, "90–220") || !strings.Contains(joined, "bogus") {
+	if !strings.Contains(joined, "career") || !strings.Contains(joined, "90–260") || !strings.Contains(joined, "bogus") {
 		t.Fatalf("ошибки неконкретные: %v", errs)
 	}
 	_, errs = forecastValidateSpheres(map[string]string{"money": validSphereText("Деньги") + `","health":"x`})
@@ -404,7 +404,7 @@ func TestForecastStructuredSplitYearRetriesOnlySpheres(t *testing.T) {
 	if !strings.Contains(prompts[1], "Summary уже готов") || !strings.Contains(prompts[1], "верни ТОЛЬКО JSON-объект {\"spheres\"") {
 		t.Fatalf("второй вызов не spheres-only: %.300s", prompts[1])
 	}
-	if !strings.Contains(prompts[2], "Ошибки предыдущего ответа") || !strings.Contains(prompts[2], "career") || !strings.Contains(prompts[2], "90–220") {
+	if !strings.Contains(prompts[2], "Ошибки предыдущего ответа") || !strings.Contains(prompts[2], "career") || !strings.Contains(prompts[2], "90–260") {
 		t.Fatalf("ретрай сфер без конкретной ошибки: %.500s", prompts[2])
 	}
 	if len(u.Spheres) != 2 || len(u.Highlights) != 3 || u.Advice == "" {
@@ -796,5 +796,114 @@ func TestForecastPublicGenerateLocalRequiresArticlesConfig(t *testing.T) {
 	handleForecastPublicGenerate(wBusy, rBusy)
 	if wBusy.Code != http.StatusConflict || !strings.Contains(wBusy.Body.String(), "локальная генерация") {
 		t.Fatalf("облачная при локальной генерации: %d %s", wBusy.Code, wBusy.Body.String())
+	}
+}
+
+func TestForecastSphereMaxLenAndPromptLimits(t *testing.T) {
+	if forecastSphereMaxLen != 260 || forecastSphereMinLen != 90 {
+		t.Fatalf("лимиты сфер: %d–%d, ожидали 90–260", forecastSphereMinLen, forecastSphereMaxLen)
+	}
+	sp := forecastStructuredSpheresAppendix("s", false)
+	if !strings.Contains(sp, "90–260") || !strings.Contains(sp, "110–200") {
+		t.Fatalf("appendix сфер без новых лимитов/цели: %.300s", sp)
+	}
+	for _, style := range []string{"astro", "popular"} {
+		m := forecastStructuredMainAppendix(false, false, style, 3)
+		for _, want := range []string{"без дат", "месяцев", "годов", "периодов", "пиков"} {
+			if !strings.Contains(m, want) {
+				t.Fatalf("appendix %s без запрета %q: %.300s", style, want, m)
+			}
+		}
+	}
+}
+
+func TestForecastSphereTrimLongBySentence(t *testing.T) {
+	long := strings.Repeat("Карьера растёт благодаря точным решениям и опоре на факты. ", 7)
+	if utf8.RuneCountInString(long) <= forecastSphereMaxLen {
+		t.Fatal("тестовая сфера должна быть длиннее лимита")
+	}
+	clean, errs := forecastValidateSpheres(map[string]string{"career": long})
+	if len(errs) != 0 {
+		t.Fatalf("длинная сфера с полными предложениями должна обрезаться: %v", errs)
+	}
+	got := clean["career"]
+	if n := utf8.RuneCountInString(got); n < forecastSphereMinLen || n > forecastSphereMaxLen {
+		t.Fatalf("после обрезки длина %d вне 90–260", n)
+	}
+	if !forecastEndsSentence(got) {
+		t.Fatalf("после обрезки нет конца предложения: %q", got)
+	}
+	// Длинная сфера с оборванным хвостом тоже обрезается до полного предложения.
+	truncated := strings.Repeat("Карьера растёт благодаря точным решениям и опоре на факты. ", 6) + "оборванный хвост без точки"
+	clean, errs = forecastValidateSpheres(map[string]string{"career": truncated})
+	if len(errs) != 0 {
+		t.Fatalf("длинная сфера с оборванным хвостом должна обрезаться: %v", errs)
+	}
+	if n := utf8.RuneCountInString(clean["career"]); n > forecastSphereMaxLen || !forecastEndsSentence(clean["career"]) {
+		t.Fatalf("обрезка оборванного хвоста: len=%d text=%q", n, clean["career"])
+	}
+	// Нет полного предложения в допустимом диапазоне — ошибка и ретрай.
+	noPunct := strings.Repeat("Слово ", 80) + "."
+	if _, errs := forecastValidateSpheres(map[string]string{"career": noPunct}); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "90–260") {
+		t.Fatalf("сфера без точки в диапазоне не отклонена: %v", errs)
+	}
+}
+
+func TestForecastValidationErrorDoesNotFallback(t *testing.T) {
+	withStructuredConfig(t)
+	var modelsCalled []string
+	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
+		modelsCalled = append(modelsCalled, model)
+		return llmReply{Text: `{"bad":"json"}`, FinishReason: "stop"}, nil
+	}
+	validate := func(text string) []string {
+		return []string{"сфера career: 8 символов, нужно 90–260"}
+	}
+	_, model, err := forecastStructuredPartEx(context.Background(), []string{"m1", "m2"}, "prompt", nil, 0.2, &forecastUsage{}, "юнит", "spheres", validate)
+	if err == nil {
+		t.Fatal("ожидали ошибку валидации")
+	}
+	if model != "m1" || !strings.Contains(err.Error(), "m1") || !strings.Contains(err.Error(), "валидации") {
+		t.Fatalf("ошибка должна указывать модель/этап/проверку: model=%q err=%v", model, err)
+	}
+	if len(modelsCalled) != forecastStructuredAttempts {
+		t.Fatalf("ожидали %d попыток на той же модели, было %d: %v", forecastStructuredAttempts, len(modelsCalled), modelsCalled)
+	}
+	for _, m := range modelsCalled {
+		if m != "m1" {
+			t.Fatalf("ошибка валидации не должна переключать на запасную модель: %v", modelsCalled)
+		}
+	}
+	if !strings.Contains(err.Error(), "юнит/spheres") {
+		t.Fatalf("в ошибке нет юнита/этапа: %v", err)
+	}
+}
+
+func TestForecastGenConcurrencyLocalDefault(t *testing.T) {
+	resetDailySettingsCache()
+	defer resetDailySettingsCache()
+	t.Setenv("FORECAST_LLM_CONCURRENCY", "")
+	if got := forecastGenConcurrency(); got != 1 {
+		t.Fatalf("по умолчанию concurrency=1, получили %d", got)
+	}
+	resetDailySettingsCache()
+	dailySettingsCache.Lock()
+	dailySettingsCache.hit = true
+	dailySettingsCache.at = time.Now()
+	dailySettingsCache.val = dailySettings{ArticlesBaseURL: "http://10.66.66.5:8080/v1", ArticlesModels: []string{"gemma-4-26b-a4b"}}
+	dailySettingsCache.Unlock()
+	if got := forecastGenConcurrency(); got != 1 {
+		t.Fatalf("для локальной модели по умолчанию concurrency=1, получили %d", got)
+	}
+	localCtx := withForecastLLMOverride(context.Background(), &forecastLLMOverride{BaseURL: "http://10.66.66.5:8080/v1", Models: []string{"gemma-4-26b-a4b"}, Key: "k"})
+	if got := forecastGenConcurrencyFor(localCtx, ForecastPromptOptions{}); got != 1 {
+		t.Fatalf("локальный override: concurrency=%d", got)
+	}
+	if got := forecastGenConcurrencyFor(context.Background(), ForecastPromptOptions{}); got != 3 {
+		t.Fatalf("облачная генерация без override: concurrency=%d, ожидали 3", got)
+	}
+	t.Setenv("FORECAST_LLM_CONCURRENCY", "4")
+	if got := forecastGenConcurrency(); got != 4 {
+		t.Fatalf("FORECAST_LLM_CONCURRENCY=4 не применён: %d", got)
 	}
 }

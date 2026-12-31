@@ -342,7 +342,21 @@ func handleForecastPublicGenerate(w http.ResponseWriter, r *http.Request) {
 	ctx := forecastWithProgress(genCtx, progress)
 	n, usage, err := forecastGenerateTextsEx(ctx, year, variant, opts)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("генерация текстов: %v", err))
+		// Частичный результат уже сохранён на диск (по юниту): отдаём понятную
+		// ошибку со списком упавших единиц и признаком partial; EN-этап в этом
+		// случае не запускался, повторный запрос догенерирует только недостающее.
+		stage, done, total := progress.snapshot()
+		forecastHTTPJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":       false,
+			"error":    fmt.Sprintf("генерация текстов прервана: %v", err),
+			"partial":  true,
+			"changed":  n,
+			"complete": false,
+			"stage":    stage,
+			"done":     done,
+			"total":    total,
+			"usage":    usage.Map(),
+		})
 		return
 	}
 	stage, done, total := progress.snapshot()
