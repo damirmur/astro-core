@@ -817,35 +817,66 @@ func TestForecastSphereMaxLenAndPromptLimits(t *testing.T) {
 	}
 }
 
-func TestForecastSphereTrimLongBySentence(t *testing.T) {
+func TestForecastSphereTooLongRetriesWithoutTrim(t *testing.T) {
 	long := strings.Repeat("Карьера растёт благодаря точным решениям и опоре на факты. ", 7)
 	if utf8.RuneCountInString(long) <= forecastSphereMaxLen {
 		t.Fatal("тестовая сфера должна быть длиннее лимита")
 	}
 	clean, errs := forecastValidateSpheres(map[string]string{"career": long})
-	if len(errs) != 0 {
-		t.Fatalf("длинная сфера с полными предложениями должна обрезаться: %v", errs)
+	if len(errs) == 0 {
+		t.Fatalf("длинная сфера >260 не должна молча обрезаться: clean=%v", clean)
 	}
-	got := clean["career"]
-	if n := utf8.RuneCountInString(got); n < forecastSphereMinLen || n > forecastSphereMaxLen {
-		t.Fatalf("после обрезки длина %d вне 90–260", n)
+	joined := strings.Join(errs, " ")
+	if !strings.Contains(joined, "90–260") || !strings.Contains(joined, "сократи") || !strings.Contains(joined, "сохрани все даты") {
+		t.Fatalf("ошибка длинной сферы без просьбы сократить и сохранить даты: %v", errs)
 	}
-	if !forecastEndsSentence(got) {
-		t.Fatalf("после обрезки нет конца предложения: %q", got)
+	if _, ok := clean["career"]; ok {
+		t.Fatal("длинная сфера не должна попадать в clean")
 	}
-	// Длинная сфера с оборванным хвостом тоже обрезается до полного предложения.
+	// Оборванный хвост длинной сферы — тоже ошибка без обрезки.
 	truncated := strings.Repeat("Карьера растёт благодаря точным решениям и опоре на факты. ", 6) + "оборванный хвост без точки"
-	clean, errs = forecastValidateSpheres(map[string]string{"career": truncated})
-	if len(errs) != 0 {
-		t.Fatalf("длинная сфера с оборванным хвостом должна обрезаться: %v", errs)
+	if _, errs := forecastValidateSpheres(map[string]string{"career": truncated}); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "обрывается") {
+		t.Fatalf("оборванная сфера не отклонена: %v", errs)
 	}
-	if n := utf8.RuneCountInString(clean["career"]); n > forecastSphereMaxLen || !forecastEndsSentence(clean["career"]) {
-		t.Fatalf("обрезка оборванного хвоста: len=%d text=%q", n, clean["career"])
-	}
-	// Нет полного предложения в допустимом диапазоне — ошибка и ретрай.
+	// Сфера без точек в допустимом диапазоне — ошибка длины/обрыва.
 	noPunct := strings.Repeat("Слово ", 80) + "."
 	if _, errs := forecastValidateSpheres(map[string]string{"career": noPunct}); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "90–260") {
 		t.Fatalf("сфера без точки в диапазоне не отклонена: %v", errs)
+	}
+}
+
+func TestForecastSphereTooLongRetriesSameModelAndSucceeds(t *testing.T) {
+	withStructuredConfig(t)
+	facts := testFacts()
+	longSphere := strings.Repeat("Карьера растёт благодаря точным решениям и опоре на факты. ", 7)
+	var calls int
+	var prompts []string
+	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
+		calls++
+		prompts = append(prompts, prompt)
+		if calls == 1 {
+			return llmReply{Text: `{"summary":"Главная тема месяца — спокойный рост и бережные перемены в делах.","highlights":[{"date":"2027-01-03","fact":"1","text":"Период важных договорённостей и перемен."},{"date":"2027-01-15","fact":"2","text":"Спокойное время для выводов и честных разговоров."}]}`, FinishReason: "stop"}, nil
+		}
+		if calls == 2 {
+			b, _ := json.Marshal(map[string]any{"spheres": map[string]string{"career": longSphere}})
+			return llmReply{Text: string(b), FinishReason: "stop"}, nil
+		}
+		b, _ := json.Marshal(map[string]any{"spheres": map[string]string{"career": validSphereText("Карьера")}})
+		return llmReply{Text: string(b), FinishReason: "stop"}, nil
+	}
+	req := forecastStructuredRequest{Prompt: "prompt", Facts: facts, Monthly: true, Style: "astro"}
+	u, model, err := forecastCallUnitStructured(context.Background(), req, &forecastUsage{})
+	if err != nil {
+		t.Fatalf("после ретрая сокращённая сфера должна приняться: %v", err)
+	}
+	if model != "gemma-4-26b-a4b" || calls != 3 {
+		t.Fatalf("ожидали 3 вызова на той же модели (main + 2 сферы), было calls=%d model=%s", calls, model)
+	}
+	if !strings.Contains(prompts[2], "Ошибки предыдущего ответа") || !strings.Contains(prompts[2], "сократи") || !strings.Contains(prompts[2], "90–260") {
+		t.Fatalf("ретрай сфер без просьбы сократить: %.400s", prompts[2])
+	}
+	if n := utf8.RuneCountInString(u.Spheres["career"]); n < forecastSphereMinLen || n > forecastSphereMaxLen {
+		t.Fatalf("итоговая длина сферы %d вне 90–260", n)
 	}
 }
 
