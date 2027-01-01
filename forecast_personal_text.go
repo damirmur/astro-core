@@ -228,6 +228,55 @@ func forecastResonancePrompt(res ForecastResonance) map[string]any {
 	}
 }
 
+func forecastPersonalBackgroundPhaseRu(phase string) string {
+	switch phase {
+	case "applying":
+		return "применяется"
+	case "exact":
+		return "точный пик"
+	default:
+		return "расходится"
+	}
+}
+
+func forecastPersonalBackgroundPrompt(items []PersonalTransitBackground) []map[string]any {
+	out := make([]map[string]any, 0, len(items))
+	for _, b := range items {
+		m := map[string]any{
+			"planet": forecastPlanetRuByCode(b.Planet),
+			"target": forecastPointRuName(b.Target),
+			"aspect": forecastAspectRuAngle(b.Aspect),
+			"orb":    b.Orb,
+			"phase":  forecastPersonalBackgroundPhaseRu(b.Phase),
+			"score":  b.Score,
+		}
+		if b.Exact != "" {
+			m["exact"] = b.Exact
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func forecastPersonalSlowPlanetsPrompt(items []PersonalSlowTransit) []map[string]any {
+	out := make([]map[string]any, 0, len(items))
+	for _, s := range items {
+		m := map[string]any{
+			"planet": forecastPlanetRuByCode(s.Planet),
+			"sign":   astro.GetSignRu(s.Sign),
+			"degree": s.Degree,
+		}
+		if s.House > 0 {
+			m["house"] = s.House
+		}
+		if s.Retro {
+			m["retrograde"] = true
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 func forecastPersonalNatalPrompt(f *PersonalForecastFacts) map[string]any {
 	pts := make([]map[string]any, 0, len(f.Points))
 	for _, p := range f.Points {
@@ -343,6 +392,8 @@ func forecastPersonalYearPromptBaseEx(f *PersonalForecastFacts, opts ForecastPro
 		"natal":         forecastPersonalNatalPrompt(f),
 		"events":        forecastPersonalPromptEventsEx(f.Annual.Events, shortIDs),
 		"resonance":     forecastResonancePrompt(f.Annual.Resonance),
+		"background":    forecastPersonalBackgroundPrompt(f.Annual.Background),
+		"slow_transits": forecastPersonalSlowPlanetsPrompt(f.Annual.SlowPlanets),
 		"sign_forecast": forecastSignForecastPrompt(f, 0),
 	}
 	b, _ := json.Marshal(payload)
@@ -364,6 +415,8 @@ func forecastPersonalMonthPromptBaseEx(f *PersonalForecastFacts, m int, opts For
 		"events":           forecastPersonalPromptEventsEx(mu.Events, shortIDs),
 		"resonance":        forecastResonancePrompt(mu.Resonance),
 		"transit_patterns": forecastPersonalPromptConfigs(mu.TransitPatterns),
+		"background":       forecastPersonalBackgroundPrompt(mu.Background),
+		"slow_transits":    forecastPersonalSlowPlanetsPrompt(mu.SlowPlanets),
 		"sign_forecast":    forecastSignForecastPrompt(f, m),
 	}
 	b, _ := json.Marshal(payload)
@@ -388,21 +441,21 @@ func forecastPersonalPromptConfigs(cs []astro.Configuration) []map[string]any {
 
 const forecastDefaultPersonalYearPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по транзитам к натальной карте.
 Натальная карта — постоянная основа (темы, предрасположенности, дома); события периода показывают транзиты к ней. Не пиши, что натальная карта сама показывает события дня, месяца или года.
-Факты (JSON): натал (точки, кластеры, фигуры, конфигурации), события года, окна резонанса (транзитные планеты к натальным точкам с оценкой силы).
+Факты (JSON): натал (точки, кластеры, фигуры, конфигурации), события года, окна резонанса (транзитные планеты к натальным точкам с оценкой силы), фон долгих транзитов (background: планета, точка, аспект, орб, фаза, сила, exact — дата точного пика внутри периода, если есть; это фон, а не событие для highlights) и положения медленных планет в знаках и натальных домах (slow_transits: планета, знак, градус, дом, retrograde).
 {{DATA}}
 
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и пояснений:
 {"summary":"1–2 абзаца, 400–900 символов — главная тема года для этого человека","highlights":[{"date":"YYYY-MM-DD","fact":"id события из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"150–400 символов","resonance_note":"80–250 символов — как внутренние тенденции поддерживаются внешними транзитами, со ссылкой на самые сильные окна резонанса","semantic":{"score":0,"support":["..."],"conflict":["..."],"note":"60–200 символов — насколько публичный прогноз знака-якоря поддерживает или спорит с личными тенденциями"}}
-Правила: summary — 1–2 абзаца о главной теме года для этого человека без перечисления дат, месяцев, годов, периодов и названий конфигураций, не дублируй список событий; highlights — 3–6 событий, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; spheres — только те сферы из career, love, money, health, home, growth, для которых есть основания (90–260 символов, цель 110–200; если событий много — сокращай формулировки, сохраняй все даты и периоды); semantic — смысловое сравнение с sign_forecast: score 0–100 (100 — полное согласие тем), support/conflict — 1–3 коротких пункта со ссылкой на темы, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON, не выдумывай; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
+Правила: summary — 1–2 абзаца о главной теме года для этого человека без перечисления дат, месяцев, годов, периодов и названий конфигураций, не дублируй список событий; используй background и slow_transits как длительный фон года — главную тему и сферы можно строить на них, но не привязывай фон к точной дате и не выдавай за событие; highlights — 3–6 событий, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; фон из background и slow_transits в highlights не включай; spheres — только те сферы из career, love, money, health, home, growth, для которых есть основания (90–260 символов, цель 110–200; если событий много — сокращай формулировки, сохраняй все даты и периоды), опирайся на события, окна резонанса, background и slow_transits; semantic — смысловое сравнение с sign_forecast: score 0–100 (100 — полное согласие тем), support/conflict — 1–3 коротких пункта со ссылкой на темы, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON, не выдумывай; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
 
 const forecastDefaultPersonalMonthPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по транзитам к натальной карте.
 Натальная карта — постоянная основа (темы, предрасположенности, дома); события периода показывают транзиты к ней. Не пиши, что натальная карта сама показывает события дня, месяца или года.
-Факты месяца (JSON): натал, события месяца, окна резонанса, транзитные конфигурации.
+Факты месяца (JSON): натал, события месяца, окна резонанса, транзитные конфигурации, фон долгих транзитов (background: планета, точка, аспект, орб, фаза, сила, exact — дата точного пика внутри периода, если есть; это фон, а не событие для highlights) и положения медленных планет в знаках и натальных домах (slow_transits: планета, знак, градус, дом, retrograde).
 {{DATA}}
 
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
 {"summary":"250–700 символов — главная тема месяца для этого человека","highlights":[{"date":"YYYY-MM-DD","fact":"id события из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"resonance_note":"60–200 символов — насколько внешние транзиты поддерживают внутренние тенденции в этом месяце","semantic":{"score":0,"support":["..."],"conflict":["..."],"note":"60–200 символов — сравнение с публичным прогнозом знака-якоря"}}
-Правила: summary — 1–2 абзаца о главной теме месяца без перечисления дат, месяцев, годов, периодов и названий конфигураций, не дублируй список событий; highlights — 2–4 события, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах месяца (транзиты к натальной карте, дома, окна резонанса), по 90–260 символов (цель 110–200; если событий много — сокращай формулировки, сохраняй все даты и периоды), в каждой свяжи тему с конкретными транзитами/окнами резонанса/транзитными конфигурациями и при необходимости назови период; semantic — сравнение с sign_forecast: score 0–100, support/conflict — 1–3 коротких пункта, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
+Правила: summary — 1–2 абзаца о главной теме месяца без перечисления дат, месяцев, годов, периодов и названий конфигураций, не дублируй список событий; используй background и slow_transits как длительный фон месяца — главную тему и сферы можно строить на них, даже если в месяце нет точных аспектов, но не привязывай фон к конкретной дате и не выдавай его за событие; highlights — 2–4 события, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; фон из background и slow_transits в highlights не включай; spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах месяца (транзиты к натальной карте, дома, окна резонанса, background, slow_transits), по 90–260 символов (цель 110–200; если событий много — сокращай формулировки, сохраняй все даты и периоды), в каждой свяжи тему с конкретными транзитами/окнами резонанса/транзитными конфигурациями/фоновыми долгими транзитами и при необходимости назови период; semantic — сравнение с sign_forecast: score 0–100, support/conflict — 1–3 коротких пункта, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
 
 // forecastParsePersonalUnitDraft разбирает ответ модели в PersonalTextUnit.
 func forecastParsePersonalUnitDraft(reply string, facts []ForecastFact) (PersonalTextUnit, bool) {
