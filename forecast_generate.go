@@ -74,7 +74,7 @@ func forecastYearPromptBaseEx(facts *ForecastFacts, sf *ForecastSignFacts, opts 
 		subject = forecastSignSubject(sf)
 	}
 	data := forecastPromptDataEx(unit, forecastPromptKeyConfigs(configs), forecastPromptKeyNamedAspects(facts.General.NamedAspects), facts.Sky.Retrogrades, jones, shortIDs)
-	return forecastFillPrompt(tmpl, period, subject, data) + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, period, subject, data) + forecastChronologyPromptRule + opts.extraPrompt()
 }
 
 func forecastMonthPromptEx(facts *ForecastFacts, sf *ForecastSignFacts, month int, opts ForecastPromptOptions) string {
@@ -101,7 +101,7 @@ func forecastMonthPromptBaseEx(facts *ForecastFacts, sf *ForecastSignFacts, mont
 	configs = forecastClipConfigsToWindow(configs, monthStart, monthEnd)
 	named := forecastClipNamedAspectsToWindow(facts.Months[key].NamedAspects, monthStart, monthEnd)
 	data := forecastPromptDataEx(unit, configs, named, nil, nil, shortIDs)
-	return forecastFillPrompt(tmpl, period, subject, data) + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, period, subject, data) + forecastChronologyPromptRule + opts.extraPrompt()
 }
 
 // forecastRunUnit — вызов модели (через подменяемую переменную) и нормализация
@@ -114,7 +114,8 @@ func forecastRunUnit(ctx context.Context, prompt string, facts []ForecastFact, m
 	unit.Summary = strings.TrimSpace(unit.Summary)
 	unit.Advice = strings.TrimSpace(unit.Advice)
 	unit.Highlights = forecastNormalizeHighlights(unit.Highlights, facts)
-	unit.Spheres = forecastCleanSpheres(unit.Spheres)
+	uy, um := forecastFactsYearMonth(facts)
+	unit.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(unit.Spheres), uy, um)
 	if monthly {
 		unit.Advice = ""
 	}
@@ -127,10 +128,10 @@ func forecastRunUnitJob(ctx context.Context, j forecastGenJob, usage *forecastUs
 	if forecastLLMCallIsStub() {
 		return forecastRunUnit(ctx, j.prompt, j.facts, j.monthly, usage)
 	}
-	if forecastStructuredEnabledFor(llmEngineRouterAI) && j.basePrompt != "" {
+	if forecastStructuredEnabledForCtx(ctx, llmEngineRouterAI) && j.basePrompt != "" {
 		req := forecastStructuredRequest{
 			Prompt: j.basePrompt, Facts: j.facts, Monthly: j.monthly,
-			Style: j.style,
+			Style: j.style, Label: j.label, Detail: j.detail,
 		}
 		unit, model, err := forecastCallUnitStructured(ctx, req, usage)
 		if err != nil {
@@ -139,7 +140,8 @@ func forecastRunUnitJob(ctx context.Context, j forecastGenJob, usage *forecastUs
 		unit.Summary = strings.TrimSpace(unit.Summary)
 		unit.Advice = strings.TrimSpace(unit.Advice)
 		unit.Highlights = forecastNormalizeHighlights(unit.Highlights, j.facts)
-		unit.Spheres = forecastCleanSpheres(unit.Spheres)
+		uy, um := forecastFactsYearMonth(j.facts)
+		unit.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(unit.Spheres), uy, um)
 		if j.monthly {
 			unit.Advice = ""
 		}
@@ -186,18 +188,81 @@ type forecastGenJob struct {
 	year       int
 	month      int
 	style      string
+	detail     string
 	apply      func(unit ForecastTextUnit, model string) error
 }
 
-// runGenJobs — параллельная генерация RU-юнитов (лимит forecastGenConcurrency).
+// forecastLocalGenKey — признак локальной генерации в контексте (для
+// concurrency и общего слота локальной модели).
+type forecastLocalGenKey struct{}
+
+func forecastWithLocalGen(ctx context.Context, local bool) context.Context {
+	return context.WithValue(ctx, forecastLocalGenKey{}, local)
+}
+
+func forecastLocalGenCtx(ctx context.Context) bool {
+	if ctx != nil {
+		if v, ok := ctx.Value(forecastLocalGenKey{}).(bool); ok {
+			return v
+		}
+		if forecastLLMOverrideOf(ctx) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// forecastGenConcurrencyFor — лимит параллельных юнитов для конкретного
+// запуска. FORECAST_LLM_CONCURRENCY — ручной override (бенчмарки); по
+// умолчанию локальная однопоточная модель идёт по одному юниту, облачная —
+// по три.
+func forecastGenConcurrencyFor(ctx context.Context, opts ForecastPromptOptions) int {
+	if v := strings.TrimSpace(os.Getenv("FORECAST_LLM_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
+			return n
+		}
+	}
+	local := forecastLocalGenCtx(ctx)
+	if e, _ := llmEngineOf(opts.Engine); e == llmEngineLocal {
+		local = true
+	}
+	if local {
+		return 1
+	}
+	return 3
+}
+
+// forecastGenConcurrency — значение по умолчанию для локальной однопоточной
+// модели (1); FORECAST_LLM_CONCURRENCY — ручной override для бенчмарков.
+// Запуск генерации передаёт контекст и уточняет значение через
+// forecastGenConcurrencyFor (облачная генерация без override — 3).
+func forecastGenConcurrency() int {
+	if v := strings.TrimSpace(os.Getenv("FORECAST_LLM_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
+			return n
+		}
+	}
+	return 1
+}
+
+// runGenJobs — параллельная генерация RU-юнитов (лимит прогноза контекста).
+// Упавшие юниты не обрывают остальные: готовые сохраняются, а в конце
+// возвращается ошибка со списком упавших (label/модель/причина).
 func runGenJobs(ctx context.Context, jobs []forecastGenJob, usage *forecastUsage, progress *forecastProgress) (int, error) {
 	if len(jobs) == 0 {
 		return 0, nil
 	}
-	sem := make(chan struct{}, forecastGenConcurrency())
+	workers := 1
+	if v, ok := ctx.Value(forecastConcurrencyKey{}).(int); ok && v >= 1 {
+		workers = v
+	} else {
+		workers = forecastGenConcurrencyFor(ctx, ForecastPromptOptions{})
+	}
+	sem := make(chan struct{}, workers)
+	local := forecastLocalGenCtx(ctx)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	var firstErr error
+	var failed []string
 	done := 0
 	for _, j := range jobs {
 		wg.Add(1)
@@ -206,41 +271,68 @@ func runGenJobs(ctx context.Context, jobs []forecastGenJob, usage *forecastUsage
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
+				mu.Lock()
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, ctx.Err()))
+				mu.Unlock()
 				return
 			}
 			defer func() { <-sem }()
-			unit, model, err := forecastRunUnitJob(ctx, j, usage)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s: %w", j.label, err)
+			var unit ForecastTextUnit
+			var model string
+			var err error
+			if local && !forecastLLMCallIsStub() {
+				release, serr := forecastAcquireSharedSlot(ctx)
+				if serr != nil {
+					mu.Lock()
+					failed = append(failed, fmt.Sprintf("%s: ожидание слота локальной модели: %v", j.label, serr))
+					mu.Unlock()
+					return
 				}
+				unit, model, err = forecastRunUnitJob(ctx, j, usage)
+				release()
+			} else {
+				unit, model, err = forecastRunUnitJob(ctx, j, usage)
+			}
+			mu.Lock()
+			if err != nil {
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, err))
+				mu.Unlock()
 				return
 			}
 			if err := j.apply(unit, model); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, err))
+				mu.Unlock()
 				return
 			}
 			done++
 			progress.inc("ru")
+			mu.Unlock()
 		}(j)
 	}
 	wg.Wait()
-	return done, firstErr
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		return done, fmt.Errorf("не сгенерированы юниты (%d из %d): %s", len(failed), len(jobs), strings.Join(failed, "; "))
+	}
+	return done, nil
 }
 
 // runEnJobs — параллельный перевод готовых русских юнитов в английские.
+// Ошибки отдельных юнитов не обрывают остальные; в конце — список упавших.
 func runEnJobs(ctx context.Context, jobs []forecastGenJob, progress *forecastProgress) (int, error) {
 	if len(jobs) == 0 {
 		return 0, nil
 	}
-	sem := make(chan struct{}, forecastGenConcurrency())
+	workers := 1
+	if v, ok := ctx.Value(forecastConcurrencyKey{}).(int); ok && v >= 1 {
+		workers = v
+	} else {
+		workers = forecastGenConcurrencyFor(ctx, ForecastPromptOptions{})
+	}
+	sem := make(chan struct{}, workers)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	var firstErr error
+	var failed []string
 	done := 0
 	for _, j := range jobs {
 		wg.Add(1)
@@ -249,6 +341,9 @@ func runEnJobs(ctx context.Context, jobs []forecastGenJob, progress *forecastPro
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
+				mu.Lock()
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, ctx.Err()))
+				mu.Unlock()
 				return
 			}
 			defer func() { <-sem }()
@@ -256,43 +351,40 @@ func runEnJobs(ctx context.Context, jobs []forecastGenJob, progress *forecastPro
 			var src ForecastTextUnit
 			if err := json.Unmarshal([]byte(j.prompt), &src); err != nil {
 				mu.Lock()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s: %w", j.label, err)
-				}
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, err))
 				mu.Unlock()
 				return
 			}
 			unit, err := forecastTranslateFn(src, "ru", "en")
 			mu.Lock()
-			defer mu.Unlock()
 			if err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s: %w", j.label, err)
-				}
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, err))
+				mu.Unlock()
 				return
 			}
 			if err := j.apply(unit, ""); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
+				failed = append(failed, fmt.Sprintf("%s: %v", j.label, err))
+				mu.Unlock()
 				return
 			}
 			done++
 			progress.inc("en")
+			mu.Unlock()
 		}(j)
 	}
 	wg.Wait()
-	return done, firstErr
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		return done, fmt.Errorf("не переведены юниты (%d из %d): %s", len(failed), len(jobs), strings.Join(failed, "; "))
+	}
+	return done, nil
 }
 
-// forecastGenConcurrency — сколько юнитов генерируется/переводится параллельно.
-func forecastGenConcurrency() int {
-	if v := strings.TrimSpace(os.Getenv("FORECAST_LLM_CONCURRENCY")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
-			return n
-		}
-	}
-	return 3
+// forecastConcurrencyKey — контекстный override лимита параллельности запуска.
+type forecastConcurrencyKey struct{}
+
+func forecastWithConcurrency(ctx context.Context, n int) context.Context {
+	return context.WithValue(ctx, forecastConcurrencyKey{}, n)
 }
 
 // forecastGenerateTexts — догенерирует недостающие тексты дефолтного варианта.
@@ -304,10 +396,23 @@ func forecastGenerateTexts(ctx context.Context, year int) (int, error) {
 // forecastGenerateTextsEx — догенерирует недостающие RU-юниты варианта и EN-перевод.
 // Возвращает число сгенерированных/переведённых юнитов и расход токенов LLM.
 func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVariant, opts ForecastPromptOptions) (int, *forecastUsage, error) {
-	variant = forecastNormalizeVariant(variant.Style, variant.School)
+	variant = forecastNormalizeVariantDetail(variant.Style, variant.School, variant.Detail)
 	unlockVariant := forecastLockVariant(year, variant)
 	defer unlockVariant()
 	opts.Variant = variant
+	// Локальная модель (override из контекста или engine=local) — один юнит
+	// за раз и общий кросс-процессный слот с daily/статьями/Вики.
+	localGen := forecastLLMOverrideOf(ctx) != nil
+	if e, _ := llmEngineOf(opts.Engine); e == llmEngineLocal {
+		localGen = true
+	}
+	if localGen && forecastLLMOverrideOf(ctx) == nil {
+		if base, models := localLLMConfig(); strings.TrimSpace(base) != "" && len(models) > 0 {
+			ctx = withForecastLLMOverride(ctx, &forecastLLMOverride{BaseURL: base, Models: models, Key: localKey()})
+		}
+	}
+	localCtx := forecastWithLocalGen(ctx, localGen)
+	ctx = forecastWithConcurrency(localCtx, forecastGenConcurrencyFor(localCtx, opts))
 	usage := &forecastUsage{}
 	facts, err := forecastLoadFacts(year)
 	if err != nil {
@@ -321,7 +426,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 	progress := forecastProgressFromContext(ctx)
 	// Публичные годовые прогнозы по умолчанию идут через RouterAI (legacy);
 	// structured-режим остаётся для локальной Gemma в личном прогнозе.
-	structured := !forecastLLMCallIsStub() && forecastStructuredEnabledFor(llmEngineRouterAI)
+	structured := !forecastLLMCallIsStub() && forecastStructuredEnabledForCtx(ctx, llmEngineRouterAI)
 
 	// --- Русские тексты ---
 	ru := forecastLoadTextsVariant(year, "ru", variant)
@@ -330,7 +435,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 		ruJobs = append(ruJobs, forecastGenJob{
 			label: fmt.Sprintf("общий год %d %s", year, variant.Key()), prompt: forecastYearPromptEx(facts, nil, opts),
 			basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastYearPromptBaseEx(facts, nil, opts, true) }),
-			kind:       "general_year", year: year, style: variant.Style,
+			kind:       "general_year", year: year, style: variant.Style, detail: variant.Detail,
 			facts: facts.General.Events, apply: func(u ForecastTextUnit, model string) error {
 				ru.General.Year = u
 				ru.Model = model
@@ -346,7 +451,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 		ruJobs = append(ruJobs, forecastGenJob{
 			label: fmt.Sprintf("общий месяц %d.%d %s", year, m, variant.Key()), prompt: forecastMonthPromptEx(facts, nil, m, opts),
 			basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastMonthPromptBaseEx(facts, nil, m, opts, true) }),
-			kind:       "general_month", year: year, month: m, style: variant.Style,
+			kind:       "general_month", year: year, month: m, style: variant.Style, detail: variant.Detail,
 			facts: facts.Months[key].Events, monthly: true, apply: func(u ForecastTextUnit, model string) error {
 				if ru.General.Months == nil {
 					ru.General.Months = map[string]ForecastTextUnit{}
@@ -368,7 +473,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 			ruJobs = append(ruJobs, forecastGenJob{
 				label: fmt.Sprintf("знак %d год %d %s", s, year, variant.Key()), prompt: forecastYearPromptEx(facts, sf, opts),
 				basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastYearPromptBaseEx(facts, sf, opts, true) }),
-				kind:       "sign_year", year: year, style: variant.Style,
+				kind:       "sign_year", year: year, style: variant.Style, detail: variant.Detail,
 				facts: sf.Year.Events, apply: func(u ForecastTextUnit, model string) error {
 					b := ru.Signs[skey]
 					if b.Months == nil {
@@ -389,7 +494,7 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 			ruJobs = append(ruJobs, forecastGenJob{
 				label: fmt.Sprintf("знак %d месяц %d.%d %s", s, year, m, variant.Key()), prompt: forecastMonthPromptEx(facts, sf, m, opts),
 				basePrompt: forecastStructuredBasePrompt(structured, func() string { return forecastMonthPromptBaseEx(facts, sf, m, opts, true) }),
-				kind:       "sign_month", year: year, month: m, style: variant.Style,
+				kind:       "sign_month", year: year, month: m, style: variant.Style, detail: variant.Detail,
 				facts: sf.Months[mkey].Events, monthly: true, apply: func(u ForecastTextUnit, model string) error {
 					b := ru.Signs[skey]
 					if b.Months == nil {
@@ -411,6 +516,12 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 	}
 	if err := ctx.Err(); err != nil {
 		return changed, usage, err
+	}
+
+	// EN-перевод запускаем только когда RU-файл полный: неполный RU не должен
+	// фиксироваться в EN (повторный запуск догенерирует недостающие RU-юниты).
+	if !forecastVariantComplete(ru) {
+		return changed, usage, fmt.Errorf("русские тексты неполные: английский перевод не запущен")
 	}
 
 	// --- Английские тексты переводом ---

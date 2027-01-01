@@ -104,6 +104,10 @@ type dailySettings struct {
 	Models        []string
 	RouterBaseURL string
 	RouterModels  []string
+	// ArticlesBaseURL/ArticlesModels — локальная модель статей
+	// (articles.llm.*); её же использует админская генерация календаря.
+	ArticlesBaseURL string
+	ArticlesModels  []string
 }
 
 // internalHTTP — общий клиент внутренних вызовов, таймаут обязателен.
@@ -145,6 +149,10 @@ func fetchDailySettings() (dailySettings, error) {
 			BaseURL string   `json:"base_url"`
 			Models  []string `json:"models"`
 		} `json:"routerai"`
+		Articles struct {
+			BaseURL string   `json:"base_url"`
+			Models  []string `json:"models"`
+		} `json:"articles"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return dailySettings{}, err
@@ -159,10 +167,12 @@ func fetchDailySettings() (dailySettings, error) {
 		return resp
 	}
 	return dailySettings{
-		BaseURL:       strings.TrimRight(strings.TrimSpace(out.Daily.BaseURL), "/"),
-		Models:        clean(out.Daily.Models),
-		RouterBaseURL: strings.TrimRight(strings.TrimSpace(out.RouterAI.BaseURL), "/"),
-		RouterModels:  clean(out.RouterAI.Models),
+		BaseURL:         strings.TrimRight(strings.TrimSpace(out.Daily.BaseURL), "/"),
+		Models:          clean(out.Daily.Models),
+		RouterBaseURL:   strings.TrimRight(strings.TrimSpace(out.RouterAI.BaseURL), "/"),
+		RouterModels:    clean(out.RouterAI.Models),
+		ArticlesBaseURL: strings.TrimRight(strings.TrimSpace(out.Articles.BaseURL), "/"),
+		ArticlesModels:  clean(out.Articles.Models),
 	}, nil
 }
 
@@ -203,10 +213,31 @@ func dailyLLMConfig() (baseURL string, models []string) {
 	return st.BaseURL, st.Models
 }
 
-// localLLMConfig — профиль локальной Gemma: daily.llm.* (тот же, что у
-// ежедневного контура). На routerai не фолбэкает.
+// localLLMConfig — профиль локальной Gemma: сначала articles.llm.*
+// (как при создании статей; без констант в коде), иначе daily.llm.*
+// (тот же локальный llama-server у ежедневного контура). На routerai не
+// фолбэкает.
 func localLLMConfig() (baseURL string, models []string) {
-	return dailyLLMConfig()
+	st := dailySettingsCurrent()
+	if strings.TrimSpace(st.ArticlesBaseURL) != "" && len(st.ArticlesModels) > 0 {
+		return st.ArticlesBaseURL, st.ArticlesModels
+	}
+	return st.BaseURL, st.Models
+}
+
+// forecastLocalModelConfig — конфигурация локальной модели для admin-генераций
+// календаря. Требует непустые URL/модели и локальный (loopback/private IP) адрес:
+// облачный URL в local-режиме запрещён, чтобы не было молчаливого фолбэка на
+// облачную модель.
+func forecastLocalModelConfig() (string, []string, error) {
+	base, models := localLLMConfig()
+	if strings.TrimSpace(base) == "" || len(models) == 0 {
+		return "", nil, fmt.Errorf("Локальная модель не настроена: задайте articles.llm.base_url и articles.llm.model в bl_site_defaults")
+	}
+	if !forecastIsLocalURL(base) {
+		return "", nil, fmt.Errorf("Локальная модель должна быть на локальном адресе (articles.llm.base_url), получено: %s", base)
+	}
+	return base, models, nil
 }
 
 // routeraiLLMConfig — профиль RouterAI для прогнозов (по умолчанию):

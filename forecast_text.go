@@ -60,6 +60,7 @@ type ForecastTextsFile struct {
 	Lang        string                       `json:"lang"`
 	Style       string                       `json:"style,omitempty"`
 	School      string                       `json:"school,omitempty"`
+	Detail      string                       `json:"detail,omitempty"`
 	GeneratedAt string                       `json:"generated_at"`
 	Model       string                       `json:"model,omitempty"`
 	General     ForecastTextBlock            `json:"general"`
@@ -349,6 +350,16 @@ func forecastPromptConfigs(ivs []ForecastConfigInterval) []map[string]any {
 		}
 		list = kept
 	}
+	// После отбора (приоритет/сила) отдаём модели строго хронологически.
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].iv.From != list[j].iv.From {
+			return list[i].iv.From < list[j].iv.From
+		}
+		if list[i].iv.To != list[j].iv.To {
+			return list[i].iv.To < list[j].iv.To
+		}
+		return forecastConfigIntervalKey(list[i].iv) < forecastConfigIntervalKey(list[j].iv)
+	})
 	out := make([]map[string]any, 0, len(list))
 	for _, a := range list {
 		iv := a.iv
@@ -441,6 +452,15 @@ func forecastPromptNamedAspects(ivs []ForecastNamedAspect) []map[string]any {
 		}
 		list = kept
 	}
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].From != list[j].From {
+			return list[i].From < list[j].From
+		}
+		if list[i].To != list[j].To {
+			return list[i].To < list[j].To
+		}
+		return forecastNamedAspectKey(list[i]) < forecastNamedAspectKey(list[j])
+	})
 	out := make([]map[string]any, 0, len(list))
 	for _, na := range list {
 		pair := make([]string, 0, len(na.Pair))
@@ -606,6 +626,12 @@ func forecastPromptKeyConfigs(ivs []ForecastConfigInterval) []ForecastConfigInte
 		}
 		out = append(out, fallback...)
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].From != out[j].From {
+			return out[i].From < out[j].From
+		}
+		return forecastConfigIntervalKey(out[i]) < forecastConfigIntervalKey(out[j])
+	})
 	return out
 }
 
@@ -619,6 +645,12 @@ func forecastPromptKeyNamedAspects(ivs []ForecastNamedAspect) []ForecastNamedAsp
 			out = append(out, iv)
 		}
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].From != out[j].From {
+			return out[i].From < out[j].From
+		}
+		return forecastNamedAspectKey(out[i]) < forecastNamedAspectKey(out[j])
+	})
 	return out
 }
 
@@ -658,14 +690,14 @@ const forecastDefaultYearPrompt = `Ты — опытный астролог. С�
 Ниже — детерминированные астрологические факты (JSON): события года (затмения, станции, ингрессии, новолуния/полнолуния, точные аспекты), конфигурации (с пометками major/key, периодом from–to, пиком peak, вершиной apex, смыслом meaning и moon_triggered), именные аспекты планет (key, meaning), фигура Джонса, ретроградные периоды, акцентированные дома и положения управителей (если есть).
 {{DATA}}
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
-{"summary":"связный текст 400–1000 символов: только главная тема года и общий смысл ключевых влияний, без дат, периодов и названий конфигураций","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"150–400 символов"}
-Правила: summary — 1 абзац о главной теме года и общем смысле ключевых влияний (major/key и поле meaning — как основа, без дат, периодов from–to, пиков peak и названий конфигураций: они уже выводятся в отдельных блоках highlights/сферы/совет); не дублируй списки событий и не выдумывай отсутствующие в JSON; highlights — 3–6 событий, fact — id из events, дата совпадает, точная дата — пик или начало влияния, пиши о периоде; spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями, в каждой свяжи подходящие ключевые конфигурации/именные аспекты с темой и периодом; advice — совет с опорой на длительные ключевые периоды. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+{"summary":"связный текст 400–1000 символов: только главная тема года и общий смысл ключевых влияний, без дат, месяцев, годов, периодов и пиков, без названий конфигураций","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"150–400 символов"}
+Правила: summary — 1 абзац о главной теме года и общем смысле ключевых влияний (major/key и поле meaning — как основа, без дат, месяцев, годов, периодов from–to, пиков peak и названий конфигураций: они уже выводятся в отдельных блоках highlights/сферы/совет); не дублируй списки событий и не выдумывай отсутствующие в JSON; highlights — 3–6 событий, fact — id из events, дата совпадает, точная дата — пик или начало влияния, пиши о периоде; spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями, в каждой свяжи подходящие ключевые конфигурации/именные аспекты с темой и периодом; advice — совет с опорой на длительные ключевые периоды. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
 
 const forecastDefaultMonthPrompt = `Ты — опытный астролог. Составь прогноз на {{PERIOD}} для {{SUBJECT}}.
 Данные (факты месяца): {{DATA}}
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
-{"summary":"связный текст 200–500 символов — только главная тема месяца, без дат, периодов и названий конфигураций","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."}}
-Правила: summary — 1 абзац о главной теме месяца и общем смысле ключевых влияний (major/key и поле meaning — как основа, без дат, периодов from–to, пиков peak и названий конфигураций: они уже выводятся в highlights); не дублируй список событий и не выдумывай отсутствующие в JSON; highlights — 2–4 события, fact — id из events, дата совпадает, точная дата — пик или начало влияния, пиши о периоде; spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах месяца, по 90–220 символов, в каждой свяжи тему с подходящими событиями/конфигурациями/именными аспектами и при необходимости назови период или пик. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
+{"summary":"связный текст 200–500 символов — только главная тема месяца, без дат, месяцев, годов, периодов и пиков, без названий конфигураций","highlights":[{"date":"YYYY-MM-DD","fact":"id факта из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."}}
+Правила: summary — 1 абзац о главной теме месяца и общем смысле ключевых влияний (major/key и поле meaning — как основа, без дат, месяцев, годов, периодов from–to, пиков peak и названий конфигураций: они уже выводятся в highlights); не дублируй список событий и не выдумывай отсутствующие в JSON; highlights — 2–4 события, fact — id из events, дата совпадает, точная дата — пик или начало влияния, пиши о периоде; spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах месяца, по 90–260 символов (цель 110–200; если событий много — сокращай формулировки, сохраняй все даты и периоды), в каждой свяжи тему с подходящими событиями/конфигурациями/именными аспектами и при необходимости назови период или пик. Пиши по-русски, простым текстом без markdown, без списков и заголовков. Не выдумывай события, дат и планет, которых нет в фактах. Спокойный тон, без медицинских и финансовых рекомендаций.`
 
 func forecastReadPrompt(file, fallback string) string {
 	if data, err := os.ReadFile(file); err == nil && len(bytes.TrimSpace(data)) > 0 {
@@ -741,7 +773,7 @@ func forecastNormalizeHighlights(hs []ForecastHighlight, facts []ForecastFact) [
 			out = append(out, h)
 		}
 	}
-	return out
+	return forecastSortHighlights(out)
 }
 
 func minInt(a, b int) int {
@@ -763,7 +795,8 @@ func forecastParseYearDraft(reply string, facts []ForecastFact) (ForecastTextUni
 	}
 	d.Summary = strings.TrimSpace(d.Summary)
 	d.Advice = strings.TrimSpace(d.Advice)
-	d.Spheres = forecastCleanSpheres(d.Spheres)
+	uy, um := forecastFactsYearMonth(facts)
+	d.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(d.Spheres), uy, um)
 	d.Highlights = forecastNormalizeHighlights(d.Highlights, facts)
 	if d.Summary == "" {
 		return ForecastTextUnit{}, false
@@ -792,7 +825,7 @@ const (
 // forecastCallUnitLLM вызывает модель и разбирает годовой/месячный юнит.
 // Повторяет запрос при обрезанном ответе (finish=length) и невалидном JSON.
 func forecastCallUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage) (ForecastTextUnit, string, error) {
-	models := resolveForecastModels(llmEngineRouterAI)
+	models := resolveForecastModelsCtx(ctx, llmEngineRouterAI)
 	if len(models) == 0 {
 		return ForecastTextUnit{}, "", fmt.Errorf("нет доступных моделей RouterAI: задайте ai.default.model в bl_site_defaults")
 	}

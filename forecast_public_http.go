@@ -21,7 +21,7 @@ import (
 	"github.com/damirmur/swisseph_build/pkg/astro"
 )
 
-var forecastPublicTextsRe = regexp.MustCompile(`^texts\.(?:([a-z0-9_]+)\.([a-z0-9_]+)\.)?(ru|en|fr|de|es|pt-br|it)\.json$`)
+var forecastPublicTextsRe = regexp.MustCompile(`^texts\.(?:([a-z0-9_]+)\.([a-z0-9_]+)\.)?(?:(detailed)\.)?(ru|en|fr|de|es|pt-br|it)\.json$`)
 
 // forecastPublicLangs — языки, для которых можно хранить/отдавать тексты
 // годового прогноза. ru/en генерирует раннер и публичная генерация; остальные
@@ -63,6 +63,7 @@ type forecastPublicStatus struct {
 	Year       int    `json:"year"`
 	Style      string `json:"style"`
 	School     string `json:"school"`
+	Detail     string `json:"detail,omitempty"`
 	Lang       string `json:"lang,omitempty"`
 	LangExists bool   `json:"lang_exists"`
 }
@@ -79,6 +80,20 @@ func forecastParseYearParam(r *http.Request) (int, error) {
 	return y, nil
 }
 
+// forecastPublicRunningProgress — активная публичная генерация варианта:
+// облачная (год|стиль|школа) или локальная (|local).
+func forecastPublicRunningProgress(year int, variant ForecastVariant) (*forecastProgress, bool) {
+	base := forecastPublicKey(year, variant)
+	for _, k := range []string{base, base + "|local"} {
+		if pv, ok := forecastRunningJobs.Load(k); ok {
+			if p, ok := pv.(*forecastProgress); ok {
+				return p, true
+			}
+		}
+	}
+	return nil, false
+}
+
 func handleForecastPublicStatus(w http.ResponseWriter, r *http.Request) {
 	year, err := forecastParseYearParam(r)
 	if err != nil {
@@ -86,16 +101,14 @@ func handleForecastPublicStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	variant := forecastNormalizeVariant(q.Get("style"), q.Get("school"))
+	variant := forecastNormalizeVariantDetail(q.Get("style"), q.Get("school"), q.Get("detail"))
 	lang := forecastPublicLang(q.Get("lang"))
-	key := forecastPublicKey(year, variant)
 	if lang == "ru" || lang == "en" {
-		if pv, ok := forecastRunningJobs.Load(key); ok {
-			p := pv.(*forecastProgress)
+		if p, ok := forecastPublicRunningProgress(year, variant); ok {
 			stage, done, total := p.snapshot()
 			forecastHTTPJSON(w, http.StatusOK, forecastPublicStatus{
 				OK: true, Exists: false, Running: true, Stage: stage, Done: done, Total: total,
-				Year: year, Style: variant.Style, School: variant.School, Lang: lang,
+				Year: year, Style: variant.Style, School: variant.School, Detail: variant.DetailKey(), Lang: lang,
 			})
 			return
 		}
@@ -105,7 +118,7 @@ func handleForecastPublicStatus(w http.ResponseWriter, r *http.Request) {
 		stage, done, total := p.snapshot()
 		forecastHTTPJSON(w, http.StatusOK, forecastPublicStatus{
 			OK: true, Exists: false, Running: true, Stage: stage, Done: done, Total: total,
-			Year: year, Style: variant.Style, School: variant.School, Lang: lang,
+			Year: year, Style: variant.Style, School: variant.School, Detail: variant.DetailKey(), Lang: lang,
 		})
 		return
 	}
@@ -114,13 +127,14 @@ func handleForecastPublicStatus(w http.ResponseWriter, r *http.Request) {
 	langExists := forecastFileHasCompleteVariant(year, lang, variant)
 	forecastHTTPJSON(w, http.StatusOK, forecastPublicStatus{
 		OK: true, Exists: existsRU && existsEN, LangExists: langExists, Running: false,
-		Year: year, Style: variant.Style, School: variant.School, Lang: lang,
+		Year: year, Style: variant.Style, School: variant.School, Detail: variant.DetailKey(), Lang: lang,
 	})
 }
 
 type forecastPublicListEntry struct {
 	Style    string   `json:"style"`
 	School   string   `json:"school"`
+	Detail   string   `json:"detail,omitempty"`
 	Langs    []string `json:"langs"`
 	Complete bool     `json:"complete"`
 }
@@ -146,19 +160,19 @@ func handleForecastPublicList(w http.ResponseWriter, r *http.Request) {
 		if m == nil {
 			continue
 		}
-		style, school := m[1], m[2]
+		style, school, detail := m[1], m[2], m[3]
 		if style == "" {
 			style, school = "astro", "free"
 		}
-		v := forecastNormalizeVariant(style, school)
-		key := v.Style + "/" + v.School
+		v := forecastNormalizeVariantDetail(style, school, detail)
+		key := v.Key()
 		a := byKey[key]
 		if a == nil {
 			a = &acc{langs: map[string]bool{}}
 			byKey[key] = a
 			order = append(order, key)
 		}
-		lang := forecastPublicLang(m[3])
+		lang := forecastPublicLang(m[4])
 		// Неполный/битый файл (например, идущий перевод) в списке не светим.
 		if forecastFileHasCompleteVariant(year, lang, v) {
 			a.langs[lang] = true
@@ -166,8 +180,22 @@ func handleForecastPublicList(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Strings(order)
 	out := make([]forecastPublicListEntry, 0, len(order))
+	variants := map[string]ForecastVariant{}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		if m := forecastPublicTextsRe.FindStringSubmatch(ent.Name()); m != nil {
+			style, school := m[1], m[2]
+			if style == "" {
+				style, school = "astro", "free"
+			}
+			v := forecastNormalizeVariantDetail(style, school, m[3])
+			variants[v.Key()] = v
+		}
+	}
 	for _, key := range order {
-		v := ForecastVariant{Style: strings.Split(key, "/")[0], School: strings.Split(key, "/")[1]}
+		v := variants[key]
 		langs := make([]string, 0, len(forecastPublicLangs))
 		for _, code := range forecastPublicLangs {
 			if byKey[key].langs[code] {
@@ -175,7 +203,7 @@ func handleForecastPublicList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out = append(out, forecastPublicListEntry{
-			Style: v.Style, School: v.School, Langs: langs,
+			Style: v.Style, School: v.School, Detail: v.DetailKey(), Langs: langs,
 			Complete: forecastFileHasCompleteVariant(year, "ru", v) && forecastFileHasCompleteVariant(year, "en", v),
 		})
 	}
@@ -189,7 +217,7 @@ func handleForecastPublicTexts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	variant := forecastNormalizeVariant(q.Get("style"), q.Get("school"))
+	variant := forecastNormalizeVariantDetail(q.Get("style"), q.Get("school"), q.Get("detail"))
 	lang := forecastPublicLang(q.Get("lang"))
 	path := forecastTextsPathVariant(year, lang, variant)
 	data, err := os.ReadFile(path)
@@ -212,8 +240,11 @@ type forecastPublicGenerateReq struct {
 	Year    int    `json:"year"`
 	Style   string `json:"style"`
 	School  string `json:"school"`
+	Detail  string `json:"detail"`
 	Persona string `json:"persona"`
 	Lang    string `json:"lang"`
+	Local   bool   `json:"local"`
+	Engine  string `json:"engine"`
 }
 
 func forecastReadPublicGenReq(r *http.Request) forecastPublicGenerateReq {
@@ -236,8 +267,30 @@ func forecastReadPublicGenReq(r *http.Request) forecastPublicGenerateReq {
 	if req.School == "" {
 		req.School = q.Get("school")
 	}
+	if req.Detail == "" {
+		req.Detail = q.Get("detail")
+	}
 	if req.Persona == "" {
 		req.Persona = q.Get("persona")
+	}
+	if !req.Local {
+		switch strings.ToLower(strings.TrimSpace(q.Get("local"))) {
+		case "1", "true", "yes":
+			req.Local = true
+		}
+	}
+	if !req.Local && strings.EqualFold(strings.TrimSpace(req.Engine), llmEngineLocal) {
+		req.Local = true
+	}
+	if !req.Local {
+		e := strings.TrimSpace(q.Get("engine"))
+		if strings.EqualFold(e, llmEngineLocal) {
+			req.Local = true
+		} else if e != "" {
+			if _, ok := llmEngineOf(e); !ok {
+				req.Local = false
+			}
+		}
 	}
 	return req
 }
@@ -253,11 +306,28 @@ func handleForecastPublicGenerate(w http.ResponseWriter, r *http.Request) {
 	if year < 2020 || year > 2100 {
 		year = time.Now().Year()
 	}
-	variant := forecastNormalizeVariant(req.Style, req.School)
-	key := forecastPublicKey(year, variant)
+	variant := forecastNormalizeVariantDetail(req.Style, req.School, req.Detail)
+	baseKey := forecastPublicKey(year, variant)
+	key := baseKey
+	if req.Local {
+		key = baseKey + "|local"
+		// Локальная генерация не должна присоединяться к облачной и
+		// получить её результат как «локальный» (и наоборот).
+		if _, busy := forecastPublicGenMu.Load(baseKey); busy {
+			writeJSONError(w, http.StatusConflict, "Идёт облачная генерация этого прогноза; повторите позже")
+			return
+		}
+	} else if _, busy := forecastPublicGenMu.Load(baseKey + "|local"); busy {
+		writeJSONError(w, http.StatusConflict, "Идёт локальная генерация этого прогноза; повторите позже")
+		return
+	}
 	if _, busy := forecastPublicGenMu.LoadOrStore(key, struct{}{}); busy {
+		if req.Local {
+			writeJSONError(w, http.StatusConflict, "Локальная генерация этого прогноза уже выполняется")
+			return
+		}
 		forecastHTTPJSON(w, http.StatusOK, map[string]any{"ok": true, "already_running": true, "year": year,
-			"style": variant.Style, "school": variant.School})
+			"style": variant.Style, "school": variant.School, "detail": variant.DetailKey()})
 		return
 	}
 	defer forecastPublicGenMu.Delete(key)
@@ -267,18 +337,46 @@ func handleForecastPublicGenerate(w http.ResponseWriter, r *http.Request) {
 	defer forecastRunningJobs.Delete(key)
 	progress.set("facts", 0, 0)
 
+	// local=1 — генерация локальной моделью из articles.llm.* (bl_site_defaults),
+	// без фолбэка на облачный API; для admin (проверяется в site-cloud).
+	genCtx := r.Context()
+	if req.Local {
+		base, models, cfgErr := forecastLocalModelConfig()
+		if cfgErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, cfgErr.Error())
+			return
+		}
+		genCtx = withForecastLLMOverride(genCtx, &forecastLLMOverride{
+			BaseURL: base, Models: models, Key: localKey(),
+		})
+	}
+
 	calc := astro.NewCalculator(GetEphePath())
 	defer calc.Close()
-	if err := forecastEnsureFacts(r.Context(), calc, year, false); err != nil {
+	if err := forecastEnsureFacts(genCtx, calc, year, false); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("факты года: %v", err))
 		return
 	}
 	opts := ForecastPromptOptions{Variant: variant, PersonaPrompt: strings.TrimSpace(req.Persona)}
 	progress.set("ru", 0, 169)
-	ctx := forecastWithProgress(r.Context(), progress)
+	ctx := forecastWithProgress(genCtx, progress)
 	n, usage, err := forecastGenerateTextsEx(ctx, year, variant, opts)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("генерация текстов: %v", err))
+		// Частичный результат уже сохранён на диск (по юниту): отдаём понятную
+		// ошибку со списком упавших единиц и признаком partial; EN-этап в этом
+		// случае не запускался, повторный запрос догенерирует только недостающее.
+		stage, done, total := progress.snapshot()
+		forecastHTTPJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":       false,
+			"error":    fmt.Sprintf("генерация текстов прервана: %v", err),
+			"partial":  true,
+			"changed":  n,
+			"complete": false,
+			"stage":    stage,
+			"done":     done,
+			"total":    total,
+			"usage":    usage.Map(),
+		})
 		return
 	}
 	stage, done, total := progress.snapshot()
@@ -287,7 +385,7 @@ func handleForecastPublicGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	progress.set("done", done, total)
 	forecastHTTPJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "year": year, "style": variant.Style, "school": variant.School,
+		"ok": true, "year": year, "style": variant.Style, "school": variant.School, "detail": variant.DetailKey(),
 		"changed": n, "complete": forecastFileHasCompleteVariant(year, "ru", variant) &&
 			forecastFileHasCompleteVariant(year, "en", variant),
 		"usage": usage.Map(),

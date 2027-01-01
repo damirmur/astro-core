@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -172,8 +173,15 @@ func forecastAspectRuAngle(angle float64) string {
 }
 
 func forecastResonancePrompt(res ForecastResonance) map[string]any {
-	wins := make([]map[string]any, 0, len(res.Windows))
-	for _, w := range res.Windows {
+	ordered := append([]ForecastResonanceWindow(nil), res.Windows...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].From != ordered[j].From {
+			return ordered[i].From < ordered[j].From
+		}
+		return ordered[i].To < ordered[j].To
+	})
+	wins := make([]map[string]any, 0, len(ordered))
+	for _, w := range ordered {
 		hits := make([]map[string]any, 0, len(w.Hits))
 		hs := append([]ForecastResonanceHit(nil), w.Hits...)
 		// Для промпта — не больше 8 самых сильных попаданий окна.
@@ -186,6 +194,7 @@ func forecastResonancePrompt(res ForecastResonance) map[string]any {
 			}
 			hs = hs[:8]
 		}
+		sort.SliceStable(hs, func(i, j int) bool { return hs[i].Exact < hs[j].Exact })
 		for _, h := range hs {
 			hm := map[string]any{
 				"date":   forecastDateYMD(h.Exact),
@@ -388,7 +397,7 @@ func forecastPersonalYearPromptBaseEx(f *PersonalForecastFacts, opts ForecastPro
 		"sign_forecast": forecastSignForecastPrompt(f, 0),
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
 }
 
 func forecastPersonalMonthPromptEx(f *PersonalForecastFacts, m int, opts ForecastPromptOptions) string {
@@ -411,7 +420,7 @@ func forecastPersonalMonthPromptBaseEx(f *PersonalForecastFacts, m int, opts For
 		"sign_forecast":    forecastSignForecastPrompt(f, m),
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
 }
 
 func forecastPersonalPromptConfigs(cs []astro.Configuration) []map[string]any {
@@ -436,8 +445,8 @@ const forecastDefaultPersonalYearPrompt = `Ты — опытный астрол�
 {{DATA}}
 
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и пояснений:
-{"summary":"1–2 абзаца, 400–900 символов — главная тема года для этого человека","highlights":[{"date":"YYYY-MM-DD","fact":"id события из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"120–350 символов","resonance_note":"80–250 символов — как внутренние тенденции поддерживаются внешними транзитами, со ссылкой на самые сильные окна резонанса","semantic":{"score":0,"support":["..."],"conflict":["..."],"note":"60–200 символов — насколько публичный прогноз знака-якоря поддерживает или спорит с личными тенденциями"}}
-Правила: summary — 1–2 абзаца о главной теме года для этого человека без перечисления дат, периодов и названий конфигураций, не дублируй список событий; используй background и slow_transits как длительный фон года — главную тему и сферы можно строить на них, но не привязывай фон к точной дате и не выдавай за событие; highlights — 3–6 событий, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; фон из background и slow_transits в highlights не включай; spheres — только те сферы из career, love, money, health, home, growth, для которых есть основания (150–450 символов), опирайся на события, окна резонанса, background и slow_transits; semantic — смысловое сравнение с sign_forecast: score 0–100 (100 — полное согласие тем), support/conflict — 1–3 коротких пункта со ссылкой на темы, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON, не выдумывай; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
+{"summary":"1–2 абзаца, 400–900 символов — главная тема года для этого человека","highlights":[{"date":"YYYY-MM-DD","fact":"id события из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"150–400 символов","resonance_note":"80–250 символов — как внутренние тенденции поддерживаются внешними транзитами, со ссылкой на самые сильные окна резонанса","semantic":{"score":0,"support":["..."],"conflict":["..."],"note":"60–200 символов — насколько публичный прогноз знака-якоря поддерживает или спорит с личными тенденциями"}}
+Правила: summary — 1–2 абзаца о главной теме года для этого человека без перечисления дат, месяцев, годов, периодов и названий конфигураций, не дублируй список событий; используй background и slow_transits как длительный фон года — главную тему и сферы можно строить на них, но не привязывай фон к точной дате и не выдавай за событие; highlights — 3–6 событий, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; фон из background и slow_transits в highlights не включай; spheres — только те сферы из career, love, money, health, home, growth, для которых есть основания (90–260 символов, цель 110–200; если событий много — сокращай формулировки, сохраняй все даты и периоды), опирайся на события, окна резонанса, background и slow_transits; semantic — смысловое сравнение с sign_forecast: score 0–100 (100 — полное согласие тем), support/conflict — 1–3 коротких пункта со ссылкой на темы, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON, не выдумывай; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
 
 const forecastDefaultPersonalMonthPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по транзитам к натальной карте.
 Натальная карта — постоянная основа (темы, предрасположенности, дома); события периода показывают транзиты к ней. Не пиши, что натальная карта сама показывает события дня, месяца или года.
@@ -446,7 +455,7 @@ const forecastDefaultPersonalMonthPrompt = `Ты — опытный астрол
 
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
 {"summary":"250–700 символов — главная тема месяца для этого человека","highlights":[{"date":"YYYY-MM-DD","fact":"id события из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"resonance_note":"60–200 символов — насколько внешние транзиты поддерживают внутренние тенденции в этом месяце","semantic":{"score":0,"support":["..."],"conflict":["..."],"note":"60–200 символов — сравнение с публичным прогнозом знака-якоря"}}
-Правила: summary — 1–2 абзаца о главной теме месяца без перечисления дат, периодов и названий конфигураций, не дублируй список событий; используй background и slow_transits как длительный фон месяца — главную тему и сферы можно строить на них, даже если в месяце нет точных аспектов, но не привязывай фон к конкретной дате и не выдавай его за событие; highlights — 2–4 события, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; фон из background и slow_transits в highlights не включай; spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах месяца (транзиты к натальной карте, дома, окна резонанса, background, slow_transits), по 90–220 символов, в каждой свяжи тему с конкретными транзитами/окнами резонанса/транзитными конфигурациями/фоновыми долгими транзитами и при необходимости назови период; semantic — сравнение с sign_forecast: score 0–100, support/conflict — 1–3 коротких пункта, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
+Правила: summary — 1–2 абзаца о главной теме месяца без перечисления дат, месяцев, годов, периодов и названий конфигураций, не дублируй список событий; используй background и slow_transits как длительный фон месяца — главную тему и сферы можно строить на них, даже если в месяце нет точных аспектов, но не привязывай фон к конкретной дате и не выдавай его за событие; highlights — 2–4 события, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; фон из background и slow_transits в highlights не включай; spheres — только сферы (career, love, money, health, home, growth) с реальными основаниями в фактах месяца (транзиты к натальной карте, дома, окна резонанса, background, slow_transits), по 90–260 символов (цель 110–200; если событий много — сокращай формулировки, сохраняй все даты и периоды), в каждой свяжи тему с конкретными транзитами/окнами резонанса/транзитными конфигурациями/фоновыми долгими транзитами и при необходимости назови период; semantic — сравнение с sign_forecast: score 0–100, support/conflict — 1–3 коротких пункта, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
 
 // forecastParsePersonalUnitDraft разбирает ответ модели в PersonalTextUnit.
 func forecastParsePersonalUnitDraft(reply string, facts []ForecastFact) (PersonalTextUnit, bool) {
@@ -464,7 +473,8 @@ func forecastParsePersonalUnitDraft(reply string, facts []ForecastFact) (Persona
 	}
 	u.Summary = strings.TrimSpace(u.Summary)
 	u.Advice = strings.TrimSpace(u.Advice)
-	u.Spheres = forecastCleanSpheres(u.Spheres)
+	uy, um := forecastFactsYearMonth(facts)
+	u.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(u.Spheres), uy, um)
 	u.Highlights = forecastNormalizeHighlights(u.Highlights, facts)
 	if u.Summary == "" {
 		return PersonalTextUnit{}, false
@@ -538,7 +548,7 @@ func forecastSemanticBand(score int) string {
 // forecastCallPersonalUnitLLM — вызов модели для личного юнита.
 func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []ForecastFact, monthly bool, usage *forecastUsage, engine string) (PersonalTextUnit, string, error) {
 	engine, _ = llmEngineOf(engine)
-	models := resolveForecastModels(engine)
+	models := resolveForecastModelsCtx(ctx, engine)
 	if len(models) == 0 {
 		if engine == llmEngineLocal {
 			return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей локальной Gemma: задайте daily.llm.models в bl_site_defaults")
@@ -654,7 +664,7 @@ func forecastRunPersonalUnit(ctx context.Context, f *PersonalForecastFacts, mont
 		facts = f.Months[strconv.Itoa(month)].Events
 	}
 	engine, _ := llmEngineOf(opts.Engine)
-	if forecastPersonalLLMCallIsStub() || !forecastStructuredEnabledFor(engine) {
+	if forecastPersonalLLMCallIsStub() || !forecastStructuredEnabledForCtx(ctx, engine) {
 		return forecastPersonalLLMCall(ctx, legacyPrompt, facts, monthly, usage, engine)
 	}
 	var basePrompt string
@@ -663,9 +673,13 @@ func forecastRunPersonalUnit(ctx context.Context, f *PersonalForecastFacts, mont
 	} else {
 		basePrompt = forecastPersonalMonthPromptBaseEx(f, month, opts, true)
 	}
+	label := fmt.Sprintf("личный год %d", f.Year)
+	if month != 0 {
+		label = fmt.Sprintf("личный месяц %d.%d", f.Year, month)
+	}
 	req := forecastStructuredRequest{
 		Prompt: basePrompt, Facts: facts, Monthly: monthly,
-		Style: opts.Variant.Style, Personal: true,
+		Style: opts.Variant.Style, Label: label, Detail: opts.Variant.Detail, Personal: true,
 	}
 	return forecastCallPersonalUnitStructured(ctx, req, usage)
 }
@@ -683,7 +697,7 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 	if lang != "en" {
 		lang = "ru"
 	}
-	opts.Variant = forecastNormalizeVariant(opts.Variant.Style, opts.Variant.School)
+	opts.Variant = forecastNormalizeVariantDetail(opts.Variant.Style, opts.Variant.School, opts.Variant.Detail)
 	usage := &forecastUsage{}
 	ru := &PersonalTextFile{
 		Schema:     personalTextsSchema,
@@ -693,7 +707,24 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 		ChartHash:  f.ChartHash,
 		Months:     map[string]PersonalTextUnit{},
 	}
-	// Год и 12 месяцев — параллельно, не больше 3 запросов к LLM сразу.
+	// Год и 12 месяцев — параллельно; для локальной однопоточной модели
+	// по умолчанию 1 юнит за раз (FORECAST_LLM_CONCURRENCY — override).
+	localGen := forecastLLMOverrideOf(ctx) != nil
+	if e, _ := llmEngineOf(opts.Engine); e == llmEngineLocal {
+		localGen = true
+	}
+	if localGen && forecastLLMOverrideOf(ctx) == nil {
+		if base, models := localLLMConfig(); strings.TrimSpace(base) != "" && len(models) > 0 {
+			ctx = withForecastLLMOverride(ctx, &forecastLLMOverride{BaseURL: base, Models: models, Key: localKey()})
+		}
+	}
+	workers := forecastGenConcurrencyFor(forecastWithLocalGen(ctx, localGen), opts)
+	if workers > 13 {
+		workers = 13
+	}
+	if workers < 1 {
+		workers = 1
+	}
 	type job struct {
 		month int // 0 — год
 	}
@@ -705,36 +736,50 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 	close(jobs)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	var firstErr error
+	var failed []string
 	yearModel := ""
-	for w := 0; w < 3; w++ {
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
-				mu.Lock()
-				stop := firstErr != nil || ctx.Err() != nil
-				mu.Unlock()
-				if stop {
+				label := fmt.Sprintf("личный месяц %d", j.month)
+				if j.month == 0 {
+					label = fmt.Sprintf("личный год %d", f.Year)
+				}
+				if ctx.Err() != nil {
+					mu.Lock()
+					failed = append(failed, label+": "+ctx.Err().Error())
+					mu.Unlock()
 					continue
 				}
-				u, model, err := forecastRunPersonalUnit(ctx, f, j.month, opts, usage)
+				var u PersonalTextUnit
+				var model string
+				var err error
+				if localGen && !forecastPersonalLLMCallIsStub() {
+					release, serr := forecastAcquireSharedSlot(ctx)
+					if serr != nil {
+						err = fmt.Errorf("ожидание слота локальной модели: %w", serr)
+					} else {
+						u, model, err = forecastRunPersonalUnit(ctx, f, j.month, opts, usage)
+						release()
+					}
+				} else {
+					u, model, err = forecastRunPersonalUnit(ctx, f, j.month, opts, usage)
+				}
 				mu.Lock()
 				if err != nil {
-					if firstErr == nil {
-						if j.month == 0 {
-							firstErr = fmt.Errorf("личный год %d: %w", f.Year, err)
-						} else {
-							firstErr = fmt.Errorf("личный месяц %d: %w", j.month, err)
-						}
-					}
-				} else if j.month == 0 {
+					failed = append(failed, fmt.Sprintf("%s: %v", label, err))
+					mu.Unlock()
+					continue
+				}
+				if j.month == 0 {
 					ru.Year = u
 					yearModel = model
 				} else {
 					// У месяца есть сферы, но нет совета.
 					u.Advice = ""
-					u.Spheres = forecastCleanSpheres(u.Spheres)
+					u.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(u.Spheres), f.Year, j.month)
 					ru.Months[strconv.Itoa(j.month)] = u
 				}
 				mu.Unlock()
@@ -742,8 +787,9 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 		}()
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return nil, usage, firstErr
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		return nil, usage, fmt.Errorf("не сгенерированы личные юниты (%d из 13): %s", len(failed), strings.Join(failed, "; "))
 	}
 	if ctx.Err() != nil {
 		return nil, usage, ctx.Err()

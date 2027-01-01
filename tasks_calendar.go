@@ -1467,6 +1467,15 @@ func resolveForecastModels(engine string) []string {
 	return models
 }
 
+// resolveForecastModelsCtx — как resolveForecastModels, но явный override
+// контекста (локальная модель admin) подменяет профиль и модели.
+func resolveForecastModelsCtx(ctx context.Context, engine string) []string {
+	if o := forecastLLMOverrideOf(ctx); o != nil {
+		return o.Models
+	}
+	return resolveForecastModels(engine)
+}
+
 // llmReply — ответ chat/completions с метаданными: finish_reason и число
 // reasoning-токенов нужны, чтобы отличить настоящий ответ от пустого,
 // в котором reasoning-модель съела весь max_tokens.
@@ -1533,6 +1542,15 @@ func chatCompleteLLMOpts(ctx context.Context, baseURL, key, model, prompt string
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
+	// Локальные вызовы (прогноз, ежедневный календарь, гороскопы, админские
+	// генерации) сериализуем общим слотом; таймаут HTTP стартует после него.
+	if llmIsLocalBase(baseURL) {
+		release, werr := llmWaitLocalSlot(ctx)
+		if werr != nil {
+			return llmReply{}, werr
+		}
+		defer release()
+	}
 	client := &http.Client{Timeout: dailyLLMTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1584,6 +1602,22 @@ func chatCompleteLLMEngineCtx(ctx context.Context, engine, model, prompt string,
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if o := forecastLLMOverrideOf(ctx); o != nil {
+		key := strings.TrimSpace(o.Key)
+		if key == "" {
+			key = localKey()
+		}
+		if key == "" {
+			return llmReply{}, fmt.Errorf("не задан LOCAL_LLM_API_KEY")
+		}
+		if strings.TrimSpace(o.BaseURL) == "" {
+			return llmReply{}, fmt.Errorf("не задан адрес локальной модели в bl_site_defaults (articles.llm.base_url)")
+		}
+		if strings.TrimSpace(model) == "" {
+			return llmReply{}, fmt.Errorf("не задана модель локальной Gemma в bl_site_defaults (articles.llm.model / daily.llm.models)")
+		}
+		return chatCompleteLLMOpts(ctx, o.BaseURL, key, model, prompt, maxTokens, temp, nil)
+	}
 	e, ok := llmEngineOf(engine)
 	if !ok {
 		return llmReply{}, fmt.Errorf("неизвестный движок ИИ: %q", engine)
@@ -1593,8 +1627,8 @@ func chatCompleteLLMEngineCtx(ctx context.Context, engine, model, prompt string,
 		key = localKey()
 		keyErr = "не задан LOCAL_LLM_API_KEY"
 		baseURL, _ = localLLMConfig()
-		baseErr = "не задан адрес локальной модели в bl_site_defaults (daily.llm.base_url)"
-		modelErr = "не задана модель локальной Gemma в bl_site_defaults (daily.llm.models)"
+		baseErr = "не задан адрес локальной модели в bl_site_defaults (articles.llm.base_url / daily.llm.base_url)"
+		modelErr = "не задана модель локальной Gemma в bl_site_defaults (articles.llm.model / daily.llm.models)"
 	} else {
 		key = routeraiKey()
 		keyErr = "не задан ROUTERAI_API_KEY (или AI_DEFAULT_KEY)"

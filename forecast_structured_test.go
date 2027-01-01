@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,10 +24,10 @@ func testFacts() []ForecastFact {
 }
 
 func validSphereText(seed string) string {
-	s := strings.Repeat(seed+"; опора на ключевые периоды и спокойные шаги. ", 4)
-	r := []rune(s)
-	if len(r) > 160 {
-		s = string(r[:160])
+	sentence := seed + " опирается на ключевые периоды и спокойные шаги."
+	s := sentence
+	for utf8.RuneCountInString(s+" "+sentence) <= 200 {
+		s += " " + sentence
 	}
 	return s
 }
@@ -96,8 +99,8 @@ func TestForecastSchemas(t *testing.T) {
 		if !ok {
 			t.Fatalf("в схеме сфер нет %s", k)
 		}
-		if v["maxLength"] != forecastSphereMaxLen {
-			t.Fatalf("у сферы %s нет maxLength=%d: %+v", k, forecastSphereMaxLen, v)
+		if v["maxLength"] != forecastSphereMaxLen+forecastSchemaPad {
+			t.Fatalf("у сферы %s нет maxLength=%d: %+v", k, forecastSphereMaxLen+forecastSchemaPad, v)
 		}
 	}
 	reqSph, _ := spp["required"].([]string)
@@ -105,23 +108,23 @@ func TestForecastSchemas(t *testing.T) {
 		t.Fatalf("в схеме сфер required должен перечислять все сферы: %v", spp["required"])
 	}
 	// summary ограничен maxLength по типу юнита, текст highlight — 250
-	if got := props["summary"].(map[string]any)["maxLength"]; got != 500 {
-		t.Fatalf("maxLength summary месяца = %v, ждём 500", got)
+	if got := props["summary"].(map[string]any)["maxLength"]; got != 500+forecastSchemaPad {
+		t.Fatalf("maxLength summary месяца = %v, ждём %d", got, 500+forecastSchemaPad)
 	}
-	if got := item["properties"].(map[string]any)["text"].(map[string]any)["maxLength"]; got != 250 {
-		t.Fatalf("maxLength highlight text = %v, ждём 250", got)
+	if got := item["properties"].(map[string]any)["text"].(map[string]any)["maxLength"]; got != 250+forecastSchemaPad {
+		t.Fatalf("maxLength highlight text = %v, ждём %d", got, 250+forecastSchemaPad)
 	}
-	if got := forecastSchemaMain(false, true, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 900 {
-		t.Fatalf("maxLength summary личного года = %v, ждём 900", got)
+	if got := forecastSchemaMain(false, true, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 900+forecastSchemaPad {
+		t.Fatalf("maxLength summary личного года = %v, ждём %d", got, 900+forecastSchemaPad)
 	}
-	if got := forecastSchemaMain(true, true, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 700 {
-		t.Fatalf("maxLength summary личного месяца = %v, ждём 700", got)
+	if got := forecastSchemaMain(true, true, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 700+forecastSchemaPad {
+		t.Fatalf("maxLength summary личного месяца = %v, ждём %d", got, 700+forecastSchemaPad)
 	}
 	if spp["additionalProperties"] != false {
 		t.Fatal("схема сфер должна запрещать лишние поля")
 	}
-	if adv, ok := sp["properties"].(map[string]any)["advice"].(map[string]any); !ok || adv["maxLength"] != 400 {
-		t.Fatalf("схема года должна требовать advice с maxLength 400: %v", sp["properties"])
+	if adv, ok := sp["properties"].(map[string]any)["advice"].(map[string]any); !ok || adv["maxLength"] != 400+forecastSchemaPad {
+		t.Fatalf("схема года должна требовать advice с maxLength %d: %v", 400+forecastSchemaPad, sp["properties"])
 	}
 	spMonth := forecastSchemaSpheres(false)
 	mp := spMonth["properties"].(map[string]any)
@@ -134,20 +137,20 @@ func TestForecastSchemas(t *testing.T) {
 	}
 	for k, raw := range msph["properties"].(map[string]any) {
 		v := raw.(map[string]any)
-		if v["maxLength"] != forecastSphereMaxLen {
-			t.Fatalf("месячная сфера %s без maxLength=%d", k, forecastSphereMaxLen)
+		if v["maxLength"] != forecastSphereMaxLen+forecastSchemaPad {
+			t.Fatalf("месячная сфера %s без maxLength=%d", k, forecastSphereMaxLen+forecastSchemaPad)
 		}
 	}
-	if got := forecastSchemaMain(false, false, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 1000 {
-		t.Fatalf("maxLength summary общего года = %v, ждём 1000", got)
+	if got := forecastSchemaMain(false, false, 3)["properties"].(map[string]any)["summary"].(map[string]any)["maxLength"]; got != 1000+forecastSchemaPad {
+		t.Fatalf("maxLength summary общего года = %v, ждём %d", got, 1000+forecastSchemaPad)
 	}
 	semP := forecastSchemaSemantic()["properties"].(map[string]any)
-	if got := semP["resonance_note"].(map[string]any)["maxLength"]; got != 250 {
-		t.Fatalf("maxLength resonance_note = %v, ждём 250", got)
+	if got := semP["resonance_note"].(map[string]any)["maxLength"]; got != 250+forecastSchemaPad {
+		t.Fatalf("maxLength resonance_note = %v, ждём %d", got, 250+forecastSchemaPad)
 	}
 	semInner := semP["semantic"].(map[string]any)["properties"].(map[string]any)
-	if got := semInner["note"].(map[string]any)["maxLength"]; got != 200 {
-		t.Fatalf("maxLength semantic.note = %v, ждём 200", got)
+	if got := semInner["note"].(map[string]any)["maxLength"]; got != 200+forecastSchemaPad {
+		t.Fatalf("maxLength semantic.note = %v, ждём %d", got, 200+forecastSchemaPad)
 	}
 	if !strings.Contains(forecastStructuredSpheresAppendix("s", false), "пустую строку") {
 		t.Fatal("в appendix нет инструкции про пустую строку для сферы без оснований")
@@ -193,19 +196,19 @@ func TestForecastValidators(t *testing.T) {
 	if len(errs) != 0 || len(clean) != 1 {
 		t.Fatalf("валидная сфера отклонена: %v %v", clean, errs)
 	}
-	if utf8.RuneCountInString(okText) < 90 || utf8.RuneCountInString(okText) > 220 {
-		t.Fatalf("тестовый текст вне 90–220: %d", utf8.RuneCountInString(okText))
+	if n := utf8.RuneCountInString(okText); n < forecastSphereMinLen || n > forecastSphereMaxLen {
+		t.Fatalf("тестовый текст вне %d–%d: %d", forecastSphereMinLen, forecastSphereMaxLen, n)
 	}
 	_, errs = forecastValidateSpheres(map[string]string{
 		"career": "Коротко.",
 		"bogus":  okText,
-		"love":   strings.Repeat("Очень длинная сфера про отношения и чувства. ", 10),
+		"love":   strings.Repeat("Очень длинная сфера про отношения и чувства ", 12) + "без точки",
 	})
 	if len(errs) < 3 {
 		t.Fatalf("ожидали 3 конкретные ошибки, получили: %v", errs)
 	}
 	joined := strings.Join(errs, " ")
-	if !strings.Contains(joined, "career") || !strings.Contains(joined, "90–220") || !strings.Contains(joined, "bogus") {
+	if !strings.Contains(joined, "career") || !strings.Contains(joined, "90–260") || !strings.Contains(joined, "bogus") {
 		t.Fatalf("ошибки неконкретные: %v", errs)
 	}
 	_, errs = forecastValidateSpheres(map[string]string{"money": validSphereText("Деньги") + `","health":"x`})
@@ -213,13 +216,99 @@ func TestForecastValidators(t *testing.T) {
 		t.Fatalf("склеенные ключи сфер через экранированные кавычки не отклонены: %v", errs)
 	}
 	// обычные кавычки для выделения — не ошибка
-	if _, errs := forecastValidateSpheres(map[string]string{"career": validSphereText("Карьера") + ` "рост"`}); len(errs) != 0 {
+	quoteText := strings.Replace(validSphereText("Карьера"), "спокойные шаги", "спокойные «шаги»", 1)
+	if _, errs := forecastValidateSpheres(map[string]string{"career": quoteText}); len(errs) != 0 {
 		t.Fatalf("нормальные кавычки в тексте сферы отклонены: %v", errs)
+	}
+	// обрезка без конца предложения и иероглифы отклоняются
+	cut := fmt.Sprintf("%s С двадцать пятого по триつ", strings.TrimSuffix(validSphereText("Карьера"), "."))
+	if _, errs := forecastValidateSpheres(map[string]string{"growth": cut}); len(errs) == 0 {
+		t.Fatal("обрезанная сфера с иероглифом не отклонена")
+	} else if joined := strings.Join(errs, " "); !strings.Contains(joined, "иероглифы") {
+		t.Fatalf("ошибка про иероглифы неконкретная: %v", errs)
+	}
+	if args := forecastValidateSpheres; args == nil {
+		t.Fatal("недостижимо")
+	}
+	noEnd := strings.TrimSuffix(validSphereText("Карьера"), ".")
+	if _, errs := forecastValidateSpheres(map[string]string{"career": noEnd}); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "обрывается") {
+		t.Fatalf("сфера без конца предложения не отклонена: %v", errs)
 	}
 	// пустая сфера допустима (required в схеме, но валидатор её отбрасывает)
 	clean, errs = forecastValidateSpheres(map[string]string{"career": okText, "love": ""})
 	if len(errs) != 0 || len(clean) != 1 || clean["career"] == "" {
 		t.Fatalf("пустая сфера должна отбрасываться без ошибки: clean=%v errs=%v", clean, errs)
+	}
+}
+
+func TestForecastArtifactValidators(t *testing.T) {
+	facts := testFacts()
+	longText := strings.Repeat("Длинный текст события. ", 15)
+	if _, errs := forecastMapHighlights([]ForecastHighlight{{Date: "2027-01-03", Fact: "1", Text: longText}}, facts, true); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "максимум 250") {
+		t.Fatalf("длинный highlight не отклонён: %v", errs)
+	}
+	if _, errs := forecastMapHighlights([]ForecastHighlight{{Date: "2027-01-03", Fact: "1", Text: "Текст с つ."}}, facts, true); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "иероглифы") {
+		t.Fatalf("highlight с иероглифом не отклонён: %v", errs)
+	}
+	if _, errs := forecastMapHighlights([]ForecastHighlight{{Date: "2027-01-03", Fact: "1", Text: "Текст без конца"}}, facts, true); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "обрывается") {
+		t.Fatalf("highlight без конца предложения не отклонён: %v", errs)
+	}
+
+	sp := validSphereText("Карьера")
+	advice := func(a string) []string {
+		b, _ := json.Marshal(map[string]any{"spheres": map[string]string{"career": sp}, "advice": a})
+		_, _, errs := forecastParseSpheresPart(string(b), true, 2027, 0)
+		return errs
+	}
+	if errs := advice(strings.Repeat("Совет на год. ", 40)); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "максимум 400") {
+		t.Fatalf("длинный advice не отклонён: %v", errs)
+	}
+	if errs := advice("Совет с つ."); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "иероглифы") {
+		t.Fatalf("advice с иероглифом не отклонён: %v", errs)
+	}
+	if errs := advice("Совет без конца"); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "обрывается") {
+		t.Fatalf("advice без конца не отклонён: %v", errs)
+	}
+
+	semantic := func(note string) []string {
+		b, _ := json.Marshal(map[string]any{
+			"resonance_note": "Внешние транзиты поддерживают внутренние тенденции.",
+			"semantic": map[string]any{
+				"score": 50, "support": []string{"карьера"}, "conflict": []string{}, "note": note,
+			},
+		})
+		_, _, errs := forecastParseSemanticPart(string(b))
+		return errs
+	}
+	if errs := semantic(strings.Repeat("Заметка о знаке. ", 20)); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "максимум 200") {
+		t.Fatalf("длинный semantic.note не отклонён: %v", errs)
+	}
+	if errs := semantic("Заметка с つ."); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "иероглифы") {
+		t.Fatalf("semantic.note с иероглифом не отклонён: %v", errs)
+	}
+	if errs := semantic("Заметка без конца"); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "обрывается") {
+		t.Fatalf("semantic.note без конца не отклонён: %v", errs)
+	}
+
+	if probs := forecastSummaryProblems("Главная тема года — рост и спокойные решения"); len(probs) == 0 || !strings.Contains(strings.Join(probs, " "), "обрывается") {
+		t.Fatalf("summary без конца предложения не отклонён: %v", probs)
+	}
+	// Слишком длинный summary отклоняется в parseMainPart (максимум зависит от юнита).
+	hs := []map[string]any{
+		{"date": "2027-01-03", "fact": "1", "text": "Период важных договорённостей и перемен."},
+		{"date": "2027-01-15", "fact": "2", "text": "Спокойное время для выводов и честных разговоров."},
+		{"date": "2027-02-04", "fact": "3", "text": "Яркое событие месяца, которое задаёт новый вектор."},
+	}
+	mainJSON, _ := json.Marshal(map[string]any{"summary": strings.Repeat("Тема года. ", 130), "highlights": hs})
+	if _, errs := forecastParseMainPart(string(mainJSON), facts, false, false); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "максимум 1000") {
+		t.Fatalf("длинный summary не отклонён: %v", errs)
+	}
+	// Точка в конце, но с закрывающей кавычкой/скобкой — валидно; CJK-пунктуация — нет.
+	if !forecastEndsSentence("Текст в кавычках «вот так».") || forecastEndsSentence("Текст без точки") {
+		t.Fatal("forecastEndsSentence работает неверно")
+	}
+	if !forecastHasCJK("текст。") || !forecastHasCJK("текст𠀀") {
+		t.Fatal("forecastHasCJK не ловит CJK-пунктуацию/расширение B")
 	}
 }
 
@@ -315,7 +404,7 @@ func TestForecastStructuredSplitYearRetriesOnlySpheres(t *testing.T) {
 	if !strings.Contains(prompts[1], "Summary уже готов") || !strings.Contains(prompts[1], "верни ТОЛЬКО JSON-объект {\"spheres\"") {
 		t.Fatalf("второй вызов не spheres-only: %.300s", prompts[1])
 	}
-	if !strings.Contains(prompts[2], "Ошибки предыдущего ответа") || !strings.Contains(prompts[2], "career") || !strings.Contains(prompts[2], "90–220") {
+	if !strings.Contains(prompts[2], "Ошибки предыдущего ответа") || !strings.Contains(prompts[2], "career") || !strings.Contains(prompts[2], "90–260") {
 		t.Fatalf("ретрай сфер без конкретной ошибки: %.500s", prompts[2])
 	}
 	if len(u.Spheres) != 2 || len(u.Highlights) != 3 || u.Advice == "" {
@@ -416,6 +505,48 @@ func TestForecastStructuredModeFlagAndLocalURL(t *testing.T) {
 	}
 	if !forecastStructuredEnabled() {
 		t.Fatal("FORECAST_LLM_MODE=structured должен явно включать structured")
+	}
+}
+
+func TestForecastLLMOverrideContext(t *testing.T) {
+	oldCfg, oldKey := forecastLLMConfigFn, forecastLLMKeyFn
+	defer func() { forecastLLMConfigFn, forecastLLMKeyFn = oldCfg, oldKey }()
+	forecastLLMConfigFn = func() (string, []string) {
+		return "https://routerai.ru/api/v1", []string{"deepseek"}
+	}
+	forecastLLMKeyFn = func() string { return "cloud-key" }
+	t.Setenv("FORECAST_LLM_MODE", "legacy")
+	ctx := withForecastLLMOverride(context.Background(), &forecastLLMOverride{
+		BaseURL: "http://10.66.66.5:8080/v1",
+		Models:  []string{"gemma-4-26b-a4b", "gemma-4-12b"},
+		Key:     "local-key",
+	})
+	if !forecastStructuredEnabledCtx(ctx) {
+		t.Fatal("явный локальный override должен включать structured даже при FORECAST_LLM_MODE=legacy")
+	}
+	if forecastStructuredEnabledCtx(context.Background()) {
+		t.Fatal("без override legacy-режим не должен включать structured")
+	}
+	base, models := forecastLLMConfigCtx(ctx)
+	if base != "http://10.66.66.5:8080/v1" || len(models) != 2 || models[0] != "gemma-4-26b-a4b" || models[1] != "gemma-4-12b" {
+		t.Fatalf("override конфиг: %q %v", base, models)
+	}
+	if forecastLLMKeyCtx(ctx) != "local-key" {
+		t.Fatalf("override ключ: %q", forecastLLMKeyCtx(ctx))
+	}
+	base2, models2 := forecastLLMConfigCtx(context.Background())
+	if base2 != "https://routerai.ru/api/v1" || len(models2) != 1 || models2[0] != "deepseek" {
+		t.Fatalf("штатный конфиг изменён: %q %v", base2, models2)
+	}
+	if forecastLLMKeyCtx(context.Background()) != "cloud-key" {
+		t.Fatal("штатный ключ изменён")
+	}
+	// Явный override остаётся structured и для доменного имени (не IP).
+	ctxHost := withForecastLLMOverride(context.Background(), &forecastLLMOverride{
+		BaseURL: "http://gemma.local:8080/v1", Models: []string{"gemma-4-26b-a4b"},
+	})
+	if !forecastStructuredEnabledCtx(ctxHost) {
+		t.Fatal("явный override с доменом должен включать structured")
 	}
 }
 
@@ -584,5 +715,291 @@ func TestForecastStructuredNoFactsEmptyHighlights(t *testing.T) {
 	}
 	if len(u.Highlights) != 0 {
 		t.Fatalf("highlights: %+v", u.Highlights)
+	}
+}
+
+func TestForecastPublicGenerateLocalRequiresArticlesConfig(t *testing.T) {
+	resetDailySettingsCache()
+	defer resetDailySettingsCache()
+	dailySettingsCache.Lock()
+	dailySettingsCache.hit = true
+	dailySettingsCache.at = time.Now()
+	dailySettingsCache.val = dailySettings{}
+	dailySettingsCache.Unlock()
+
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate?local=1", nil)
+	if req := forecastReadPublicGenReq(r); !req.Local {
+		t.Fatal("local=1 из query не прочитан")
+	}
+	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027,"local":true}`))
+	if req := forecastReadPublicGenReq(r2); !req.Local {
+		t.Fatal("local=true из JSON не прочитан")
+	}
+
+	// Без articles.llm.* — 503 с понятным сообщением, без вызова облака.
+	r3 := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027,"local":true}`))
+	w := httptest.NewRecorder()
+	handleForecastPublicGenerate(w, r3)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "Локальная модель не настроена") {
+		t.Fatalf("без articles-конфига: %d %s", w.Code, w.Body.String())
+	}
+
+	// Облачный URL в local-режиме отклоняется (без молчаливого фолбэка на облако).
+	dailySettingsCache.Lock()
+	dailySettingsCache.val.ArticlesBaseURL = "https://routerai.ru/api/v1"
+	dailySettingsCache.val.ArticlesModels = []string{"gemma-4-26b-a4b"}
+	dailySettingsCache.Unlock()
+	if _, _, err := forecastLocalModelConfig(); err == nil || !strings.Contains(err.Error(), "локальном адресе") {
+		t.Fatalf("облачный articles URL должен отклоняться: %v", err)
+	}
+	rCloud := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027,"local":true}`))
+	wCloud := httptest.NewRecorder()
+	handleForecastPublicGenerate(wCloud, rCloud)
+	if wCloud.Code != http.StatusServiceUnavailable || !strings.Contains(wCloud.Body.String(), "локальном адресе") {
+		t.Fatalf("public local с облачным URL: %d %s", wCloud.Code, wCloud.Body.String())
+	}
+	rPersCloud := httptest.NewRequest(http.MethodGet, "/api/v1/forecast/personal?local=1", nil)
+	wPersCloud := httptest.NewRecorder()
+	handleForecastPersonal(wPersCloud, rPersCloud)
+	if wPersCloud.Code != http.StatusServiceUnavailable || !strings.Contains(wPersCloud.Body.String(), "локальном адресе") {
+		t.Fatalf("personal local с облачным URL: %d %s", wPersCloud.Code, wPersCloud.Body.String())
+	}
+
+	// С articles.llm.* конфиг берётся из той же секции, что у статей.
+	dailySettingsCache.Lock()
+	dailySettingsCache.val.ArticlesBaseURL = "http://10.66.66.5:8080/v1"
+	dailySettingsCache.val.ArticlesModels = []string{"gemma-4-26b-a4b", "gemma-4-12b"}
+	dailySettingsCache.Unlock()
+	base, models := localLLMConfig()
+	if base != "http://10.66.66.5:8080/v1" || len(models) != 2 || models[0] != "gemma-4-26b-a4b" {
+		t.Fatalf("localLLMConfig: %q %v", base, models)
+	}
+	if b, m, err := forecastLocalModelConfig(); err != nil || b != base || len(m) != 2 {
+		t.Fatalf("forecastLocalModelConfig: %q %v %v", b, m, err)
+	}
+
+	// Локальная и облачная публичные генерации не присоединяются друг к другу.
+	baseKey := forecastPublicKey(2027, forecastNormalizeVariant("astro", "free"))
+	forecastPublicGenMu.Store(baseKey, struct{}{})
+	defer forecastPublicGenMu.Delete(baseKey)
+	rConflict := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027,"local":true}`))
+	wConflict := httptest.NewRecorder()
+	handleForecastPublicGenerate(wConflict, rConflict)
+	if wConflict.Code != http.StatusConflict {
+		t.Fatalf("local при облачной генерации: %d %s", wConflict.Code, wConflict.Body.String())
+	}
+	forecastPublicGenMu.Delete(baseKey)
+	forecastPublicGenMu.Store(baseKey+"|local", struct{}{})
+	defer forecastPublicGenMu.Delete(baseKey + "|local")
+	rBusy := httptest.NewRequest(http.MethodPost, "/api/v1/forecast/public/generate", strings.NewReader(`{"year":2027}`))
+	wBusy := httptest.NewRecorder()
+	handleForecastPublicGenerate(wBusy, rBusy)
+	if wBusy.Code != http.StatusConflict || !strings.Contains(wBusy.Body.String(), "локальная генерация") {
+		t.Fatalf("облачная при локальной генерации: %d %s", wBusy.Code, wBusy.Body.String())
+	}
+}
+
+func TestForecastSphereMaxLenAndPromptLimits(t *testing.T) {
+	if forecastSphereMaxLen != 260 || forecastSphereMinLen != 90 {
+		t.Fatalf("лимиты сфер: %d–%d, ожидали 90–260", forecastSphereMinLen, forecastSphereMaxLen)
+	}
+	sp := forecastStructuredSpheresAppendix("s", false)
+	if !strings.Contains(sp, "90–260") || !strings.Contains(sp, "110–200") {
+		t.Fatalf("appendix сфер без новых лимитов/цели: %.300s", sp)
+	}
+	for _, style := range []string{"astro", "popular"} {
+		m := forecastStructuredMainAppendix(false, false, style, 3)
+		for _, want := range []string{"без дат", "месяцев", "годов", "периодов", "пиков"} {
+			if !strings.Contains(m, want) {
+				t.Fatalf("appendix %s без запрета %q: %.300s", style, want, m)
+			}
+		}
+	}
+}
+
+func TestForecastSphereTooLongRetriesWithoutTrim(t *testing.T) {
+	long := strings.Repeat("Карьера растёт благодаря точным решениям и опоре на факты. ", 7)
+	if utf8.RuneCountInString(long) <= forecastSphereMaxLen {
+		t.Fatal("тестовая сфера должна быть длиннее лимита")
+	}
+	clean, errs := forecastValidateSpheres(map[string]string{"career": long})
+	if len(errs) == 0 {
+		t.Fatalf("длинная сфера >260 не должна молча обрезаться: clean=%v", clean)
+	}
+	joined := strings.Join(errs, " ")
+	if !strings.Contains(joined, "90–260") || !strings.Contains(joined, "сократи") || !strings.Contains(joined, "сохрани все даты") {
+		t.Fatalf("ошибка длинной сферы без просьбы сократить и сохранить даты: %v", errs)
+	}
+	if _, ok := clean["career"]; ok {
+		t.Fatal("длинная сфера не должна попадать в clean")
+	}
+	// Оборванный хвост длинной сферы — тоже ошибка без обрезки.
+	truncated := strings.Repeat("Карьера растёт благодаря точным решениям и опоре на факты. ", 6) + "оборванный хвост без точки"
+	if _, errs := forecastValidateSpheres(map[string]string{"career": truncated}); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "обрывается") {
+		t.Fatalf("оборванная сфера не отклонена: %v", errs)
+	}
+	// Сфера без точек в допустимом диапазоне — ошибка длины/обрыва.
+	noPunct := strings.Repeat("Слово ", 80) + "."
+	if _, errs := forecastValidateSpheres(map[string]string{"career": noPunct}); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "90–260") {
+		t.Fatalf("сфера без точки в диапазоне не отклонена: %v", errs)
+	}
+}
+
+func TestForecastSphereTooLongRetriesSameModelAndSucceeds(t *testing.T) {
+	withStructuredConfig(t)
+	facts := testFacts()
+	longSphere := strings.Repeat("Карьера растёт благодаря точным решениям и опоре на факты. ", 7)
+	var calls int
+	var prompts []string
+	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
+		calls++
+		prompts = append(prompts, prompt)
+		if calls == 1 {
+			return llmReply{Text: `{"summary":"Главная тема месяца — спокойный рост и бережные перемены в делах.","highlights":[{"date":"2027-01-03","fact":"1","text":"Период важных договорённостей и перемен."},{"date":"2027-01-15","fact":"2","text":"Спокойное время для выводов и честных разговоров."}]}`, FinishReason: "stop"}, nil
+		}
+		if calls == 2 {
+			b, _ := json.Marshal(map[string]any{"spheres": map[string]string{"career": longSphere}})
+			return llmReply{Text: string(b), FinishReason: "stop"}, nil
+		}
+		b, _ := json.Marshal(map[string]any{"spheres": map[string]string{"career": validSphereText("Карьера")}})
+		return llmReply{Text: string(b), FinishReason: "stop"}, nil
+	}
+	req := forecastStructuredRequest{Prompt: "prompt", Facts: facts, Monthly: true, Style: "astro"}
+	u, model, err := forecastCallUnitStructured(context.Background(), req, &forecastUsage{})
+	if err != nil {
+		t.Fatalf("после ретрая сокращённая сфера должна приняться: %v", err)
+	}
+	if model != "gemma-4-26b-a4b" || calls != 3 {
+		t.Fatalf("ожидали 3 вызова на той же модели (main + 2 сферы), было calls=%d model=%s", calls, model)
+	}
+	if !strings.Contains(prompts[2], "Ошибки предыдущего ответа") || !strings.Contains(prompts[2], "сократи") || !strings.Contains(prompts[2], "90–260") {
+		t.Fatalf("ретрай сфер без просьбы сократить: %.400s", prompts[2])
+	}
+	if n := utf8.RuneCountInString(u.Spheres["career"]); n < forecastSphereMinLen || n > forecastSphereMaxLen {
+		t.Fatalf("итоговая длина сферы %d вне 90–260", n)
+	}
+}
+
+func TestForecastValidationErrorDoesNotFallback(t *testing.T) {
+	withStructuredConfig(t)
+	var modelsCalled []string
+	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
+		modelsCalled = append(modelsCalled, model)
+		return llmReply{Text: `{"bad":"json"}`, FinishReason: "stop"}, nil
+	}
+	validate := func(text string) []string {
+		return []string{"сфера career: 8 символов, нужно 90–260"}
+	}
+	_, model, err := forecastStructuredPartEx(context.Background(), []string{"m1", "m2"}, "prompt", nil, 0.2, &forecastUsage{}, "юнит", "spheres", validate)
+	if err == nil {
+		t.Fatal("ожидали ошибку валидации")
+	}
+	if model != "m1" || !strings.Contains(err.Error(), "m1") || !strings.Contains(err.Error(), "валидации") {
+		t.Fatalf("ошибка должна указывать модель/этап/проверку: model=%q err=%v", model, err)
+	}
+	if len(modelsCalled) != forecastStructuredAttempts {
+		t.Fatalf("ожидали %d попыток на той же модели, было %d: %v", forecastStructuredAttempts, len(modelsCalled), modelsCalled)
+	}
+	for _, m := range modelsCalled {
+		if m != "m1" {
+			t.Fatalf("ошибка валидации не должна переключать на запасную модель: %v", modelsCalled)
+		}
+	}
+	if !strings.Contains(err.Error(), "юнит/spheres") {
+		t.Fatalf("в ошибке нет юнита/этапа: %v", err)
+	}
+}
+
+func TestForecastGenConcurrencyLocalDefault(t *testing.T) {
+	resetDailySettingsCache()
+	defer resetDailySettingsCache()
+	t.Setenv("FORECAST_LLM_CONCURRENCY", "")
+	if got := forecastGenConcurrency(); got != 1 {
+		t.Fatalf("по умолчанию concurrency=1, получили %d", got)
+	}
+	resetDailySettingsCache()
+	dailySettingsCache.Lock()
+	dailySettingsCache.hit = true
+	dailySettingsCache.at = time.Now()
+	dailySettingsCache.val = dailySettings{ArticlesBaseURL: "http://10.66.66.5:8080/v1", ArticlesModels: []string{"gemma-4-26b-a4b"}}
+	dailySettingsCache.Unlock()
+	if got := forecastGenConcurrency(); got != 1 {
+		t.Fatalf("для локальной модели по умолчанию concurrency=1, получили %d", got)
+	}
+	localCtx := withForecastLLMOverride(context.Background(), &forecastLLMOverride{BaseURL: "http://10.66.66.5:8080/v1", Models: []string{"gemma-4-26b-a4b"}, Key: "k"})
+	if got := forecastGenConcurrencyFor(localCtx, ForecastPromptOptions{}); got != 1 {
+		t.Fatalf("локальный override: concurrency=%d", got)
+	}
+	if got := forecastGenConcurrencyFor(context.Background(), ForecastPromptOptions{}); got != 3 {
+		t.Fatalf("облачная генерация без override: concurrency=%d, ожидали 3", got)
+	}
+	t.Setenv("FORECAST_LLM_CONCURRENCY", "4")
+	if got := forecastGenConcurrency(); got != 4 {
+		t.Fatalf("FORECAST_LLM_CONCURRENCY=4 не применён: %d", got)
+	}
+}
+
+func TestForecastDetailVariantLimitsAndPrompt(t *testing.T) {
+	v := forecastNormalizeVariantDetail("popular", "vronskiy", "detailed")
+	if v.Detail != "detailed" || !v.IsDetailed() {
+		t.Fatalf("detail не нормализован: %+v", v)
+	}
+	if !strings.Contains(forecastTextsPathVariant(2027, "ru", v), "texts.popular.vronskiy.detailed.ru.json") {
+		t.Fatalf("путь detailed-варианта: %s", forecastTextsPathVariant(2027, "ru", v))
+	}
+	if got := forecastTextsPathVariant(2027, "ru", forecastNormalizeVariant("astro", "free")); !strings.Contains(got, "texts.ru.json") {
+		t.Fatalf("дефолтный путь изменился: %s", got)
+	}
+	sp := forecastStructuredSpheresAppendixDetail("s", false, "detailed")
+	if !strings.Contains(sp, "90–2000") || !strings.Contains(sp, "240–450") || !strings.Contains(sp, "подробно") {
+		t.Fatalf("appendix detailed без подробных лимитов: %.400s", sp)
+	}
+	schema := forecastSchemaSpheresDetail(false, "detailed")
+	props := schema["properties"].(map[string]any)["spheres"].(map[string]any)["properties"].(map[string]any)
+	for _, k := range forecastSphereKeys {
+		if got := props[k].(map[string]any)["maxLength"]; got != forecastSphereDetailedMaxLen+forecastSchemaPad {
+			t.Fatalf("maxLength detailed сферы %s = %v", k, got)
+		}
+	}
+	longText := "Карьера растёт благодаря точным решениям и опоре на факты."
+	for utf8.RuneCountInString(longText) < 300 {
+		longText += " Это предложение раскрывает важный период и его детали."
+	}
+	if n := utf8.RuneCountInString(longText); n <= forecastSphereMaxLen || n > forecastSphereDetailedMaxLen {
+		t.Fatalf("тестовый текст длины %d не в (260, 2000]", n)
+	}
+	if _, errs := forecastValidateSpheresDetail(map[string]string{"career": longText}, "detailed"); len(errs) != 0 {
+		t.Fatalf("detailed-режим должен принимать длинную сферу: %v", errs)
+	}
+	if _, errs := forecastValidateSpheres(map[string]string{"career": longText}); len(errs) == 0 {
+		t.Fatal("короткий режим должен отклонять сферу >260")
+	}
+	tooLong := strings.Repeat("Очень длинная сфера про события и периоды. ", 60)
+	if _, errs := forecastValidateSpheresDetail(map[string]string{"career": tooLong}, "detailed"); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "90–2000") {
+		t.Fatalf("detailed-режим должен отклонять >2000: %v", errs)
+	}
+	opts := ForecastPromptOptions{
+		Variant:       v,
+		PersonaPrompt: "Подход астролога-практика",
+	}
+	extra := opts.extraPrompt()
+	if !strings.Contains(extra, "Не упоминай название школы интерпретации, автора или книги") || !strings.Contains(extra, "согласно") {
+		t.Fatalf("в промпте нет запрета упоминать школу/автора: %s", extra)
+	}
+	if !strings.Contains(extra, "Пиши подробно") {
+		t.Fatalf("в detailed-промпте нет указания подробности: %s", extra)
+	}
+	if strings.Contains(opts.extraPrompt(), "Подход школы/автора:") {
+		t.Fatalf("промпт всё ещё подписывает школу/автора: %s", extra)
+	}
+	for _, tc := range []struct{ name, style, school, detail, lang string }{
+		{"texts.popular.vronskiy.detailed.ru.json", "popular", "vronskiy", "detailed", "ru"},
+		{"texts.popular.vronskiy.en.json", "popular", "vronskiy", "", "en"},
+		{"texts.ru.json", "", "", "", "ru"},
+	} {
+		m := forecastPublicTextsRe.FindStringSubmatch(tc.name)
+		if m == nil || m[1] != tc.style || m[2] != tc.school || m[3] != tc.detail || m[4] != tc.lang {
+			t.Fatalf("разбор файла %q: %v", tc.name, m)
+		}
 	}
 }

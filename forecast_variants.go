@@ -20,15 +20,30 @@ import (
 	"time"
 )
 
-// ForecastVariant — стиль текста и школа интерпретации.
+// ForecastVariant — стиль текста, школа интерпретации и детализация.
 type ForecastVariant struct {
-	Style  string `json:"style"`  // astro | popular
-	School string `json:"school"` // free | код персоны
+	Style  string `json:"style"`            // astro | popular
+	School string `json:"school"`           // free | код персоны
+	Detail string `json:"detail,omitempty"` // ""/short — короче, detailed — подробнее
 }
 
 var forecastSchoolRe = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
+// forecastNormalizeDetail нормализует режим детализации: detailed | "" (short).
+func forecastNormalizeDetail(detail string) string {
+	switch strings.ToLower(strings.TrimSpace(detail)) {
+	case "detailed", "detail", "long", "подробнее", "подробно":
+		return "detailed"
+	default:
+		return ""
+	}
+}
+
 func forecastNormalizeVariant(style, school string) ForecastVariant {
+	return forecastNormalizeVariantDetail(style, school, "")
+}
+
+func forecastNormalizeVariantDetail(style, school, detail string) ForecastVariant {
 	style = strings.ToLower(strings.TrimSpace(style))
 	if style != "popular" {
 		style = "astro"
@@ -37,23 +52,44 @@ func forecastNormalizeVariant(style, school string) ForecastVariant {
 	if school == "" || !forecastSchoolRe.MatchString(school) {
 		school = "free"
 	}
-	return ForecastVariant{Style: style, School: school}
+	return ForecastVariant{Style: style, School: school, Detail: forecastNormalizeDetail(detail)}
+}
+
+func (v ForecastVariant) IsDetailed() bool {
+	return forecastNormalizeDetail(v.Detail) == "detailed"
 }
 
 func (v ForecastVariant) IsDefault() bool {
-	return v.Style == "astro" && v.School == "free"
+	return v.Style == "astro" && v.School == "free" && !v.IsDetailed()
 }
 
-// FileStem — суффикс имени файла; у дефолтного варианта пустой.
+// FileStem — суффикс имени файла; у дефолтного варианта пустой,
+// у подробного добавляется сегмент detailed.
 func (v ForecastVariant) FileStem() string {
 	if v.IsDefault() {
 		return ""
 	}
-	return v.Style + "." + v.School + "."
+	stem := v.Style + "." + v.School + "."
+	if v.IsDetailed() {
+		stem += "detailed."
+	}
+	return stem
 }
 
 func (v ForecastVariant) Key() string {
-	return v.Style + "/" + v.School
+	k := v.Style + "/" + v.School
+	if v.IsDetailed() {
+		k += "/detailed"
+	}
+	return k
+}
+
+// DetailKey — значение для API/метаданных: short | detailed.
+func (v ForecastVariant) DetailKey() string {
+	if v.IsDetailed() {
+		return "detailed"
+	}
+	return "short"
 }
 
 // ForecastPromptOptions — дополнительные указания к промпту.
@@ -67,10 +103,14 @@ func (o ForecastPromptOptions) extraPrompt() string {
 	var parts []string
 	if p := strings.TrimSpace(o.PersonaPrompt); p != "" {
 		if o.Variant.Style == "popular" {
-			parts = append(parts, "Подход школы/автора (применяй его смысл, но излагай нейтральным популярным языком без астрологических терминов): "+p)
+			parts = append(parts, "Смысловой подход (не называй школу, автора или книгу и не ссылайся на них; применяй его смысл, но излагай нейтральным популярным языком без астрологических терминов): "+p)
 		} else {
-			parts = append(parts, "Подход школы/автора: "+p)
+			parts = append(parts, "Смысловой подход (не называй школу, автора или книгу и не ссылайся на них; применяй как основу): "+p)
 		}
+	}
+	parts = append(parts, "Не упоминай название школы интерпретации, автора или книги и не ссылайся на авторитет («согласно …», «по …»).")
+	if o.Variant.IsDetailed() {
+		parts = append(parts, "Пиши подробно и развёрнуто: раскрывай все важные периоды и события, не сокращай их; для сфер используй подробный лимит (до 2000 символов, без автoобрезки).")
 	}
 	if o.Variant.Style == "popular" {
 		parts = append(parts, "СТИЛЬ ПОПУЛЯРНЫЙ: пиши простым и понятным житейским языком, без астрологических терминов и понятий. "+
@@ -152,7 +192,7 @@ func forecastTextVersionOK(v string) bool {
 
 // forecastLoadTextsVariant читает файл текстов варианта (пустой файл при отсутствии).
 func forecastLoadTextsVariant(year int, lang string, v ForecastVariant) *ForecastTextsFile {
-	v = forecastNormalizeVariant(v.Style, v.School)
+	v = forecastNormalizeVariantDetail(v.Style, v.School, v.Detail)
 	data, err := os.ReadFile(forecastTextsPathVariant(year, lang, v))
 	if err == nil {
 		var f ForecastTextsFile
@@ -169,18 +209,22 @@ func forecastLoadTextsVariant(year int, lang string, v ForecastVariant) *Forecas
 			if f.School == "" {
 				f.School = v.School
 			}
+			if f.Detail == "" {
+				f.Detail = v.Detail
+			}
 			return &f
 		}
 	}
 	f := forecastNewTextsFile(year, lang)
 	f.Style = v.Style
 	f.School = v.School
+	f.Detail = v.Detail
 	return f
 }
 
 // forecastSaveTextsVariant атомарно пишет файл текстов варианта.
 func forecastSaveTextsVariant(year int, f *ForecastTextsFile, v ForecastVariant) error {
-	v = forecastNormalizeVariant(v.Style, v.School)
+	v = forecastNormalizeVariantDetail(v.Style, v.School, v.Detail)
 	if f.Signs == nil {
 		f.Signs = map[string]ForecastTextBlock{}
 	}
@@ -194,6 +238,7 @@ func forecastSaveTextsVariant(year int, f *ForecastTextsFile, v ForecastVariant)
 	}
 	f.Style = v.Style
 	f.School = v.School
+	f.Detail = v.Detail
 	f.Version = forecastFactsVersion
 	f.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
 	return forecastWriteJSON(forecastTextsPathVariant(year, f.Lang, v), f)
@@ -225,7 +270,7 @@ func forecastVariantComplete(f *ForecastTextsFile) bool {
 
 // forecastFileHasCompleteVariant — существует ли на диске полный файл варианта.
 func forecastFileHasCompleteVariant(year int, lang string, v ForecastVariant) bool {
-	v = forecastNormalizeVariant(v.Style, v.School)
+	v = forecastNormalizeVariantDetail(v.Style, v.School, v.Detail)
 	path := forecastTextsPathVariant(year, lang, v)
 	if _, err := os.Stat(path); err != nil {
 		return false
@@ -301,8 +346,11 @@ var forecastVariantLocks sync.Map // key -> *sync.Mutex
 // forecastLockVariant сериализует генерацию одного года/стиля/школы между
 // фоновым раннером и онлайн-запросом (один файл не должны писать двое).
 func forecastLockVariant(year int, v ForecastVariant) func() {
-	v = forecastNormalizeVariant(v.Style, v.School)
+	v = forecastNormalizeVariantDetail(v.Style, v.School, v.Detail)
 	key := fmt.Sprintf("%d|%s|%s", year, v.Style, v.School)
+	if v.IsDetailed() {
+		key += "|detailed"
+	}
 	mu, _ := forecastVariantLocks.LoadOrStore(key, &sync.Mutex{})
 	m := mu.(*sync.Mutex)
 	m.Lock()
@@ -310,6 +358,10 @@ func forecastLockVariant(year int, v ForecastVariant) func() {
 }
 
 func forecastPublicKey(year int, v ForecastVariant) string {
-	v = forecastNormalizeVariant(v.Style, v.School)
-	return fmt.Sprintf("%d|%s|%s", year, v.Style, v.School)
+	v = forecastNormalizeVariantDetail(v.Style, v.School, v.Detail)
+	key := fmt.Sprintf("%d|%s|%s", year, v.Style, v.School)
+	if v.IsDetailed() {
+		key += "|detailed"
+	}
+	return key
 }

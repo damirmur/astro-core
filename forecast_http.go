@@ -28,6 +28,34 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 		_ = rc.SetWriteDeadline(time.Now().Add(forecastPersonalTimeout))
 	}
 	q := r.URL.Query()
+	engine, okEngine := llmEngineOf(q.Get("engine"))
+	if !okEngine {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Неизвестный движок ИИ: %q", q.Get("engine")))
+		return
+	}
+	// local=1 (или engine=local) — генерация только локальной моделью
+	// (articles.llm.* из bl_site_defaults), без фолбэка на облачный API.
+	localMode := false
+	if v := strings.ToLower(strings.TrimSpace(q.Get("local"))); v == "1" || v == "true" || v == "yes" {
+		localMode = true
+	}
+	if engine == llmEngineLocal {
+		localMode = true
+	}
+	if localMode {
+		engine = llmEngineLocal
+	}
+	genCtx := r.Context()
+	if localMode {
+		base, models, cfgErr := forecastLocalModelConfig()
+		if cfgErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, cfgErr.Error())
+			return
+		}
+		genCtx = withForecastLLMOverride(genCtx, &forecastLLMOverride{
+			BaseURL: base, Models: models, Key: localKey(),
+		})
+	}
 	date := strings.TrimSpace(q.Get("date"))
 	timeVal := strings.TrimSpace(q.Get("time"))
 	hsys := strings.TrimSpace(q.Get("hsys"))
@@ -66,12 +94,7 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 	if lang != "en" {
 		lang = "ru"
 	}
-	variant := forecastNormalizeVariant(q.Get("style"), q.Get("school"))
-	engine, okEngine := llmEngineOf(q.Get("engine"))
-	if !okEngine {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Неизвестный движок ИИ: %q", q.Get("engine")))
-		return
-	}
+	variant := forecastNormalizeVariantDetail(q.Get("style"), q.Get("school"), q.Get("detail"))
 	promptOpts := ForecastPromptOptions{
 		Variant:       variant,
 		PersonaPrompt: strings.TrimSpace(q.Get("persona")),
@@ -163,13 +186,13 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 	var text *PersonalTextFile
 	var usage *forecastUsage
 	if withText {
-		text, usage, err = forecastGeneratePersonalTextsEx(r.Context(), facts, lang, promptOpts)
+		text, usage, err = forecastGeneratePersonalTextsEx(genCtx, facts, lang, promptOpts)
 		if err != nil {
 			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("Personal forecast text error: %v", err))
 			return
 		}
 	}
-	resp := map[string]any{"ok": true, "data": map[string]any{"facts": facts}}
+	resp := map[string]any{"ok": true, "data": map[string]any{"facts": facts, "local": localMode}}
 	if text != nil {
 		resp["data"].(map[string]any)["text"] = text
 	}
