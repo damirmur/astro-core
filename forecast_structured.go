@@ -319,7 +319,7 @@ func forecastStructuredSemanticAppendix(summary string, monthly bool) string {
 	}
 	b.WriteString(fmt.Sprintf("{\"resonance_note\":\"%d–%d символов\",\"semantic\":{\"score\":0,\"support\":[\"...\"],\"conflict\":[\"...\"],\"note\":\"60–%d символов\"}}. ",
 		resLo, forecastResonanceNoteMax, forecastSemanticNoteMax))
-	b.WriteString("score — целое 0–100; support/conflict — до 3 коротких пунктов; если sign_forecast null — score 0 и note «Прогноз для знака ещё не готов». ")
+	b.WriteString("Сравнивай с полем знака натального Солнца (sign_field и sign_forecast) и field_resonance: score/band уже вычислены сервером и будут заменены значениями field_resonance; support/conflict — до 3 коротких пунктов со ссылкой на дома/темы поля и натала, note — пояснение; если sign_field или sign_forecast null — note «Поле знака ещё не готово». ")
 	b.WriteString("Не включай summary, highlights, spheres и advice. Без markdown и пояснений.\n")
 	return b.String()
 }

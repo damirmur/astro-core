@@ -59,6 +59,32 @@ func TestForecastPersonalSmoke(t *testing.T) {
 	if len(pf.Annual.Background) == 0 {
 		t.Fatal("нет фонового слоя медленных транзитов за год")
 	}
+	if pf.Field == nil || pf.Field.Sign != pf.SunSign || pf.Field.Name == "" || len(pf.Field.Months) != 12 {
+		t.Fatalf("поле знака Солнца: %+v (sun=%d)", pf.Field, pf.SunSign)
+	}
+	if len(pf.Field.Year.Emphasis) == 0 || len(pf.Field.Year.Rulers) == 0 {
+		t.Fatalf("пустое поле года: %+v", pf.Field.Year)
+	}
+	if pf.Annual.FieldResonance == nil {
+		t.Fatal("нет field_resonance за год")
+	}
+	for m := 1; m <= 12; m++ {
+		mu := pf.Months[strconv.Itoa(m)]
+		if mu.FieldResonance == nil {
+			t.Fatalf("месяц %d: нет field_resonance", m)
+		}
+		if mu.FieldResonance.Band == "" || mu.FieldResonance.Score < 0 || mu.FieldResonance.Score > 100 {
+			t.Fatalf("месяц %d: полоса/оценка резонанса: %+v", m, mu.FieldResonance)
+		}
+	}
+	if sf, err := forecastLoadSign(2027, pf.SunSign); err == nil {
+		if pf.Field.Sign != sf.Sign || pf.Field.Name != sf.Name {
+			t.Fatalf("поле не совпало со знаком Солнца: %+v vs %+v", pf.Field, sf)
+		}
+	}
+	if forecastPersonalAnchorSign(pf) != pf.SunSign {
+		t.Fatalf("якорь не Солнце: %d != %d", forecastPersonalAnchorSign(pf), pf.SunSign)
+	}
 	if len(pf.Annual.SlowPlanets) != len(forecastBackgroundPlanetIDs) {
 		t.Fatalf("годовых положений медленных планет %d, ожидалось %d", len(pf.Annual.SlowPlanets), len(forecastBackgroundPlanetIDs))
 	}
@@ -289,6 +315,12 @@ func TestForecastPersonalSmokeCustomOrbs(t *testing.T) {
 		if bg.Aspect != 0 && bg.Aspect != 90 {
 			t.Fatalf("в фоне непрошеный аспект %v", bg.Aspect)
 		}
+	}
+	if pf.Field == nil || pf.Field.Sign != pf.SunSign {
+		t.Fatalf("при нестандартных calendar_orbs поле знака Солнца не построено: %+v", pf.Field)
+	}
+	if pf.Annual.FieldResonance == nil {
+		t.Fatal("при нестандартных calendar_orbs нет field_resonance")
 	}
 }
 

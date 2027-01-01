@@ -889,7 +889,7 @@ func forecastCallUnitLLM(ctx context.Context, prompt string, facts []ForecastFac
 func forecastEnsureFacts(ctx context.Context, calc *astro.Calculator, year int, force bool) error {
 	if !force {
 		if facts, err := forecastLoadFacts(year); err == nil && facts.Year == year {
-			if _, errSigns := os.Stat(forecastSignPath(year, 11)); errSigns == nil {
+			if _, errSigns := forecastLoadSign(year, 11); errSigns == nil {
 				return nil
 			}
 		}
