@@ -5,7 +5,8 @@ package main
 // месяцами, даже когда в месяце нет точного аспекта.
 //
 // Правила фона:
-//   - применяется до точного аспекта — в пределах обычного орба точки (2°/3°);
+//   - применяется до точного аспекта — в пределах орбиса угла из настроек
+//     пользователя (astro.orbs.transit; по умолчанию 1°);
 //   - между ретроградными пиками — это ещё не окончательное расхождение,
 //     держим в фоне в пределах обычного орба, пока впереди есть точный пик;
 //   - после последнего точного пика — только короткий хвост, пока орб ≤1°;
@@ -33,8 +34,6 @@ const (
 // Юпитер, Сатурн, Уран, Нептун, Плутон.
 var forecastBackgroundPlanetIDs = []int{5, 6, 7, 8, 9}
 
-var forecastBackgroundAngles = []float64{0, 60, 90, 120, 180}
-
 func forecastIsBackgroundPlanet(id int) bool {
 	for _, pid := range forecastBackgroundPlanetIDs {
 		if pid == id {
@@ -44,8 +43,8 @@ func forecastIsBackgroundPlanet(id int) bool {
 	return false
 }
 
-func forecastIsBackgroundAngle(angle float64) bool {
-	for _, a := range forecastBackgroundAngles {
+func forecastIsBackgroundAngle(angle float64, angles []float64) bool {
+	for _, a := range angles {
 		if math.Abs(angle-a) < 0.5 {
 			return true
 		}
@@ -100,7 +99,7 @@ func forecastBackgroundOrb(transitLon, natalLon, angle float64) float64 {
 
 // forecastPersonalBackgroundSeries — дневные орбы медленных транзитов к
 // натальным точкам по ряду period.Transits (шаг 1 день).
-func forecastPersonalBackgroundSeries(series astro.TransitSeriesData, points []PersonalPoint) ([]time.Time, map[forecastBackgroundKey][]float64) {
+func forecastPersonalBackgroundSeries(series astro.TransitSeriesData, points []PersonalPoint, angles []float64) ([]time.Time, map[forecastBackgroundKey][]float64) {
 	dates := make([]time.Time, 0, len(series.Date))
 	dateIdx := make([]int, 0, len(series.Date))
 	for idx, ds := range series.Date {
@@ -121,7 +120,7 @@ func forecastPersonalBackgroundSeries(series astro.TransitSeriesData, points []P
 			continue
 		}
 		for _, pt := range points {
-			for _, angle := range forecastBackgroundAngles {
+			for _, angle := range angles {
 				key := forecastBackgroundKey{Planet: id, Target: pt.Key, Angle: int(angle)}
 				vals := make([]float64, len(dates))
 				for i := range dates {
@@ -136,7 +135,7 @@ func forecastPersonalBackgroundSeries(series astro.TransitSeriesData, points []P
 
 // forecastPersonalBackgroundPeaks — точные пики пар «планета→точка/аспект»
 // из period.Aspects.
-func forecastPersonalBackgroundPeaks(events []astro.TransitAspectEvent, points []PersonalPoint) map[forecastBackgroundKey][]time.Time {
+func forecastPersonalBackgroundPeaks(events []astro.TransitAspectEvent, points []PersonalPoint, transitOrbs map[float64]float64, angles []float64) map[forecastBackgroundKey][]time.Time {
 	pointByKey := map[string]PersonalPoint{}
 	for _, p := range points {
 		pointByKey[p.Key] = p
@@ -149,7 +148,12 @@ func forecastPersonalBackgroundPeaks(events []astro.TransitAspectEvent, points [
 		if !forecastIsBackgroundPlanet(ev.TransitID) {
 			continue
 		}
-		if ev.Orb > forecastBackgroundExactOrb || !forecastIsBackgroundAngle(ev.Angle) {
+		if !forecastIsBackgroundAngle(ev.Angle, angles) {
+			continue
+		}
+		maxOrb := forecastOrbForAngle(transitOrbs, ev.Angle, 1.0)
+		exactOrb := math.Min(forecastBackgroundExactOrb, maxOrb)
+		if maxOrb <= 0 || ev.Orb > exactOrb {
 			continue
 		}
 		key := ""
@@ -158,11 +162,7 @@ func forecastPersonalBackgroundPeaks(events []astro.TransitAspectEvent, points [
 		} else {
 			key = forecastPointKey(ev.NatalID)
 		}
-		pt, ok := pointByKey[key]
-		if !ok {
-			continue
-		}
-		if ev.Orb > forecastPointMaxOrb(pt.Key) {
+		if _, ok := pointByKey[key]; !ok {
 			continue
 		}
 		t, err := time.Parse(time.RFC3339, ev.Date)
@@ -183,22 +183,22 @@ func forecastPersonalBackgroundPeaks(events []astro.TransitAspectEvent, points [
 // непрерывный эпизод внутри орба, а ретроградная петля может дать несколько
 // пиков, не выходя из орба.
 func forecastPersonalBackgroundPeaksFromSeries(dates []time.Time, orbs map[forecastBackgroundKey][]float64,
-	points []PersonalPoint, peaks map[forecastBackgroundKey][]time.Time) map[forecastBackgroundKey][]time.Time {
+	points []PersonalPoint, transitOrbs map[float64]float64, angles []float64, peaks map[forecastBackgroundKey][]time.Time) map[forecastBackgroundKey][]time.Time {
 	pointByKey := map[string]PersonalPoint{}
 	for _, p := range points {
 		pointByKey[p.Key] = p
 	}
 	for key, vals := range orbs {
-		pt, ok := pointByKey[key.Target]
-		if !ok || len(vals) != len(dates) {
+		if _, ok := pointByKey[key.Target]; !ok || len(vals) != len(dates) {
 			continue
 		}
-		maxOrb := forecastPointMaxOrb(pt.Key)
+		maxOrb := forecastOrbForAngle(transitOrbs, float64(key.Angle), 1.0)
+		exactOrb := math.Min(forecastBackgroundExactOrb, maxOrb)
 		var local []time.Time
 		for i := 1; i+1 < len(vals); i++ {
 			// Точный пик — только минимум у самой точки; станция в 2° от
 			// аспекта не является точным пиком.
-			if vals[i] > maxOrb || vals[i] > forecastBackgroundExactOrb {
+			if maxOrb <= 0 || vals[i] > maxOrb || vals[i] > exactOrb {
 				continue
 			}
 			if vals[i] <= vals[i-1] && vals[i] <= vals[i+1] && (vals[i] < vals[i-1] || vals[i] < vals[i+1]) {
@@ -266,12 +266,15 @@ func forecastBackgroundScore(planet int, pt PersonalPoint, angle, orb, maxOrb fl
 // forecastPersonalBackgroundEntry строит фоновую запись для одной пары
 // «медленная планета → натальная точка → аспект» на один юнит (месяц/год).
 func forecastPersonalBackgroundEntry(planet int, pt PersonalPoint, angle float64,
-	dates []time.Time, orbs []float64, peaks []time.Time,
+	dates []time.Time, orbs []float64, peaks []time.Time, transitOrbs map[float64]float64,
 	unitStart, unitEnd time.Time) (PersonalTransitBackground, bool) {
 	if len(dates) == 0 || len(orbs) != len(dates) {
 		return PersonalTransitBackground{}, false
 	}
-	maxOrb := forecastPointMaxOrb(pt.Key)
+	maxOrb := forecastOrbForAngle(transitOrbs, angle, 1.0)
+	if maxOrb <= 0 {
+		return PersonalTransitBackground{}, false
+	}
 	mid := unitStart.Add(unitEnd.Sub(unitStart) / 2)
 	activeIdx := make([]int, 0, len(dates))
 	for i, d := range dates {
@@ -336,17 +339,18 @@ func forecastPersonalBackgroundEntry(planet int, pt PersonalPoint, angle float64
 // (месяц или год), отсортированные по силе и ограниченные limit.
 func forecastPersonalBackgroundForUnit(dates []time.Time, orbs map[forecastBackgroundKey][]float64,
 	peaks map[forecastBackgroundKey][]time.Time, points []PersonalPoint,
+	transitOrbs map[float64]float64, angles []float64,
 	unitStart, unitEnd time.Time, limit int) []PersonalTransitBackground {
 	out := make([]PersonalTransitBackground, 0, 16)
 	for _, planet := range forecastBackgroundPlanetIDs {
 		for _, pt := range points {
-			for _, angle := range forecastBackgroundAngles {
+			for _, angle := range angles {
 				key := forecastBackgroundKey{Planet: planet, Target: pt.Key, Angle: int(angle)}
 				vals, ok := orbs[key]
 				if !ok {
 					continue
 				}
-				if entry, ok := forecastPersonalBackgroundEntry(planet, pt, angle, dates, vals, peaks[key], unitStart, unitEnd); ok {
+				if entry, ok := forecastPersonalBackgroundEntry(planet, pt, angle, dates, vals, peaks[key], transitOrbs, unitStart, unitEnd); ok {
 					out = append(out, entry)
 				}
 			}

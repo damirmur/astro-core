@@ -9,6 +9,10 @@ import (
 	"github.com/damirmur/swisseph_build/pkg/astro"
 )
 
+func testBackgroundOrbs() map[float64]float64 {
+	return map[float64]float64{0: 3, 60: 3, 90: 3, 120: 3, 180: 3}
+}
+
 func forecastBackgroundTestDays(start time.Time, n int, orbAt func(int) float64) ([]time.Time, []float64) {
 	dates := make([]time.Time, n)
 	orbs := make([]float64, n)
@@ -58,7 +62,7 @@ func TestForecastPersonalBackgroundPeaksFromSeries(t *testing.T) {
 	exact := start.AddDate(0, 0, 3).Add(12 * time.Hour)
 	peaks := map[forecastBackgroundKey][]time.Time{key: {exact}}
 	pt := PersonalPoint{Key: "venus", Weight: 2}
-	got := forecastPersonalBackgroundPeaksFromSeries(dates, orbs, []PersonalPoint{pt}, peaks)[key]
+	got := forecastPersonalBackgroundPeaksFromSeries(dates, orbs, []PersonalPoint{pt}, testBackgroundOrbs(), []float64{0, 60, 90, 120, 180}, peaks)[key]
 	if len(got) != 2 {
 		t.Fatalf("ожидались 2 пика (точный 4 января и локальный 8 января), получили %v", got)
 	}
@@ -82,7 +86,7 @@ func TestForecastPersonalBackgroundEntryTailAndLoop(t *testing.T) {
 		return 0.2 + 0.05*float64(i-50)
 	})
 	peak := start.AddDate(0, 0, 50)
-	entry, ok := forecastPersonalBackgroundEntry(5, pt, 0, dates, orbs, []time.Time{peak}, start, start.AddDate(0, 1, 0))
+	entry, ok := forecastPersonalBackgroundEntry(5, pt, 0, dates, orbs, []time.Time{peak}, testBackgroundOrbs(), start, start.AddDate(0, 1, 0))
 	if !ok {
 		t.Fatal("применяющийся транзит должен попасть в фон января")
 	}
@@ -94,7 +98,7 @@ func TestForecastPersonalBackgroundEntryTailAndLoop(t *testing.T) {
 	}
 
 	// Апрель: после последнего пика 20 февраля орб уже >1°, фона быть не должно.
-	_, ok = forecastPersonalBackgroundEntry(5, pt, 0, dates, orbs, []time.Time{peak}, start.AddDate(0, 3, 0), start.AddDate(0, 4, 0))
+	_, ok = forecastPersonalBackgroundEntry(5, pt, 0, dates, orbs, []time.Time{peak}, testBackgroundOrbs(), start.AddDate(0, 3, 0), start.AddDate(0, 4, 0))
 	if ok {
 		t.Fatal("после последнего пика с орбом >1° транзит не должен быть в фоне")
 	}
@@ -108,7 +112,7 @@ func TestForecastPersonalBackgroundEntryTailAndLoop(t *testing.T) {
 			tailOrbs[i] = 0.05 * float64(i-50)
 		}
 	}
-	tailEntry, ok := forecastPersonalBackgroundEntry(5, pt, 0, dates, tailOrbs, []time.Time{peak}, start.AddDate(0, 2, 0), start.AddDate(0, 3, 0))
+	tailEntry, ok := forecastPersonalBackgroundEntry(5, pt, 0, dates, tailOrbs, []time.Time{peak}, testBackgroundOrbs(), start.AddDate(0, 2, 0), start.AddDate(0, 3, 0))
 	if !ok {
 		t.Fatal("короткий хвост с орбом ≤1° после пика должен остаться в фоне")
 	}
@@ -132,7 +136,7 @@ func TestForecastPersonalBackgroundEntryTailAndLoop(t *testing.T) {
 		}
 	}
 	peaks := []time.Time{start.AddDate(0, 0, 50), start.AddDate(0, 0, 82)}
-	loopEntry, ok := forecastPersonalBackgroundEntry(5, pt, 0, dates, loopOrbs, peaks, start.AddDate(0, 1, 28), start.AddDate(0, 2, 19))
+	loopEntry, ok := forecastPersonalBackgroundEntry(5, pt, 0, dates, loopOrbs, peaks, testBackgroundOrbs(), start.AddDate(0, 1, 28), start.AddDate(0, 2, 19))
 	if !ok {
 		t.Fatal("между ретроградными пиками транзит не должен выпадать из фона")
 	}
@@ -193,7 +197,7 @@ func TestForecastPersonalBackgroundForUnitSortAndLimit(t *testing.T) {
 	}
 	peak := start.AddDate(0, 0, 9).Add(12 * time.Hour)
 	peaks := map[forecastBackgroundKey][]time.Time{keyA: {peak}, keyB: {peak}, keyC: {peak}}
-	all := forecastPersonalBackgroundForUnit(dates, orbs, peaks, points, start, unitEnd, 0)
+	all := forecastPersonalBackgroundForUnit(dates, orbs, peaks, points, testBackgroundOrbs(), []float64{0, 60, 90, 120, 180}, start, unitEnd, 0)
 	if len(all) != 3 {
 		t.Fatalf("записей фона %d, ожидалось 3", len(all))
 	}
@@ -203,7 +207,7 @@ func TestForecastPersonalBackgroundForUnitSortAndLimit(t *testing.T) {
 	if all[0].Score < all[1].Score || all[1].Score < all[2].Score {
 		t.Fatalf("score не убывает: %+v", all)
 	}
-	limited := forecastPersonalBackgroundForUnit(dates, orbs, peaks, points, start, unitEnd, 2)
+	limited := forecastPersonalBackgroundForUnit(dates, orbs, peaks, points, testBackgroundOrbs(), []float64{0, 60, 90, 120, 180}, start, unitEnd, 2)
 	if len(limited) != 2 || limited[0].Planet != "6" || limited[1].Planet != "5" {
 		t.Fatalf("лимит/порядок не применены: %+v", limited)
 	}

@@ -109,6 +109,11 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, offErr.Error())
 		return
 	}
+	personalOpts, optsErr := forecastPersonalOptionsFromQuery(q)
+	if optsErr != nil {
+		writeJSONError(w, http.StatusBadRequest, optsErr.Error())
+		return
+	}
 
 	latVal := strings.TrimSpace(q.Get("lat"))
 	lonVal := strings.TrimSpace(q.Get("lon"))
@@ -174,14 +179,14 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	facts, err := forecastComputePersonalFacts(r.Context(), calc, utcTime.UTC(), gd.Latitude, gd.Longitude, hsys, year)
+	facts, err := forecastComputePersonalFacts(r.Context(), calc, utcTime.UTC(), gd.Latitude, gd.Longitude, hsys, year, personalOpts)
 	release()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Personal forecast calculation error: %v", err))
 		return
 	}
 	if facts.ChartHash == "" {
-		facts.ChartHash = forecastPersonalHash(utcTime, gd.Latitude, gd.Longitude, hsys)
+		facts.ChartHash = forecastPersonalHash(utcTime, gd.Latitude, gd.Longitude, hsys, forecastPersonalOrbsKey(personalOpts))
 	}
 	var text *PersonalTextFile
 	var usage *forecastUsage

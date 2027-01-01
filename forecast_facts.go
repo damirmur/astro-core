@@ -652,15 +652,22 @@ func forecastRulersAt(calc *astro.Calculator, t time.Time, asc int) []ForecastRu
 	return out
 }
 
-// forecastComputeFacts собирает оба файла фактов года.
+// forecastComputeFacts собирает оба файла фактов года с каноническими
+// орбисами (общие публичные факты).
 func forecastComputeFacts(ctx context.Context, calc *astro.Calculator, year int) (*ForecastFacts, *ForecastSignsFacts, error) {
+	return forecastComputeFactsWithOrbs(ctx, calc, year, nil)
+}
+
+// forecastComputeFactsWithOrbs — те же факты с заданными орбисами календаря
+// (для личного прогноза с настройками пользователя; в файлы не пишется).
+func forecastComputeFactsWithOrbs(ctx context.Context, calc *astro.Calculator, year int, calendarOrbs map[float64]float64) (*ForecastFacts, *ForecastSignsFacts, error) {
 	if year < 1 || year > 9999 {
 		return nil, nil, fmt.Errorf("недопустимый год %d", year)
 	}
 	// Окно шире года: ретрограды и события на стыке лет не должны рваться.
 	winStart := time.Date(year-1, 10, 1, 0, 0, 0, 0, time.UTC)
 	winEnd := time.Date(year+1, 3, 1, 0, 0, 0, 0, time.UTC)
-	res, err := calc.ComputeCalendarWithOrbs(ctx, winStart, winEnd, time.UTC, nil)
+	res, err := calc.ComputeCalendarWithOrbs(ctx, winStart, winEnd, time.UTC, calendarOrbs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("календарь %d: %w", year, err)
 	}
