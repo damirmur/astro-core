@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	forecastFactsVersion = "forecast/v1;se=2.10.03;rules=4"
+	forecastFactsVersion = "forecast/v1;se=2.10.03;rules=5"
 	forecastFactsSchema  = 1
 	forecastPlanetsYear  = "5,6,7,8,9,4,10,12" // Юпитер–Плутон, Марс, узлы, Лилит
 )
@@ -107,6 +107,7 @@ type ForecastUnitFacts struct {
 	Emphasis       []ForecastEmphasis       `json:"emphasis,omitempty"`
 	Rulers         []ForecastRuler          `json:"rulers,omitempty"`
 	Jones          *astro.JonesFigure       `json:"jones,omitempty"`
+	NewMoon        *ForecastNewMoon         `json:"new_moon,omitempty"`
 }
 
 // ForecastFacts — общие факты года (общий прогноз по месяцам).
@@ -725,6 +726,7 @@ func forecastComputeFactsWithOrbs(ctx context.Context, calc *astro.Calculator, y
 			Events:         mEvents,
 			Configurations: mConfigs,
 			NamedAspects:   mNamed,
+			NewMoon:        forecastComputeNewMoon(calc, mEvents, mConfigs, mNamed),
 		}
 	}
 

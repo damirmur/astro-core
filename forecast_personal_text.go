@@ -41,6 +41,7 @@ type PersonalTextFile struct {
 	Model       string                      `json:"model,omitempty"`
 	Year        PersonalTextUnit            `json:"year"`
 	Months      map[string]PersonalTextUnit `json:"months"`
+	NewMoon     map[string]string           `json:"new_moon,omitempty"`
 }
 
 func forecastPersonalUnitComplete(u PersonalTextUnit) bool {
@@ -827,6 +828,14 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 			return nil, usage, fmt.Errorf("личный месяц %d не сгенерирован", m)
 		}
 	}
+	if nm, nmModel, nmErr := forecastGeneratePersonalNewMoon(ctx, f, opts, usage); nmErr != nil {
+		return nil, usage, nmErr
+	} else if len(nm) > 0 {
+		ru.NewMoon = nm
+		if yearModel == "" {
+			yearModel = nmModel
+		}
+	}
 	ru.Model = yearModel
 	ru.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
 	if lang == "ru" {
@@ -854,6 +863,13 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 		}
 		forecastApplyFieldResonance(&u, f.Months[key].FieldResonance)
 		en.Months[key] = u
+	}
+	if len(ru.NewMoon) > 0 {
+		if nm, _, nmErr := forecastTranslateNewMoon(ru.NewMoon, nil, "ru", "en"); nmErr != nil {
+			return nil, usage, nmErr
+		} else {
+			en.NewMoon = nm
+		}
 	}
 	en.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
 	return en, usage, nil

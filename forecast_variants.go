@@ -180,7 +180,7 @@ func forecastTextsPathDefault(year int, lang string) string {
 // фактов: читаем без принудительной платной перегенерации.
 func forecastLegacyTextVersion(v string) bool {
 	switch v {
-	case "forecast/v1;se=2.10.03;rules=1", "forecast/v1;se=2.10.03;rules=2", "forecast/v1;se=2.10.03;rules=3":
+	case "forecast/v1;se=2.10.03;rules=1", "forecast/v1;se=2.10.03;rules=2", "forecast/v1;se=2.10.03;rules=3", "forecast/v1;se=2.10.03;rules=4":
 		return true
 	}
 	return false
