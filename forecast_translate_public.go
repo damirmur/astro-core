@@ -275,17 +275,36 @@ func forecastTranslateMissing(ctx context.Context, year int, variant ForecastVar
 			})
 		}
 	}
+	done := 0
+	// Поле new_moon переводим отдельно от юнитов (только недостающие месяцы).
+	nmDst, nmN, nmErr := forecastTranslateNewMoon(src.NewMoon, dst.NewMoon, from, to)
+	if nmErr != nil {
+		return 0, nmErr
+	}
+	if nmN > 0 {
+		dst.NewMoon = nmDst
+		dst.Model = ""
+		dst.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+		if err := forecastSaveTextsVariant(year, dst, variant); err != nil {
+			return 0, err
+		}
+		done += nmN
+		if progress != nil {
+			for i := 0; i < nmN; i++ {
+				progress.inc("translate")
+			}
+		}
+	}
 	if len(jobs) == 0 {
-		return 0, nil
+		return done, nil
 	}
 	if progress != nil {
-		progress.set("translate", 0, len(jobs))
+		progress.set("translate", done, done+len(jobs))
 	}
 	sem := make(chan struct{}, forecastTranslateConcurrency())
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var firstErr error
-	done := 0
 	for _, j := range jobs {
 		wg.Add(1)
 		go func(j job) {
@@ -358,7 +377,7 @@ func handleForecastPublicTranslate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "нельзя переводить на исходный русский")
 		return
 	}
-	if forecastFileHasCompleteVariant(year, lang, variant) {
+	if forecastFileHasCompleteVariant(year, lang, variant) && forecastVariantNewMoonDone(year, lang, variant) {
 		forecastHTTPJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "year": year, "style": variant.Style, "school": variant.School, "detail": variant.DetailKey(),
 			"lang": lang, "exists": true, "cached": true, "changed": 0, "complete": true,
@@ -391,7 +410,7 @@ func handleForecastPublicTranslate(w http.ResponseWriter, r *http.Request) {
 
 	unlock := forecastLockVariant(year, variant)
 	defer unlock()
-	if forecastFileHasCompleteVariant(year, lang, variant) {
+	if forecastFileHasCompleteVariant(year, lang, variant) && forecastVariantNewMoonDone(year, lang, variant) {
 		forecastHTTPJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "year": year, "style": variant.Style, "school": variant.School, "detail": variant.DetailKey(),
 			"lang": lang, "exists": true, "cached": true, "changed": 0, "complete": true,

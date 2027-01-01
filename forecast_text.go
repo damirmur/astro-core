@@ -65,6 +65,7 @@ type ForecastTextsFile struct {
 	Model       string                       `json:"model,omitempty"`
 	General     ForecastTextBlock            `json:"general"`
 	Signs       map[string]ForecastTextBlock `json:"signs,omitempty"`
+	NewMoon     map[string]string            `json:"new_moon,omitempty"`
 }
 
 func forecastNewTextsFile(year int, lang string) *ForecastTextsFile {

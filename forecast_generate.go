@@ -524,6 +524,16 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 		return changed, usage, fmt.Errorf("русские тексты неполные: английский перевод не запущен")
 	}
 
+	// new_moon — отдельное поле описаний новолуний по месяцам: догенерируем
+	// только недостающие месяцы, не трогая summary/highlights/spheres.
+	if !forecastLLMCallIsStub() {
+		if nNM, nmErr := forecastEnsureNewMoonRU(ctx, facts, ru, variant, opts, usage, progress); nmErr != nil {
+			return changed, usage, nmErr
+		} else {
+			changed += nNM
+		}
+	}
+
 	// --- Английские тексты переводом ---
 	en := forecastLoadTextsVariant(year, "en", variant)
 	var enJobs []forecastGenJob
@@ -595,6 +605,13 @@ func forecastGenerateTextsEx(ctx context.Context, year int, variant ForecastVari
 	if err := ctx.Err(); err != nil {
 		return changed, usage, err
 	}
+	if nNM, nmErr := forecastEnsureNewMoonEN(en, ru.NewMoon, variant); nmErr != nil {
+		return changed, usage, nmErr
+	} else {
+		changed += nNM
+	}
+	// Уже существующие переводы варианта (fr/de/es/pt-br/it): только поле new_moon.
+	forecastBackfillNewMoonLangs(year, variant, ru.NewMoon)
 	return changed, usage, nil
 }
 
@@ -664,7 +681,8 @@ func runForecastOnce() {
 		// следующий год): файлы texts.popular.free.<lang>.json.
 		if os.Getenv("FORECAST_POPULAR_DISABLED") != "1" {
 			pv := ForecastVariant{Style: "popular", School: "free"}
-			if !forecastFileHasCompleteVariant(year, "ru", pv) || !forecastFileHasCompleteVariant(year, "en", pv) {
+			if !forecastFileHasCompleteVariant(year, "ru", pv) || !forecastFileHasCompleteVariant(year, "en", pv) ||
+				forecastNewMoonNeedsWork(year, "ru", pv) || forecastNewMoonNeedsWork(year, "en", pv) {
 				n, _, perr := forecastGenerateTextsEx(context.Background(), year, pv, ForecastPromptOptions{Variant: pv})
 				if perr != nil {
 					log.Printf("Прогноз %d: популярный стиль прерван (готово %d): %v", year, n, perr)
