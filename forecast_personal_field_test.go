@@ -1,9 +1,15 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/damirmur/swisseph_build/pkg/astro"
 )
 
 func TestForecastFieldResonanceMath(t *testing.T) {
@@ -159,5 +165,52 @@ func TestForecastPersonalPromptHasField(t *testing.T) {
 		if !strings.Contains(p, "поле знака натального Солнца") {
 			t.Fatalf("в промпте нет модели поля: %.300s", p)
 		}
+	}
+}
+
+func TestForecastSignFieldHTTPBadArgs(t *testing.T) {
+	for _, q := range []string{
+		"/api/v1/forecast/sign-field?sun_sign=99",
+		"/api/v1/forecast/sign-field?sun_sign=x",
+		"/api/v1/forecast/sign-field?year=1800&sun_sign=2",
+		"/api/v1/forecast/sign-field?month=13&sun_sign=2",
+		"/api/v1/forecast/sign-field",
+	} {
+		req := httptest.NewRequest(http.MethodGet, q, nil)
+		w := httptest.NewRecorder()
+		handleForecastSignField(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: код %d, ожидался 400 (%s)", q, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestForecastSignFieldHTTPBySunSign(t *testing.T) {
+	if GetEphePath() == "" {
+		t.Skip("нет каталога эфемерид")
+	}
+	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	if err := forecastEnsureFacts(context.Background(), calc, 2027, true); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/forecast/sign-field?year=2027&sun_sign=2", nil)
+	w := httptest.NewRecorder()
+	handleForecastSignField(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("код %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Field *PersonalSignField `json:"field"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.Data.Field == nil || resp.Data.Field.Sign != 2 || len(resp.Data.Field.Months) != 12 {
+		t.Fatalf("поле: %+v", resp.Data.Field)
 	}
 }
