@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -109,5 +110,200 @@ func TestForecastPersonalHTTPRejectsUnknownEngine(t *testing.T) {
 	handleForecastPersonal(w, req)
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Неизвестный движок") {
 		t.Fatalf("код %d, тело %s", w.Code, w.Body.String())
+	}
+}
+
+func TestForecastPersonalOptionsFromQuery(t *testing.T) {
+	opts, err := forecastPersonalOptionsFromQuery(url.Values{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts.AspectAngles) != 5 || opts.AspectAngles[0] != 0 || opts.AspectAngles[4] != 180 {
+		t.Fatalf("дефолтные аспекты: %v", opts.AspectAngles)
+	}
+	for _, a := range opts.AspectAngles {
+		if opts.TransitOrbs[a] != 1.0 {
+			t.Fatalf("дефолтный орбис для %v = %v, ожидался 1", a, opts.TransitOrbs[a])
+		}
+	}
+
+	q := url.Values{
+		"orbs":          {"0:2.5,90:1,180:2.5"},
+		"aspects":       {"0,90,180"},
+		"pattern_orbs":  {"0:7,60:5"},
+		"calendar_orbs": {"0:7,60:4,90:5,120:6,180:4"},
+		"max_orb":       {"2"},
+	}
+	opts, err = forecastPersonalOptionsFromQuery(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts.AspectAngles) != 3 || opts.AspectAngles[0] != 0 || opts.AspectAngles[1] != 90 || opts.AspectAngles[2] != 180 {
+		t.Fatalf("аспекты из запроса: %v", opts.AspectAngles)
+	}
+	if opts.TransitOrbs[0] != 2.0 || opts.TransitOrbs[90] != 1.0 || opts.TransitOrbs[180] != 2.0 {
+		t.Fatalf("орбисы с учётом max_orb: %v", opts.TransitOrbs)
+	}
+	if opts.PatternOrbs[0] != 7 || opts.PatternOrbs[60] != 5 {
+		t.Fatalf("pattern_orbs: %v", opts.PatternOrbs)
+	}
+	if opts.CalendarOrbs[0] != 7 || opts.CalendarOrbs[60] != 4 {
+		t.Fatalf("calendar_orbs: %v", opts.CalendarOrbs)
+	}
+
+	// orb без aspects: углы берутся из карты орбисов.
+	opts, err = forecastPersonalOptionsFromQuery(url.Values{"orbs": {"0:0.5,90:0.5"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts.AspectAngles) != 2 || opts.AspectAngles[0] != 0 || opts.AspectAngles[1] != 90 {
+		t.Fatalf("углы из orbs: %v", opts.AspectAngles)
+	}
+
+	// Минорные аспекты, если выбраны.
+	opts, err = forecastPersonalOptionsFromQuery(url.Values{"aspects": {"0,45,90,150"}, "orbs": {"0:2,45:1,90:1,150:1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts.AspectAngles) != 4 || opts.TransitOrbs[45] != 1 || opts.TransitOrbs[150] != 1 {
+		t.Fatalf("минорные аспекты: %v %v", opts.AspectAngles, opts.TransitOrbs)
+	}
+
+	for _, bad := range []url.Values{
+		{"orbs": {"0:99"}},
+		{"orbs": {"33:1"}},
+		{"aspects": {"0,33"}},
+		{"calendar_orbs": {"0:x"}},
+		{"max_orb": {"-1"}},
+	} {
+		if _, err := forecastPersonalOptionsFromQuery(bad); err == nil {
+			t.Fatalf("ожидалась ошибка для %v", bad)
+		}
+	}
+}
+
+func TestForecastPersonalResonanceUsesOrbsNotTargetCap(t *testing.T) {
+	points := []PersonalPoint{
+		{Key: "sun", Weight: 3},
+		{Key: "venus", Weight: 2},
+	}
+	events := []astro.TransitAspectEvent{
+		{Date: "2027-01-10T00:00:00Z", Kind: "exact", TransitID: 6, NatalID: 0, Angle: 0, Orb: 2.2},
+		{Date: "2027-01-11T00:00:00Z", Kind: "exact", TransitID: 6, NatalID: 3, Angle: 0, Orb: 2.2},
+	}
+	// Один и тот же орбис 3° — обе натальные точки проходят, хотя старая
+	// скрытая таблица 2°/3° резала натальное Солнце.
+	wide := forecastPersonalResonanceHits(events, points, nil, map[float64]float64{0: 3})
+	if len(wide) != 2 {
+		t.Fatalf("при орбисе 3° ожидались обе точки, получили %+v", wide)
+	}
+	// Орбис 2° — обе отсекаются (порог общий по углу аспекта).
+	narrow := forecastPersonalResonanceHits(events, points, nil, map[float64]float64{0: 2})
+	if len(narrow) != 0 {
+		t.Fatalf("при орбисе 2° ожидалось 0 попаданий, получили %+v", narrow)
+	}
+}
+
+func TestForecastPersonalHashIncludesOrbs(t *testing.T) {
+	natal := time.Date(1990, 6, 15, 11, 30, 0, 0, time.UTC)
+	h1 := forecastPersonalHash(natal, 55.7558, 37.6173, "P", "orbs=0:1,90:1")
+	h2 := forecastPersonalHash(natal, 55.7558, 37.6173, "P", "orbs=0:2,90:2")
+	if h1 == h2 {
+		t.Fatal("хэш карты должен зависеть от орбисов")
+	}
+	if h1 != forecastPersonalHash(natal, 55.7558, 37.6173, "P", "orbs=0:1,90:1") {
+		t.Fatal("хэш должен быть стабильным")
+	}
+}
+
+func TestForecastCalendarFactsCustomOrbs(t *testing.T) {
+	if GetEphePath() == "" {
+		t.Skip("нет каталога эфемерид")
+	}
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	ctx := context.Background()
+	facts, _, err := forecastComputeFactsWithOrbs(ctx, calc, 2027, map[float64]float64{90: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenAspect := false
+	for m := 1; m <= 12; m++ {
+		for _, f := range facts.Months[strconv.Itoa(m)].Events {
+			if f.Type != "aspect" {
+				continue
+			}
+			seenAspect = true
+			if f.Aspect != "90" {
+				t.Fatalf("месяц %d: аспект %q при пользовательской карте только 90°", m, f.Aspect)
+			}
+		}
+	}
+	if !seenAspect {
+		t.Fatal("не найдено ни одного точного аспекта в пользовательской карте")
+	}
+}
+
+func TestForecastPersonalSmokeCustomOrbs(t *testing.T) {
+	if GetEphePath() == "" {
+		t.Skip("нет каталога эфемерид")
+	}
+	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	ctx := context.Background()
+	if err := forecastEnsureFacts(ctx, calc, 2027, true); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := forecastPersonalOptionsFromQuery(url.Values{
+		"orbs":          {"0:0.5,90:0.5"},
+		"aspects":       {"0,90"},
+		"pattern_orbs":  {"0:7,90:6"},
+		"calendar_orbs": {"0:6,60:4,90:5,120:6,180:4"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	natal := time.Date(1990, 6, 15, 11, 30, 0, 0, time.UTC)
+	pf, err := forecastComputePersonalFacts(ctx, calc, natal, 55.7558, 37.6173, "P", 2027, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pf.Orbs["0"] != 0.5 || len(pf.Aspects) != 2 || pf.Aspects[0] != 0 || pf.Aspects[1] != 90 {
+		t.Fatalf("настройки не отражены в фактах: orbs=%v aspects=%v", pf.Orbs, pf.Aspects)
+	}
+	if pf.CalendarOrbs["0"] != 6 || pf.PatternOrbs["90"] != 6 {
+		t.Fatalf("calendar/pattern orbs не отражены: %v %v", pf.CalendarOrbs, pf.PatternOrbs)
+	}
+	for _, w := range pf.Annual.Resonance.Windows {
+		for _, h := range w.Hits {
+			if h.Aspect != 0 && h.Aspect != 90 {
+				t.Fatalf("в резонансе непрошеный аспект %v", h.Aspect)
+			}
+			if h.Orb > 0.5 {
+				t.Fatalf("орб резонанса %.2f больше 0.5", h.Orb)
+			}
+		}
+	}
+	for _, bg := range pf.Annual.Background {
+		if bg.Aspect != 0 && bg.Aspect != 90 {
+			t.Fatalf("в фоне непрошеный аспект %v", bg.Aspect)
+		}
+	}
+}
+
+func TestForecastPersonalHTTPRejectsBadOrbs(t *testing.T) {
+	for _, q := range []string{
+		"/api/v1/forecast/personal?date=1990-06-15&lat=55&lon=37&orbs=0:99",
+		"/api/v1/forecast/personal?date=1990-06-15&lat=55&lon=37&aspects=0,33",
+		"/api/v1/forecast/personal?date=1990-06-15&lat=55&lon=37&calendar_orbs=0:x",
+		"/api/v1/forecast/personal?date=1990-06-15&lat=55&lon=37&max_orb=20",
+	} {
+		req := httptest.NewRequest(http.MethodGet, q, nil)
+		w := httptest.NewRecorder()
+		handleForecastPersonal(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: код %d, ожидался 400 (%s)", q, w.Code, w.Body.String())
+		}
 	}
 }

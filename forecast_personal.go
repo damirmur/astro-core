@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	personalFactsVersion = "forecast/personal/v1;se=2.10.03;rules=2"
+	personalFactsVersion = "forecast/personal/v1;se=2.10.03;rules=3"
 	personalFactsSchema  = 1
 )
 
@@ -42,6 +42,9 @@ func forecastAspectWeight(angle float64) float64 {
 		return 0.7
 	case 60:
 		return 0.5
+	case 30, 45, 72, 135, 150:
+		// Минорные аспекты — если пользователь включил их в настройках.
+		return 0.3
 	}
 	return 0
 }
@@ -126,25 +129,33 @@ type PersonalUnitFacts struct {
 
 // PersonalForecastFacts — полный слой фактов личного прогноза.
 type PersonalForecastFacts struct {
-	Schema     int                          `json:"schema"`
-	Version    string                       `json:"version"`
-	Year       int                          `json:"year"`
-	ComputedAt string                       `json:"computed_at"`
-	ChartHash  string                       `json:"chart_hash"`
-	Hsys       string                       `json:"hsys"`
-	AscSign    int                          `json:"asc_sign"`
-	SunSign    int                          `json:"sun_sign"`
-	MoonSign   int                          `json:"moon_sign"`
-	Points     []PersonalPoint              `json:"points"`
-	Clusters   []PersonalCluster            `json:"clusters"`
-	Patterns   PersonalPatterns             `json:"patterns"`
-	Annual     PersonalUnitFacts            `json:"annual"`
-	Months     map[string]PersonalUnitFacts `json:"months"`
+	Schema       int                          `json:"schema"`
+	Version      string                       `json:"version"`
+	Year         int                          `json:"year"`
+	ComputedAt   string                       `json:"computed_at"`
+	ChartHash    string                       `json:"chart_hash"`
+	Hsys         string                       `json:"hsys"`
+	Orbs         map[string]float64           `json:"orbs,omitempty"`
+	Aspects      []float64                    `json:"aspects,omitempty"`
+	PatternOrbs  map[string]float64           `json:"pattern_orbs,omitempty"`
+	CalendarOrbs map[string]float64           `json:"calendar_orbs,omitempty"`
+	AscSign      int                          `json:"asc_sign"`
+	SunSign      int                          `json:"sun_sign"`
+	MoonSign     int                          `json:"moon_sign"`
+	Points       []PersonalPoint              `json:"points"`
+	Clusters     []PersonalCluster            `json:"clusters"`
+	Patterns     PersonalPatterns             `json:"patterns"`
+	Annual       PersonalUnitFacts            `json:"annual"`
+	Months       map[string]PersonalUnitFacts `json:"months"`
 }
 
-// ForecastPersonalHash — стабильный хэш параметров карты для PB-кэша.
-func forecastPersonalHash(natalTime time.Time, lat, lon float64, hsys string) string {
+// ForecastPersonalHash — стабильный хэш параметров карты и настроек орбисов
+// для PB-кэша: смена орбисов/аспектов даёт новый ключ.
+func forecastPersonalHash(natalTime time.Time, lat, lon float64, hsys string, settingsKey ...string) string {
 	s := fmt.Sprintf("%s|%.6f|%.6f|%s", natalTime.UTC().Format("2006-01-02T15:04Z"), lat, lon, strings.ToUpper(hsys))
+	if len(settingsKey) > 0 && strings.TrimSpace(settingsKey[0]) != "" {
+		s += "|" + settingsKey[0]
+	}
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:8])
 }
@@ -231,17 +242,6 @@ func forecastPointWeight(key string) float64 {
 		return 1.0
 	default:
 		return 2.0
-	}
-}
-
-// forecastPointMaxOrb — ужесточённые орбисы транзитов к наталу:
-// светила и углы 2°, остальные планеты 3°, узлы/Лилит 2°.
-func forecastPointMaxOrb(key string) float64 {
-	switch key {
-	case "sun", "moon", "asc", "dsc", "mc", "ic", "node", "lilith":
-		return 2.0
-	default:
-		return 3.0
 	}
 }
 
@@ -567,8 +567,9 @@ func forecastResonance(hits []ForecastResonanceHit, points []PersonalPoint, patt
 }
 
 // forecastPersonalResonanceHits — собирает попадания из точных аспектов
-// транзит→натал (уже с орбисами 3°), фильтрует по 2°/3° и считает веса.
-func forecastPersonalResonanceHits(events []astro.TransitAspectEvent, points []PersonalPoint, clusters []PersonalCluster) []ForecastResonanceHit {
+// транзит→натал. Порог орбиса берётся из настроек пользователя по углу
+// аспекта (или fallback), вес натальной точки влияет только на score.
+func forecastPersonalResonanceHits(events []astro.TransitAspectEvent, points []PersonalPoint, clusters []PersonalCluster, transitOrbs map[float64]float64) []ForecastResonanceHit {
 	pointByKey := map[string]PersonalPoint{}
 	for _, p := range points {
 		pointByKey[p.Key] = p
@@ -589,8 +590,8 @@ func forecastPersonalResonanceHits(events []astro.TransitAspectEvent, points []P
 		if !ok {
 			continue
 		}
-		maxOrb := forecastPointMaxOrb(key)
-		if ev.Orb > maxOrb {
+		maxOrb := forecastOrbForAngle(transitOrbs, ev.Angle, 1.0)
+		if maxOrb <= 0 || ev.Orb > maxOrb {
 			continue
 		}
 		pw := forecastResonancePlanetWeight[ev.TransitID]
@@ -730,7 +731,10 @@ func forecastPersonalMonthEvents(all []ForecastFact, from, to time.Time) []Forec
 }
 
 // forecastComputePersonalFacts — главная функция личного слоя фактов.
-func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, natalTime time.Time, lat, lon float64, hsys string, year int) (*PersonalForecastFacts, error) {
+// opts — орбисы/аспекты из настроек пользователя; без них действуют дефолты
+// astro.orbs.transit (1° мажорные).
+func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, natalTime time.Time, lat, lon float64, hsys string, year int, optsIn ...forecastPersonalOptions) (*PersonalForecastFacts, error) {
+	opts := forecastResolvePersonalOptions(optsIn)
 	if hsys == "" {
 		hsys = "P"
 	}
@@ -749,7 +753,7 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 			natalBodyPoints = append(natalBodyPoints, astro.PlanetPoint{ID: p.ID, Longitude: p.Longitude, Speed: p.Speed})
 		}
 	}
-	natalPatterns := astro.DetectPatternsWithOrbs(natalBodyPoints, nil)
+	natalPatterns := astro.DetectPatternsWithOrbs(natalBodyPoints, opts.PatternOrbs)
 
 	points := forecastBuildPoints(natal)
 	clusters := forecastBuildClusters(points, natalPatterns)
@@ -773,13 +777,16 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 	start := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
 	end := time.Date(year, 12, 31, 23, 0, 0, 0, time.UTC)
 	transitIDs := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
-	orbs := map[float64]float64{0: 3, 60: 3, 90: 3, 120: 3, 180: 3}
+	fallbackOrb := opts.MaxOrb
+	if fallbackOrb <= 0 {
+		fallbackOrb = 1.0
+	}
 	period, err := calc.ComputeNatalPeriodWithOrbs(ctx, natalTime, lat, lon, hsys, start, end, 24,
-		transitIDs, 3.0, forecastBackgroundAngles, orbs, []int{1, 4, 7, 10}, time.UTC)
+		transitIDs, fallbackOrb, opts.AspectAngles, opts.TransitOrbs, []int{1, 4, 7, 10}, time.UTC)
 	if err != nil {
 		return nil, fmt.Errorf("транзиты к наталу: %w", err)
 	}
-	hits := forecastPersonalResonanceHits(period.Aspects, points, clusters)
+	hits := forecastPersonalResonanceHits(period.Aspects, points, clusters, opts.TransitOrbs)
 	yearRes := forecastResonance(hits, points, natalPatterns, year)
 	allWins := yearRes.Windows
 	yearResDisplay := yearRes
@@ -790,12 +797,18 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 	}
 	yearResDisplay.Windows = forecastSortResonanceWindows(yearResDisplay.Windows)
 
-	// Факты календаря года с домами натала. Если публичные факты ещё не
-	// посчитаны (раннер не успел/выключен), считаем их здесь в памяти.
+	// Факты календаря года с домами натала. При дефолтных calendar-орбисах
+	// берём общие facts.json; при пользовательских (нестандартных) орбисах
+	// считаем факты года в памяти с этими орбисами, не записывая в общий файл.
 	var general *ForecastFacts
-	if gf, err := forecastLoadFacts(year); err == nil {
-		general = gf
-	} else if gf, _, e := forecastComputeFacts(ctx, calc, year); e == nil {
+	customCalendar := len(opts.CalendarOrbs) > 0 && !orbsAreCalendarDefault(opts.CalendarOrbs)
+	if !customCalendar {
+		if gf, err := forecastLoadFacts(year); err == nil {
+			general = gf
+		} else if gf, _, e := forecastComputeFacts(ctx, calc, year); e == nil {
+			general = gf
+		}
+	} else if gf, _, e := forecastComputeFactsWithOrbs(ctx, calc, year, opts.CalendarOrbs); e == nil {
 		general = gf
 	}
 	var calEvents []ForecastFact
@@ -807,9 +820,9 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 	sort.SliceStable(allEvents, func(i, j int) bool { return allEvents[i].Date < allEvents[j].Date })
 
 	// Фоновый слой: медленные транзиты к наталу и положения медленных планет.
-	bgDates, bgOrbs := forecastPersonalBackgroundSeries(period.Transits, points)
-	bgPeaks := forecastPersonalBackgroundPeaks(period.Aspects, points)
-	bgPeaks = forecastPersonalBackgroundPeaksFromSeries(bgDates, bgOrbs, points, bgPeaks)
+	bgDates, bgOrbs := forecastPersonalBackgroundSeries(period.Transits, points, opts.AspectAngles)
+	bgPeaks := forecastPersonalBackgroundPeaks(period.Aspects, points, opts.TransitOrbs, opts.AspectAngles)
+	bgPeaks = forecastPersonalBackgroundPeaksFromSeries(bgDates, bgOrbs, points, opts.TransitOrbs, opts.AspectAngles, bgPeaks)
 	yearStart := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
 	yearEnd := time.Date(year+1, 1, 1, 0, 0, 0, 0, time.UTC)
 
@@ -858,7 +871,7 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 			Events:          mevents,
 			Resonance:       mr,
 			TransitPatterns: tres,
-			Background:      forecastPersonalBackgroundForUnit(bgDates, bgOrbs, bgPeaks, points, ms, me, forecastBackgroundMonthLimit),
+			Background:      forecastPersonalBackgroundForUnit(bgDates, bgOrbs, bgPeaks, points, opts.TransitOrbs, opts.AspectAngles, ms, me, forecastBackgroundMonthLimit),
 			SlowPlanets:     forecastSlowTransitPositions(period.Transits, ms, me),
 		}
 	}
@@ -869,7 +882,7 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 		Events:          allEvents,
 		Resonance:       yearResDisplay,
 		TransitPatterns: transitConfigsForYear(general),
-		Background:      forecastPersonalBackgroundForUnit(bgDates, bgOrbs, bgPeaks, points, yearStart, yearEnd, forecastBackgroundYearLimit),
+		Background:      forecastPersonalBackgroundForUnit(bgDates, bgOrbs, bgPeaks, points, opts.TransitOrbs, opts.AspectAngles, yearStart, yearEnd, forecastBackgroundYearLimit),
 		SlowPlanets:     forecastSlowTransitPositions(period.Transits, yearStart, yearEnd),
 	}
 
@@ -890,17 +903,21 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 	}
 
 	return &PersonalForecastFacts{
-		Schema:     personalFactsSchema,
-		Version:    personalFactsVersion,
-		Year:       year,
-		ComputedAt: time.Now().UTC().Format(time.RFC3339),
-		ChartHash:  forecastPersonalHash(natalTime, lat, lon, hsys),
-		Hsys:       hsys,
-		AscSign:    ascSign,
-		SunSign:    sunSign,
-		MoonSign:   moonSign,
-		Points:     points,
-		Clusters:   clusters,
+		Schema:       personalFactsSchema,
+		Version:      personalFactsVersion,
+		Year:         year,
+		ComputedAt:   time.Now().UTC().Format(time.RFC3339),
+		ChartHash:    forecastPersonalHash(natalTime, lat, lon, hsys, forecastPersonalOrbsKey(opts)),
+		Hsys:         hsys,
+		Orbs:         forecastOrbsMapJSON(opts.TransitOrbs),
+		Aspects:      append([]float64(nil), opts.AspectAngles...),
+		PatternOrbs:  forecastOrbsMapJSON(opts.PatternOrbs),
+		CalendarOrbs: forecastOrbsMapJSON(opts.CalendarOrbs),
+		AscSign:      ascSign,
+		SunSign:      sunSign,
+		MoonSign:     moonSign,
+		Points:       points,
+		Clusters:     clusters,
 		Patterns: PersonalPatterns{
 			Natal:  natalPatterns,
 			Hybrid: hybridConfigs(yearRes, points),
