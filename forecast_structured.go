@@ -147,6 +147,9 @@ func forecastStructuredMainAppendix(monthly, personal bool, style string, n int)
 	b.WriteString("\n\n=== СТРУКТУРИРОВАННЫЙ ОТВЕТ (часть 1 из " + strconv.Itoa(totalParts) + ") ===\n")
 	b.WriteString("В поле events каждое событие пронумеровано полем n (1.." + strconv.Itoa(n) + "). ")
 	b.WriteString("В highlights.fact укажи НОМЕР события строкой (например \"3\"), а не длинный id; дата должна совпадать с датой этого события.\n")
+	if personal {
+		b.WriteString("Поля background и slow_transits — длительный фон периода, а не события: в highlights его не включай (там только события из events по номеру n), используй фон для summary и сфер.\n")
+	}
 	if totalParts > 1 {
 		b.WriteString("В этом ответе верни ТОЛЬКО JSON-объект с полями summary и highlights (остальные поля вернёт отдельный вызов): ")
 	} else {

@@ -55,6 +55,43 @@ func TestForecastPersonalSmoke(t *testing.T) {
 	if pf.Annual.Resonance.Score <= 0 {
 		t.Fatal("нет резонансных окон")
 	}
+	if len(pf.Annual.Background) == 0 {
+		t.Fatal("нет фонового слоя медленных транзитов за год")
+	}
+	if len(pf.Annual.SlowPlanets) != len(forecastBackgroundPlanetIDs) {
+		t.Fatalf("годовых положений медленных планет %d, ожидалось %d", len(pf.Annual.SlowPlanets), len(forecastBackgroundPlanetIDs))
+	}
+	allowedBgPlanets := map[string]bool{"5": true, "6": true, "7": true, "8": true, "9": true}
+	bgMonthTotal := 0
+	for m := 1; m <= 12; m++ {
+		key := strconv.Itoa(m)
+		mu := pf.Months[key]
+		if len(mu.SlowPlanets) != len(forecastBackgroundPlanetIDs) {
+			t.Fatalf("месяц %d: положений медленных планет %d, ожидалось %d", m, len(mu.SlowPlanets), len(forecastBackgroundPlanetIDs))
+		}
+		bgMonthTotal += len(mu.Background)
+		if len(mu.Background) > forecastBackgroundMonthLimit {
+			t.Fatalf("месяц %d: фоновых транзитов %d больше лимита %d", m, len(mu.Background), forecastBackgroundMonthLimit)
+		}
+		for _, b := range mu.Background {
+			if !allowedBgPlanets[b.Planet] {
+				t.Fatalf("месяц %d: в фоне быстрая планета %q", m, b.Planet)
+			}
+			if b.Orb > 3.0 {
+				t.Fatalf("месяц %d: орб фона %.2f больше 3°", m, b.Orb)
+			}
+			if b.Phase != "applying" && b.Phase != "exact" && b.Phase != "separating" {
+				t.Fatalf("месяц %d: неизвестная фаза фона %q", m, b.Phase)
+			}
+		}
+	}
+	if bgMonthTotal == 0 {
+		t.Fatal("ни в одном месяце нет фоновых транзитов")
+	}
+	prompt := forecastPersonalMonthPrompt(pf, 1)
+	if !strings.Contains(prompt, `"background"`) || !strings.Contains(prompt, `"slow_transits"`) {
+		t.Fatalf("в промпте месяца нет фонового слоя: %.300s", prompt)
+	}
 	scores := []float64{}
 	for m := 1; m <= 12; m++ {
 		mu := pf.Months[strconv.Itoa(m)]

@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	personalFactsVersion = "forecast/personal/v1;se=2.10.03;rules=1"
+	personalFactsVersion = "forecast/personal/v1;se=2.10.03;rules=2"
 	personalFactsSchema  = 1
 )
 
@@ -115,11 +115,13 @@ type PersonalPatterns struct {
 
 // PersonalUnitFacts — факты года/месяца для личной карты.
 type PersonalUnitFacts struct {
-	Label           string                     `json:"label,omitempty"`
-	Events          []ForecastFact             `json:"events,omitempty"`
-	Resonance       ForecastResonance          `json:"resonance"`
-	Semantic        *ForecastSemanticResonance `json:"semantic,omitempty"`
-	TransitPatterns []astro.Configuration      `json:"transit_patterns,omitempty"`
+	Label           string                      `json:"label,omitempty"`
+	Events          []ForecastFact              `json:"events,omitempty"`
+	Resonance       ForecastResonance           `json:"resonance"`
+	Semantic        *ForecastSemanticResonance  `json:"semantic,omitempty"`
+	TransitPatterns []astro.Configuration       `json:"transit_patterns,omitempty"`
+	Background      []PersonalTransitBackground `json:"background,omitempty"`
+	SlowPlanets     []PersonalSlowTransit       `json:"slow_transits,omitempty"`
 }
 
 // PersonalForecastFacts — полный слой фактов личного прогноза.
@@ -773,7 +775,7 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 	transitIDs := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
 	orbs := map[float64]float64{0: 3, 60: 3, 90: 3, 120: 3, 180: 3}
 	period, err := calc.ComputeNatalPeriodWithOrbs(ctx, natalTime, lat, lon, hsys, start, end, 24,
-		transitIDs, 3.0, []float64{0, 60, 90, 120, 180}, orbs, []int{1, 4, 7, 10}, time.UTC)
+		transitIDs, 3.0, forecastBackgroundAngles, orbs, []int{1, 4, 7, 10}, time.UTC)
 	if err != nil {
 		return nil, fmt.Errorf("транзиты к наталу: %w", err)
 	}
@@ -800,6 +802,13 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 	houseIngresses := forecastTransitHouseIngresses(period.Transits, year)
 	allEvents := append(calEvents, houseIngresses...)
 	sort.SliceStable(allEvents, func(i, j int) bool { return allEvents[i].Date < allEvents[j].Date })
+
+	// Фоновый слой: медленные транзиты к наталу и положения медленных планет.
+	bgDates, bgOrbs := forecastPersonalBackgroundSeries(period.Transits, points)
+	bgPeaks := forecastPersonalBackgroundPeaks(period.Aspects, points)
+	bgPeaks = forecastPersonalBackgroundPeaksFromSeries(bgDates, bgOrbs, points, bgPeaks)
+	yearStart := time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)
+	yearEnd := time.Date(year+1, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	// Месяцы: события, резонансные окна, транзитные конфигурации (из общих facts).
 	months := map[string]PersonalUnitFacts{}
@@ -846,6 +855,8 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 			Events:          mevents,
 			Resonance:       mr,
 			TransitPatterns: tres,
+			Background:      forecastPersonalBackgroundForUnit(bgDates, bgOrbs, bgPeaks, points, ms, me, forecastBackgroundMonthLimit),
+			SlowPlanets:     forecastSlowTransitPositions(period.Transits, ms, me),
 		}
 	}
 
@@ -855,6 +866,8 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 		Events:          allEvents,
 		Resonance:       yearResDisplay,
 		TransitPatterns: transitConfigsForYear(general),
+		Background:      forecastPersonalBackgroundForUnit(bgDates, bgOrbs, bgPeaks, points, yearStart, yearEnd, forecastBackgroundYearLimit),
+		SlowPlanets:     forecastSlowTransitPositions(period.Transits, yearStart, yearEnd),
 	}
 
 	sunSign, moonSign := -1, -1

@@ -131,5 +131,11 @@ func TestForecastPersonalPromptTerminology(t *testing.T) {
 		if !strings.Contains(p, "без перечисления дат") {
 			t.Fatalf("в промпте нет запрета дат/конфигураций в summary: %.300s", p)
 		}
+		if !strings.Contains(p, `"background"`) || !strings.Contains(p, `"slow_transits"`) {
+			t.Fatalf("в промпте нет фонового слоя background/slow_transits: %.300s", p)
+		}
+		if !strings.Contains(p, "в highlights не включай") {
+			t.Fatalf("в промпте не запрещено включать фон в highlights: %.300s", p)
+		}
 	}
 }
