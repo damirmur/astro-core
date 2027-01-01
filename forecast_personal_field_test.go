@@ -6,6 +6,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,7 +15,7 @@ import (
 )
 
 func TestForecastFieldResonanceMath(t *testing.T) {
-	unit := &PersonalFieldUnit{Emphasis: []ForecastEmphasis{{House: 10, Score: 10}, {House: 6, Score: 5}}}
+	unit := &PersonalFieldUnit{Emphasis: []PersonalFieldHouse{{House: 10, Score: 10}, {House: 6, Score: 5}}}
 	same := [12]float64{}
 	same[9] = 10
 	same[5] = 5
@@ -152,8 +154,8 @@ func TestForecastPersonalPromptHasField(t *testing.T) {
 		Year: 2027, SunSign: 2, AscSign: 5,
 		Field: &PersonalSignField{
 			Sign: 2, Name: "Близнецы",
-			Year:   PersonalFieldUnit{Emphasis: []ForecastEmphasis{{House: 10, Score: 7}}},
-			Months: map[string]PersonalFieldUnit{"1": {Emphasis: []ForecastEmphasis{{House: 6, Score: 3}}}},
+			Year:   PersonalFieldUnit{Emphasis: []PersonalFieldHouse{{House: 10, Score: 7}}},
+			Months: map[string]PersonalFieldUnit{"1": {Emphasis: []PersonalFieldHouse{{House: 6, Score: 3}}}},
 		},
 		Annual: PersonalUnitFacts{FieldResonance: &PersonalFieldResonance{Score: 70, Band: "support"}},
 		Months: map[string]PersonalUnitFacts{"1": {FieldResonance: &PersonalFieldResonance{Score: 50, Band: "neutral"}}},
@@ -212,5 +214,111 @@ func TestForecastSignFieldHTTPBySunSign(t *testing.T) {
 	}
 	if !resp.OK || resp.Data.Field == nil || resp.Data.Field.Sign != 2 || len(resp.Data.Field.Months) != 12 {
 		t.Fatalf("поле: %+v", resp.Data.Field)
+	}
+}
+
+func TestForecastLoadSignRejectsStaleVersion(t *testing.T) {
+	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	dir := filepath.Dir(forecastSignPath(2027, 2))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"sign":2,"name":"Близнецы"}`
+	if err := os.WriteFile(forecastSignPath(2027, 2), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forecastLoadSign(2027, 2); err == nil {
+		t.Fatal("старый sign-файл без версии должен отклоняться")
+	}
+	cur := `{"version":"` + forecastFactsVersion + `","sign":2,"name":"Близнецы"}`
+	if err := os.WriteFile(forecastSignPath(2027, 2), []byte(cur), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sf, err := forecastLoadSign(2027, 2)
+	if err != nil || sf.Version != forecastFactsVersion {
+		t.Fatalf("актуальный sign-файл: %+v, %v", sf, err)
+	}
+}
+
+func TestForecastSignFieldHTTPUsesUTCOffsetWithCoords(t *testing.T) {
+	if GetEphePath() == "" {
+		t.Skip("нет каталога эфемерид")
+	}
+	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	if err := forecastEnsureFacts(context.Background(), calc, 2027, true); err != nil {
+		t.Fatal(err)
+	}
+	get := func(off string) int {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/forecast/sign-field?year=2027&date=2027-03-20&time=12:00&lat=0&lon=0&utc_offset="+off, nil)
+		w := httptest.NewRecorder()
+		handleForecastSignField(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("offset %s: код %d: %s", off, w.Code, w.Body.String())
+		}
+		var resp struct {
+			Data struct {
+				Field *PersonalSignField `json:"field"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Data.Field == nil {
+			t.Fatalf("offset %s: поле: %v %s", off, err, w.Body.String())
+		}
+		return resp.Data.Field.Sign
+	}
+	plus := get("12")
+	minus := get("-12")
+	if plus == minus {
+		t.Fatalf("utc_offset проигнорирован: знак Солнца одинаковый (%d)", plus)
+	}
+}
+
+func TestForecastSignFieldCustomCalendarOrbsInMemory(t *testing.T) {
+	if GetEphePath() == "" {
+		t.Skip("нет каталога эфемерид")
+	}
+	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	orbs, err := parseOrbMap("0:7,60:4,90:5,120:6,180:4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	field, err := forecastSignFieldFor(context.Background(), calc, 2027, 2, orbs)
+	if err != nil || field == nil || field.Sign != 2 || len(field.Months) != 12 {
+		t.Fatalf("поле с пользовательскими орбисами: %+v, %v", field, err)
+	}
+	if _, err := os.Stat(forecastFactsPath(2027)); !os.IsNotExist(err) {
+		t.Fatalf("общий facts.json не должен писаться при нестандартных орбисах (err=%v)", err)
+	}
+}
+
+func TestForecastSignFieldHTTPMonthFilters(t *testing.T) {
+	if GetEphePath() == "" {
+		t.Skip("нет каталога эфемерид")
+	}
+	t.Setenv("FORECAST_STORE_DIR", t.TempDir())
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	if err := forecastEnsureFacts(context.Background(), calc, 2027, true); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/forecast/sign-field?year=2027&sun_sign=2&month=3", nil)
+	w := httptest.NewRecorder()
+	handleForecastSignField(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("код %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Data struct {
+			Field *PersonalSignField `json:"field"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Data.Field == nil {
+		t.Fatalf("ответ: %v %s", err, w.Body.String())
+	}
+	if len(resp.Data.Field.Months) != 1 || resp.Data.Field.Months["3"].Emphasis == nil {
+		t.Fatalf("month=3 должен оставить только март: %+v", resp.Data.Field.Months)
 	}
 }

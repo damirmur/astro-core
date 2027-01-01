@@ -131,17 +131,26 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "lat/lon вне диапазона")
 			return
 		}
-		utcTime, err = time.Parse("2006-01-02 15:04", date+" "+timeVal)
+		loc := time.UTC
+		if utcOffset != nil {
+			loc = fixedZone(*utcOffset)
+		}
+		utcTime, err = time.ParseInLocation("2006-01-02 15:04", date+" "+timeVal, loc)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "Invalid date/time format. Expected YYYY-MM-DD HH:MM")
 			return
 		}
+		utcTime = utcTime.UTC()
 		gd = &interactive.GeoData{
 			City:      requestPlace(q, "Coordinates Mode"),
 			Latitude:  latF,
 			Longitude: lonF,
 			Timezone:  "UTC",
 			UTCOffset: 0,
+		}
+		if utcOffset != nil {
+			gd.Timezone = utcOffsetLabel(*utcOffset)
+			gd.UTCOffset = *utcOffset
 		}
 	} else {
 		city := strings.TrimSpace(q.Get("city"))

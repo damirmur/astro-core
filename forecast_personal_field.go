@@ -26,9 +26,15 @@ type PersonalFieldEvent struct {
 	Houses []int  `json:"houses,omitempty"`
 }
 
+// PersonalFieldHouse — компактный вклад солнечного дома (без Reasons).
+type PersonalFieldHouse struct {
+	House int     `json:"house"`
+	Score float64 `json:"score"`
+}
+
 // PersonalFieldUnit — поле знака на год или месяц.
 type PersonalFieldUnit struct {
-	Emphasis []ForecastEmphasis   `json:"emphasis,omitempty"`
+	Emphasis []PersonalFieldHouse `json:"emphasis,omitempty"`
 	Rulers   []ForecastRuler      `json:"rulers,omitempty"`
 	Events   []PersonalFieldEvent `json:"events,omitempty"`
 }
@@ -74,10 +80,14 @@ func forecastBuildSignField(sf *ForecastSignFacts, sign int) *PersonalSignField 
 	if sign < 0 || sign > 11 {
 		sign = sf.Sign
 	}
+	srcVersion := sf.Version
+	if srcVersion == "" {
+		srcVersion = forecastFactsVersion
+	}
 	field := &PersonalSignField{
 		Sign:          sign,
 		Name:          sf.Name,
-		SourceVersion: forecastFactsVersion,
+		SourceVersion: srcVersion,
 		Year:          forecastFieldUnitFromSign(sf.Year, forecastFieldYearEventLimit),
 		Months:        map[string]PersonalFieldUnit{},
 	}
@@ -93,8 +103,15 @@ func forecastBuildSignField(sf *ForecastSignFacts, sign int) *PersonalSignField 
 }
 
 func forecastFieldUnitFromSign(u ForecastUnitFacts, eventLimit int) PersonalFieldUnit {
+	houses := make([]PersonalFieldHouse, 0, len(u.Emphasis))
+	for _, e := range u.Emphasis {
+		if e.House < 1 || e.House > 12 || e.Score <= 0 {
+			continue
+		}
+		houses = append(houses, PersonalFieldHouse{House: e.House, Score: e.Score})
+	}
 	out := PersonalFieldUnit{
-		Emphasis: append([]ForecastEmphasis(nil), u.Emphasis...),
+		Emphasis: houses,
 		Rulers:   append([]ForecastRuler(nil), u.Rulers...),
 		Events:   forecastFieldEvents(u.Events, eventLimit),
 	}
@@ -137,7 +154,7 @@ func forecastFieldUnitForMonth(field *PersonalSignField, month int) *PersonalFie
 	return &u
 }
 
-func forecastHouseVectorFromEmphasis(e []ForecastEmphasis) [12]float64 {
+func forecastHouseVectorFromEmphasis(e []PersonalFieldHouse) [12]float64 {
 	var v [12]float64
 	for _, item := range e {
 		if item.House >= 1 && item.House <= 12 && item.Score > 0 {

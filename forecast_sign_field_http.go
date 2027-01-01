@@ -5,7 +5,8 @@ package main
 //
 // GET /api/v1/forecast/sign-field?year=&sun_sign=&month=&calendar_orbs=
 // или с параметрами натала (date/time/lat/lon/city/utc_offset/hsys) — тогда
-// знак Солнца определяется по карте. Возвращает {ok, data:{field}}.
+// знак Солнца определяется по карте. Возвращает {ok, data:{field}}; при
+// month>0 в field.months остаётся только выбранный месяц.
 
 import (
 	"context"
@@ -31,12 +32,14 @@ func handleForecastSignField(w http.ResponseWriter, r *http.Request) {
 		}
 		year = y
 	}
+	month := 0
 	if ms := strings.TrimSpace(q.Get("month")); ms != "" {
 		m, err := strconv.Atoi(ms)
 		if err != nil || m < 1 || m > 12 {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Неверный параметр 'month': %q", ms))
 			return
 		}
+		month = m
 	}
 	personalOpts, optsErr := forecastPersonalOptionsFromQuery(q)
 	if optsErr != nil {
@@ -44,7 +47,15 @@ func handleForecastSignField(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Разбор и валидация параметров до взятия тяжёлого слота.
 	sunSign := -1
+	var gd *interactive.GeoData
+	var utcTime time.Time
+	var err error
+	hsys := strings.TrimSpace(q.Get("hsys"))
+	if hsys == "" {
+		hsys = "P"
+	}
 	if ss := strings.TrimSpace(q.Get("sun_sign")); ss != "" {
 		v, err := strconv.Atoi(ss)
 		if err != nil || v < 0 || v > 11 {
@@ -55,10 +66,6 @@ func handleForecastSignField(w http.ResponseWriter, r *http.Request) {
 	} else {
 		date := strings.TrimSpace(q.Get("date"))
 		timeVal := strings.TrimSpace(q.Get("time"))
-		hsys := strings.TrimSpace(q.Get("hsys"))
-		if hsys == "" {
-			hsys = "P"
-		}
 		if date == "" {
 			writeJSONError(w, http.StatusBadRequest, "Нужен 'sun_sign' или параметр 'date' (YYYY-MM-DD)")
 			return
@@ -83,9 +90,6 @@ func handleForecastSignField(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, offErr.Error())
 			return
 		}
-		var gd *interactive.GeoData
-		var utcTime time.Time
-		var err error
 		latVal := strings.TrimSpace(q.Get("lat"))
 		lonVal := strings.TrimSpace(q.Get("lon"))
 		if latVal != "" && lonVal != "" {
@@ -95,12 +99,20 @@ func handleForecastSignField(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusBadRequest, "Invalid lat/lon")
 				return
 			}
-			utcTime, err = time.Parse("2006-01-02 15:04", date+" "+timeVal)
+			loc := time.UTC
+			if utcOffset != nil {
+				loc = fixedZone(*utcOffset)
+			}
+			utcTime, err = time.ParseInLocation("2006-01-02 15:04", date+" "+timeVal, loc)
 			if err != nil {
 				writeJSONError(w, http.StatusBadRequest, "Invalid date/time format. Expected YYYY-MM-DD HH:MM")
 				return
 			}
-			gd = &interactive.GeoData{Latitude: latF, Longitude: lonF, Timezone: "UTC"}
+			gd = &interactive.GeoData{Latitude: latF, Longitude: lonF, Timezone: utcOffsetLabel(0)}
+			if utcOffset != nil {
+				gd.Timezone = utcOffsetLabel(*utcOffset)
+				gd.UTCOffset = *utcOffset
+			}
 		} else {
 			city := strings.TrimSpace(q.Get("city"))
 			if city == "" {
@@ -117,14 +129,17 @@ func handleForecastSignField(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		calc := astro.NewCalculator(GetEphePath())
-		defer calc.Close()
-		release, ok := heavy.acquire(w)
-		if !ok {
-			return
-		}
+	}
+
+	calc := astro.NewCalculator(GetEphePath())
+	defer calc.Close()
+	release, ok := heavy.acquire(w)
+	if !ok {
+		return
+	}
+	defer release()
+	if sunSign < 0 {
 		natal, nerr := calc.ComputeNatal(r.Context(), utcTime.UTC(), gd.Latitude, gd.Longitude, hsys)
-		release()
 		if nerr != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Natal calculation error: %v", nerr))
 			return
@@ -140,18 +155,19 @@ func handleForecastSignField(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
-	calc := astro.NewCalculator(GetEphePath())
-	defer calc.Close()
-	release, ok := heavy.acquire(w)
-	if !ok {
-		return
-	}
 	field, err := forecastSignFieldFor(r.Context(), calc, year, sunSign, personalOpts.CalendarOrbs)
-	release()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Sign field calculation error: %v", err))
 		return
+	}
+	if field != nil && month > 0 && len(field.Months) > 0 {
+		key := strconv.Itoa(month)
+		u, ok := field.Months[key]
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Нет поля за месяц %d", month))
+			return
+		}
+		field.Months = map[string]PersonalFieldUnit{key: u}
 	}
 	resp := map[string]any{"ok": true, "data": map[string]any{"field": field}}
 	jsonBytes, _ := json.Marshal(resp)

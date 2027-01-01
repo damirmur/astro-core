@@ -129,6 +129,7 @@ type ForecastSkyFacts struct {
 
 // ForecastSignFacts — факты одного знака (год + 12 месяцев).
 type ForecastSignFacts struct {
+	Version     string                       `json:"version,omitempty"`
 	Sign        int                          `json:"sign"`
 	Name        string                       `json:"name"`
 	Ruler       string                       `json:"ruler"`
@@ -741,6 +742,7 @@ func forecastComputeFactsWithOrbs(ctx context.Context, calc *astro.Calculator, y
 			Rulers:   yr,
 		}
 		sf := ForecastSignFacts{
+			Version:     forecastFactsVersion,
 			Sign:        s,
 			Name:        forecastSignNames[s],
 			Ruler:       r.Trad,
@@ -917,6 +919,9 @@ func forecastLoadSign(year, sign int) (*ForecastSignFacts, error) {
 	var f ForecastSignFacts
 	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, err
+	}
+	if f.Version != forecastFactsVersion {
+		return nil, fmt.Errorf("signs %d/%d: версия %q, нужна %q", year, sign, f.Version, forecastFactsVersion)
 	}
 	return &f, nil
 }

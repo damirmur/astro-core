@@ -829,6 +829,8 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 		if signFacts == nil && sunSign >= 0 && sunSign < 12 {
 			if sf, err := forecastLoadSign(year, sunSign); err == nil {
 				signFacts = sf
+			} else if _, signs, e := forecastComputeFacts(ctx, calc, year); e == nil {
+				signFacts = forecastPickSignFacts(signs, sunSign)
 			}
 		}
 	} else if gf, signs, e := forecastComputeFactsWithOrbs(ctx, calc, year, opts.CalendarOrbs); e == nil {
