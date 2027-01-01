@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	personalFactsVersion = "forecast/personal/v1;se=2.10.03;rules=3"
+	personalFactsVersion = "forecast/personal/v1;se=2.10.03;rules=4"
 	personalFactsSchema  = 1
 )
 
@@ -121,6 +121,7 @@ type PersonalUnitFacts struct {
 	Label           string                      `json:"label,omitempty"`
 	Events          []ForecastFact              `json:"events,omitempty"`
 	Resonance       ForecastResonance           `json:"resonance"`
+	FieldResonance  *PersonalFieldResonance     `json:"field_resonance,omitempty"`
 	Semantic        *ForecastSemanticResonance  `json:"semantic,omitempty"`
 	TransitPatterns []astro.Configuration       `json:"transit_patterns,omitempty"`
 	Background      []PersonalTransitBackground `json:"background,omitempty"`
@@ -145,6 +146,7 @@ type PersonalForecastFacts struct {
 	Points       []PersonalPoint              `json:"points"`
 	Clusters     []PersonalCluster            `json:"clusters"`
 	Patterns     PersonalPatterns             `json:"patterns"`
+	Field        *PersonalSignField           `json:"field,omitempty"`
 	Annual       PersonalUnitFacts            `json:"annual"`
 	Months       map[string]PersonalUnitFacts `json:"months"`
 }
@@ -757,6 +759,15 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 
 	points := forecastBuildPoints(natal)
 	clusters := forecastBuildClusters(points, natalPatterns)
+	sunSign, moonSign := -1, -1
+	for _, p := range points {
+		if p.Key == "sun" {
+			sunSign = p.Sign
+		}
+		if p.Key == "moon" {
+			moonSign = p.Sign
+		}
+	}
 
 	// Натальные дома для точек (для отображения).
 	for i := range points {
@@ -800,17 +811,31 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 	// Факты календаря года с домами натала. При дефолтных calendar-орбисах
 	// берём общие facts.json; при пользовательских (нестандартных) орбисах
 	// считаем факты года в памяти с этими орбисами, не записывая в общий файл.
+	// Поле знака натального Солнца (река) — из signs/<s>.json или из тех же
+	// фактов в памяти; без него личный прогноз работает как раньше.
 	var general *ForecastFacts
+	var signFacts *ForecastSignFacts
 	customCalendar := len(opts.CalendarOrbs) > 0 && !orbsAreCalendarDefault(opts.CalendarOrbs)
 	if !customCalendar {
 		if gf, err := forecastLoadFacts(year); err == nil {
 			general = gf
-		} else if gf, _, e := forecastComputeFacts(ctx, calc, year); e == nil {
+			if sf, err := forecastLoadSign(year, sunSign); err == nil {
+				signFacts = sf
+			}
+		} else if gf, signs, e := forecastComputeFacts(ctx, calc, year); e == nil {
 			general = gf
+			signFacts = forecastPickSignFacts(signs, sunSign)
 		}
-	} else if gf, _, e := forecastComputeFactsWithOrbs(ctx, calc, year, opts.CalendarOrbs); e == nil {
+		if signFacts == nil && sunSign >= 0 && sunSign < 12 {
+			if sf, err := forecastLoadSign(year, sunSign); err == nil {
+				signFacts = sf
+			}
+		}
+	} else if gf, signs, e := forecastComputeFactsWithOrbs(ctx, calc, year, opts.CalendarOrbs); e == nil {
 		general = gf
+		signFacts = forecastPickSignFacts(signs, sunSign)
 	}
+	field := forecastBuildSignField(signFacts, sunSign)
 	var calEvents []ForecastFact
 	if general != nil {
 		calEvents = forecastPersonalCalendarEvents(general, cusps)
@@ -845,6 +870,7 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 		if general != nil {
 			tres = transitConfigsForMonth(general, m)
 		}
+		mwAll := append([]ForecastResonanceWindow(nil), mw...)
 		mr := ForecastResonance{}
 		if len(mw) > 0 {
 			sort.SliceStable(mw, func(i, j int) bool {
@@ -866,10 +892,12 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 		} else {
 			mr.Band = "weak"
 		}
+		monthFieldRes := forecastFieldResonance(forecastFieldUnitForMonth(field, m), forecastPersonalHitsHouseVector(mwAll, points))
 		months[strconv.Itoa(m)] = PersonalUnitFacts{
 			Label:           fmt.Sprintf("%s %d", forecastMonthNames[m-1], year),
 			Events:          mevents,
 			Resonance:       mr,
+			FieldResonance:  monthFieldRes,
 			TransitPatterns: tres,
 			Background:      forecastPersonalBackgroundForUnit(bgDates, bgOrbs, bgPeaks, points, opts.TransitOrbs, opts.AspectAngles, ms, me, forecastBackgroundMonthLimit),
 			SlowPlanets:     forecastSlowTransitPositions(period.Transits, ms, me),
@@ -877,24 +905,17 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 	}
 
 	// Годовые события: все календарные + house ingress (для промпта/UI).
+	yearFieldRes := forecastFieldResonance(forecastFieldUnitForMonth(field, 0), forecastPersonalHitsHouseVector(yearRes.Windows, points))
 	yearUnit := PersonalUnitFacts{
 		Label:           fmt.Sprintf("%d год", year),
 		Events:          allEvents,
 		Resonance:       yearResDisplay,
+		FieldResonance:  yearFieldRes,
 		TransitPatterns: transitConfigsForYear(general),
 		Background:      forecastPersonalBackgroundForUnit(bgDates, bgOrbs, bgPeaks, points, opts.TransitOrbs, opts.AspectAngles, yearStart, yearEnd, forecastBackgroundYearLimit),
 		SlowPlanets:     forecastSlowTransitPositions(period.Transits, yearStart, yearEnd),
 	}
 
-	sunSign, moonSign := -1, -1
-	for _, p := range points {
-		if p.Key == "sun" {
-			sunSign = p.Sign
-		}
-		if p.Key == "moon" {
-			moonSign = p.Sign
-		}
-	}
 	ascSign := -1
 	for _, p := range points {
 		if p.Key == "asc" {
@@ -922,6 +943,7 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 			Natal:  natalPatterns,
 			Hybrid: hybridConfigs(yearRes, points),
 		},
+		Field:  field,
 		Annual: yearUnit,
 		Months: months,
 	}, nil

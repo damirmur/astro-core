@@ -327,21 +327,38 @@ func forecastPersonalNatalPrompt(f *PersonalForecastFacts) map[string]any {
 	}
 }
 
-// forecastPersonalAnchorSign — знак-якорь для смыслового сравнения: Asc, иначе Солнце.
+// forecastPersonalAnchorSign — знак-якорь: Солнце императивно, поэтому поле и
+// публичный прогноз знака всегда берутся по знаку натального Солнца.
 func forecastPersonalAnchorSign(f *PersonalForecastFacts) int {
-	if f.AscSign >= 0 && f.AscSign < 12 {
-		return f.AscSign
-	}
 	if f.SunSign >= 0 && f.SunSign < 12 {
 		return f.SunSign
 	}
-	return 0
+	return -1
 }
 
-// forecastSignForecastPrompt — публичный прогноз знака-якоря (RU) для
-// второстепенного смыслового сравнения; nil, если тексты знака ещё не готовы.
+// forecastPersonalFieldPrompt — поле знака Солнца (река) для юнита промпта.
+func forecastPersonalFieldPrompt(f *PersonalForecastFacts, month int) map[string]any {
+	if f == nil || f.Field == nil {
+		return nil
+	}
+	unit := forecastFieldUnitForMonth(f.Field, month)
+	if unit == nil {
+		return nil
+	}
+	return map[string]any{
+		"sign":       f.Field.Name,
+		"sign_index": f.Field.Sign,
+		"unit":       unit,
+	}
+}
+
+// forecastSignForecastPrompt — публичный прогноз знака натального Солнца (RU)
+// как текст поля; nil, если тексты знака ещё не готовы.
 func forecastSignForecastPrompt(f *PersonalForecastFacts, month int) map[string]any {
 	sign := forecastPersonalAnchorSign(f)
+	if sign < 0 {
+		return nil
+	}
 	t := forecastLoadTexts(f.Year, "ru")
 	block, ok := t.Signs[strconv.Itoa(sign)]
 	if !ok {
@@ -388,16 +405,18 @@ func forecastPersonalYearPromptEx(f *PersonalForecastFacts, opts ForecastPromptO
 func forecastPersonalYearPromptBaseEx(f *PersonalForecastFacts, opts ForecastPromptOptions, shortIDs bool) string {
 	tmpl := forecastReadPrompt("prompts/forecast_personal_year.txt", forecastDefaultPersonalYearPrompt)
 	payload := map[string]any{
-		"year":          f.Year,
-		"natal":         forecastPersonalNatalPrompt(f),
-		"events":        forecastPersonalPromptEventsEx(f.Annual.Events, shortIDs),
-		"resonance":     forecastResonancePrompt(f.Annual.Resonance),
-		"background":    forecastPersonalBackgroundPrompt(f.Annual.Background),
-		"slow_transits": forecastPersonalSlowPlanetsPrompt(f.Annual.SlowPlanets),
-		"sign_forecast": forecastSignForecastPrompt(f, 0),
+		"year":            f.Year,
+		"natal":           forecastPersonalNatalPrompt(f),
+		"events":          forecastPersonalPromptEventsEx(f.Annual.Events, shortIDs),
+		"resonance":       forecastResonancePrompt(f.Annual.Resonance),
+		"background":      forecastPersonalBackgroundPrompt(f.Annual.Background),
+		"slow_transits":   forecastPersonalSlowPlanetsPrompt(f.Annual.SlowPlanets),
+		"sign_forecast":   forecastSignForecastPrompt(f, 0),
+		"sign_field":      forecastPersonalFieldPrompt(f, 0),
+		"field_resonance": f.Annual.FieldResonance,
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз в поле знака Солнца по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
 }
 
 func forecastPersonalMonthPromptEx(f *PersonalForecastFacts, m int, opts ForecastPromptOptions) string {
@@ -418,9 +437,11 @@ func forecastPersonalMonthPromptBaseEx(f *PersonalForecastFacts, m int, opts For
 		"background":       forecastPersonalBackgroundPrompt(mu.Background),
 		"slow_transits":    forecastPersonalSlowPlanetsPrompt(mu.SlowPlanets),
 		"sign_forecast":    forecastSignForecastPrompt(f, m),
+		"sign_field":       forecastPersonalFieldPrompt(f, m),
+		"field_resonance":  mu.FieldResonance,
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
+	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз в поле знака Солнца по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
 }
 
 func forecastPersonalPromptConfigs(cs []astro.Configuration) []map[string]any {
@@ -439,18 +460,18 @@ func forecastPersonalPromptConfigs(cs []astro.Configuration) []map[string]any {
 	return out
 }
 
-const forecastDefaultPersonalYearPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по транзитам к натальной карте.
-Натальная карта — постоянная основа (темы, предрасположенности, дома); события периода показывают транзиты к ней. Не пиши, что натальная карта сама показывает события дня, месяца или года.
-Факты (JSON): натал (точки, кластеры, фигуры, конфигурации), события года, окна резонанса (транзитные планеты к натальным точкам с оценкой силы), фон долгих транзитов (background: планета, точка, аспект, орб, фаза, сила, exact — дата точного пика внутри периода, если есть; это фон, а не событие для highlights) и положения медленных планет в знаках и натальных домах (slow_transits: планета, знак, градус, дом, retrograde).
+const forecastDefaultPersonalYearPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} в поле знака натального Солнца по транзитам к натальной карте.
+Поле знака Солнца (sign_field и sign_forecast, «река») — основа темы периода: солнечные дома, акценты, управители и события знака. Натальная карта («лодка») — арена и личная проекция; события периода показывают точные транзиты к ней. Тема — из поля знака, дома и точки — из натала, дата/пик — из точных контактов. Не пиши, что натальная карта сама показывает события дня, месяца или года; фон поля без натального контакта не называй личным событием.
+Факты (JSON): поле знака Солнца (sign_field: акценты солнечных домов, управители, события; sign_forecast — публичный текст знака), field_resonance (числовой резонанс поля и натала 0–100, полоса, общие/только полевые/только личные дома), натал (точки, кластеры, фигуры, конфигурации), события года, окна резонанса (транзитные планеты к натальным точкам с оценкой силы), фон долгих транзитов (background: планета, точка, аспект, орб, фаза, сила, exact — дата точного пика внутри периода, если есть; это фон, а не событие для highlights) и положения медленных планет в знаках и натальных домах (slow_transits: планета, знак, градус, дом, retrograde).
 {{DATA}}
 
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и пояснений:
 {"summary":"1–2 абзаца, 400–900 символов — главная тема года для этого человека","highlights":[{"date":"YYYY-MM-DD","fact":"id события из списка","text":"80–250 символов"}],"spheres":{"career":"...","love":"...","money":"...","health":"...","home":"...","growth":"..."},"advice":"150–400 символов","resonance_note":"80–250 символов — как внутренние тенденции поддерживаются внешними транзитами, со ссылкой на самые сильные окна резонанса","semantic":{"score":0,"support":["..."],"conflict":["..."],"note":"60–200 символов — насколько публичный прогноз знака-якоря поддерживает или спорит с личными тенденциями"}}
-Правила: summary — 1–2 абзаца о главной теме года для этого человека без перечисления дат, месяцев, годов, периодов и названий конфигураций, не дублируй список событий; используй background и slow_transits как длительный фон года — главную тему и сферы можно строить на них, но не привязывай фон к точной дате и не выдавай за событие; highlights — 3–6 событий, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; фон из background и slow_transits в highlights не включай; spheres — только те сферы из career, love, money, health, home, growth, для которых есть основания (90–260 символов, цель 110–200; если событий много — сокращай формулировки, сохраняй все даты и периоды), опирайся на события, окна резонанса, background и slow_transits; semantic — смысловое сравнение с sign_forecast: score 0–100 (100 — полное согласие тем), support/conflict — 1–3 коротких пункта со ссылкой на темы, note — короткий разбор; если sign_forecast null, поставь score 0 и note «Прогноз для знака ещё не готов»; опирайся только на факты JSON, не выдумывай; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
+Правила: summary — 1–2 абзаца о главной теме года для этого человека без перечисления дат, месяцев, годов, периодов и названий конфигураций, не дублируй список событий; тему веди из sign_field/sign_forecast (поле знака Солнца), а личную конкретику — из натала, окон резонанса, background и slow_transits; используй background и slow_transits как длительный фон года — главную тему и сферы можно строить на них, но не привязывай фон к точной дате и не выдавай за событие; highlights — 3–6 событий, fact — id из events, дата совпадает; точная дата — пик или начало влияния, в тексте описывай его как период и не пиши, что событие только в этот день; фон из background и slow_transits в highlights не включай; spheres — только те сферы из career, love, money, health, home, growth, для которых есть основания (90–260 символов, цель 110–200; если событий много — сокращай формулировки, сохраняй все даты и периоды), опирайся на поле знака, события, окна резонанса, background и slow_transits; semantic — пояснение к резонансу поля знака и натала: score/band уже вычислены сервером в field_resonance, не меняй их и опирайся на field_resonance (support/conflict — 1–3 коротких пункта со ссылкой на дома/темы поля и натала, note — короткий разбор); если sign_field или sign_forecast null — note «Поле знака ещё не готово»; опирайся только на факты JSON, не выдумывай; по-русски, простым текстом без markdown; спокойный тон, без медицинских и финансовых рекомендаций.`
 
-const forecastDefaultPersonalMonthPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} по транзитам к натальной карте.
-Натальная карта — постоянная основа (темы, предрасположенности, дома); события периода показывают транзиты к ней. Не пиши, что натальная карта сама показывает события дня, месяца или года.
-Факты месяца (JSON): натал, события месяца, окна резонанса, транзитные конфигурации, фон долгих транзитов (background: планета, точка, аспект, орб, фаза, сила, exact — дата точного пика внутри периода, если есть; это фон, а не событие для highlights) и положения медленных планет в знаках и натальных домах (slow_transits: планета, знак, градус, дом, retrograde).
+const forecastDefaultPersonalMonthPrompt = `Ты — опытный астролог. Составь персональный прогноз на {{PERIOD}} в поле знака натального Солнца по транзитам к натальной карте.
+Поле знака Солнца (sign_field и sign_forecast, «река») — основа темы месяца: солнечные дома, акценты и события знака. Натальная карта («лодка») — арена и личная проекция; события месяца показывают точные транзиты к ней. Тема — из поля знака, дома и точки — из натала, дата/пик — из точных контактов. Не пиши, что натальная карта сама показывает события дня, месяца или года; фон поля без натального контакта не называй личным событием.
+Факты месяца (JSON): поле знака Солнца (sign_field, sign_forecast), field_resonance (числовой резонанс поля и натала), натал, события месяца, окна резонанса, транзитные конфигурации, фон долгих транзитов (background: планета, точка, аспект, орб, фаза, сила, exact — дата точного пика внутри периода, если есть; это фон, а не событие для highlights) и положения медленных планет в знаках и натальных домах (slow_transits: планета, знак, градус, дом, retrograde).
 {{DATA}}
 
 Требования к формату: верни ТОЛЬКО корректный JSON без markdown и без пояснений:
@@ -618,8 +639,10 @@ func forecastTranslatePersonalUnit(u PersonalTextUnit, from, to string) (Persona
 	}
 	if u.Semantic != nil {
 		sem := &ForecastSemanticResonance{Score: u.Semantic.Score, Band: u.Semantic.Band}
-		if sem.Note, err = forecastTranslateText(u.Semantic.Note, from, to); err != nil {
-			return out, err
+		if strings.TrimSpace(u.Semantic.Note) != "" {
+			if sem.Note, err = forecastTranslateText(u.Semantic.Note, from, to); err != nil {
+				return out, err
+			}
 		}
 		for _, s := range u.Semantic.Support {
 			tr, e := forecastTranslateText(s, from, to)
@@ -774,12 +797,14 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 					continue
 				}
 				if j.month == 0 {
+					forecastApplyFieldResonance(&u, f.Annual.FieldResonance)
 					ru.Year = u
 					yearModel = model
 				} else {
 					// У месяца есть сферы, но нет совета.
 					u.Advice = ""
 					u.Spheres = forecastSortSpheresChronology(forecastCleanSpheres(u.Spheres), f.Year, j.month)
+					forecastApplyFieldResonance(&u, f.Months[strconv.Itoa(j.month)].FieldResonance)
 					ru.Months[strconv.Itoa(j.month)] = u
 				}
 				mu.Unlock()
@@ -820,12 +845,14 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 	if en.Year, err = forecastPersonalTrFn(ru.Year, "ru", "en"); err != nil {
 		return nil, usage, err
 	}
+	forecastApplyFieldResonance(&en.Year, f.Annual.FieldResonance)
 	for m := 1; m <= 12; m++ {
 		key := strconv.Itoa(m)
 		u, err := forecastPersonalTrFn(ru.Months[key], "ru", "en")
 		if err != nil {
 			return nil, usage, err
 		}
+		forecastApplyFieldResonance(&u, f.Months[key].FieldResonance)
 		en.Months[key] = u
 	}
 	en.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
