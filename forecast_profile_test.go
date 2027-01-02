@@ -83,3 +83,89 @@ func TestForecastNormalizeAudienceSex(t *testing.T) {
 		t.Fatal("normalize sex")
 	}
 }
+
+func TestForecastAudiencePromptRule(t *testing.T) {
+	child := forecastBuildProfile("2018-10-06", 2027, "W", "")
+	rule := forecastAudiencePromptRule(child)
+	for _, want := range []string{
+		"АУДИТОРИЯ: РЕБЁНОК", "девочки 8 лет", "«ты»",
+		"career — учёба, школа", "love — дружба, симпатии",
+		"money — карманные деньги", "advice — только рекомендация родителям",
+		"партнёрство", // в списке запрещённых слов
+	} {
+		if !strings.Contains(rule, want) {
+			t.Errorf("в правиле ребёнка нет %q:\n%s", want, rule)
+		}
+	}
+	// Правило добавляется в конец базовых legacy-промптов года и месяца.
+	f := &PersonalForecastFacts{
+		Year: 2027, AscSign: 5, SunSign: 2, Profile: child,
+		Months: map[string]PersonalUnitFacts{"1": {}},
+	}
+	for _, p := range []string{forecastPersonalYearPrompt(f), forecastPersonalMonthPrompt(f, 1)} {
+		if !strings.HasSuffix(p, rule) {
+			t.Errorf("правило аудитории не в конце промпта")
+		}
+	}
+	// В structured-режиме (shortIDs) базовый промпт без правила: его добавит
+	// forecastCallPersonalUnitStructured в конец каждой части.
+	for _, p := range []string{
+		forecastPersonalYearPromptBaseEx(f, ForecastPromptOptions{Variant: ForecastVariant{Style: "astro", School: "free"}}, true),
+		forecastPersonalMonthPromptBaseEx(f, 1, ForecastPromptOptions{Variant: ForecastVariant{Style: "astro", School: "free"}}, true),
+	} {
+		if strings.Contains(p, "=== АУДИТОРИЯ:") {
+			t.Errorf("shortIDs-промпт не должен содержать правило аудитории")
+		}
+	}
+	// Склонение возраста и адресация по полу.
+	boy := forecastAudiencePromptRule(forecastBuildProfile("2026-01-01", 2027, "M", ""))
+	if !strings.Contains(boy, "мальчика 1 год") || !strings.Contains(boy, "его родителя") {
+		t.Errorf("правило мальчика 1 года: %s", boy)
+	}
+	neutral := forecastAudiencePromptRule(forecastBuildProfile("2024-01-01", 2027, "-", ""))
+	if !strings.Contains(neutral, "ребёнка 3 года") || !strings.Contains(neutral, "его родителя") {
+		t.Errorf("нейтральное правило 3 года: %s", neutral)
+	}
+	// Override child на взрослой карте не печатает нелепый возраст.
+	override := forecastAudiencePromptRule(forecastBuildProfile("1990-06-15", 2027, "M", "child"))
+	if strings.Contains(override, "37") || !strings.Contains(override, "мальчика и его родителя") {
+		t.Errorf("override child на взрослом: %s", override)
+	}
+	// 12 лет: auto — teen, но parent_advice=true (совет родителям).
+	teen12 := forecastBuildProfile("2015-01-01", 2027, "W", "")
+	teen := forecastAudiencePromptRule(teen12)
+	if teen12.Audience != "teen" || !teen12.ParentAdvice {
+		t.Fatalf("12 лет профиль: %+v", teen12)
+	}
+	if !strings.Contains(teen, "АУДИТОРИЯ: ПОДРОСТОК") || !strings.Contains(teen, "подростка 12 лет") ||
+		!strings.Contains(teen, "В advice — рекомендация родителям") || !strings.Contains(teen, "«ты»") {
+		t.Errorf("правило подростка 12 лет: %s", teen)
+	}
+	if adult := forecastAudiencePromptRule(forecastBuildProfile("1990-06-15", 2027, "M", "")); adult != "" {
+		t.Errorf("для взрослого правило должно быть пустым: %s", adult)
+	}
+	if empty := forecastAudiencePromptRule(nil); empty != "" {
+		t.Errorf("nil-профиль: %s", empty)
+	}
+}
+
+func TestForecastPromptWithCorrectionKeepsAudienceLast(t *testing.T) {
+	child := forecastBuildProfile("2018-10-06", 2027, "W", "")
+	rule := forecastAudiencePromptRule(child)
+	prompt := "Базовый промпт" + rule
+	got := forecastPromptWithCorrection(prompt, "Ошибки предыдущего ответа: сфера career пуста.")
+	if strings.Count(got, "=== АУДИТОРИЯ:") != 1 {
+		t.Fatalf("правило аудитории продублировано: %s", got)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(got), "semantic.") {
+		t.Fatalf("правило аудитории не последнее после ретрая: %s", got)
+	}
+	if strings.Index(got, "Ошибки предыдущего ответа") > strings.Index(got, "=== АУДИТОРИЯ:") {
+		t.Fatalf("корректировка ретрая должна идти до правила аудитории: %s", got)
+	}
+	// Публичный промпт без маркера: корректировка дописывается в конец.
+	pub := forecastPromptWithCorrection("Публичный промпт", "Ошибки предыдущего ответа: summary длинный.")
+	if pub != "Публичный промпт\n\nОшибки предыдущего ответа: summary длинный." {
+		t.Fatalf("публичный промпт: %q", pub)
+	}
+}

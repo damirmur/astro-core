@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	personalFactsVersion = "forecast/personal/v1;se=2.10.03;rules=5"
+	personalFactsVersion = "forecast/personal/v1;se=2.10.03;rules=6"
 	personalFactsSchema  = 1
 )
 

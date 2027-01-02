@@ -1003,3 +1003,77 @@ func TestForecastDetailVariantLimitsAndPrompt(t *testing.T) {
 		}
 	}
 }
+
+func TestForecastPersonalStructuredPromptsChildAudience(t *testing.T) {
+	withStructuredConfig(t)
+	facts := testFacts()
+	profile := forecastBuildProfile("2018-10-06", 2027, "W", "")
+	pf := &PersonalForecastFacts{
+		Year: 2027, AscSign: 5, SunSign: 2, Profile: profile,
+		Months: map[string]PersonalUnitFacts{"1": {}},
+	}
+	basePrompt := forecastPersonalYearPromptBaseEx(pf, ForecastPromptOptions{Variant: ForecastVariant{Style: "astro", School: "free"}}, true)
+	var prompts []string
+	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
+		prompts = append(prompts, prompt)
+		switch len(prompts) {
+		case 1:
+			return llmReply{Text: `{"summary":"Год новых друзей и интересных увлечений.","highlights":[{"date":"2027-01-03","fact":"1","text":"Время для учёбы и творческих занятий."},{"date":"2027-01-15","fact":"2","text":"Спокойный период для дружбы и разговоров."},{"date":"2027-02-04","fact":"3","text":"Яркое событие, которое вдохновляет на новое."}]}`, FinishReason: "stop"}, nil
+		case 2:
+			// Первая попытка сфер невалидна — проверяем ретрай с правилом в конце.
+			return llmReply{Text: `{"spheres":{"unknown":"Текст"}, "advice":"Совет."}`, FinishReason: "stop"}, nil
+		case 3:
+			return llmReply{Text: `{"spheres":{"career":"` + strings.ReplaceAll(validSphereText("Учёба"), `"`, "") + `"},"advice":"Родителям важно поддерживать увлечения ребёнка."}`, FinishReason: "stop"}, nil
+		default:
+			return llmReply{Text: `{"resonance_note":"Внешние события поддерживают детские увлечения и дружбу.","semantic":{"score":65,"support":["учёба"],"conflict":[],"note":"Темы года совпадают с интересами ребёнка."}}`, FinishReason: "stop"}, nil
+		}
+	}
+	req := forecastStructuredRequest{
+		Prompt: basePrompt, Facts: facts, Monthly: false, Style: "astro", Personal: true,
+		Profile: profile,
+	}
+	if _, _, err := forecastCallPersonalUnitStructured(context.Background(), req, &forecastUsage{}); err != nil {
+		t.Fatalf("личный structured вызов: %v", err)
+	}
+	if len(prompts) != 4 {
+		t.Fatalf("ожидали 4 вызова (main, spheres, ретрай сфер, semantic), было %d", len(prompts))
+	}
+	for i, p := range prompts {
+		if got := strings.Count(p, "=== АУДИТОРИЯ:"); got != 1 {
+			t.Errorf("часть %d: правило аудитории должно быть один раз, встретилось %d", i+1, got)
+		}
+		if !strings.Contains(p, "=== АУДИТОРИЯ: РЕБЁНОК (ДЕТСКИЙ ПРОГНОЗ) ===") || !strings.Contains(p, "девочки 8 лет") {
+			t.Errorf("часть %d без правила детской аудитории", i+1)
+		}
+		if !strings.HasSuffix(strings.TrimSpace(p), "summary, highlights, spheres, advice, resonance_note, semantic.") {
+			t.Errorf("часть %d: правило аудитории не последнее в промпте", i+1)
+		}
+	}
+	if !strings.Contains(prompts[2], "Ошибки предыдущего ответа") {
+		t.Errorf("третий вызов не ретрай сфер с ошибкой")
+	}
+	// Взрослый профиль не добавляет детское правило.
+	prompts = nil
+	adult := forecastBuildProfile("1990-06-15", 2027, "M", "")
+	req.Profile = adult
+	req.Prompt = forecastPersonalYearPromptBaseEx(&PersonalForecastFacts{Year: 2027, AscSign: 5, SunSign: 2, Profile: adult, Months: map[string]PersonalUnitFacts{"1": {}}}, ForecastPromptOptions{Variant: ForecastVariant{Style: "astro", School: "free"}}, true)
+	forecastStructuredHTTP = func(ctx context.Context, model, prompt string, maxTokens int, temp float64, schema map[string]any) (llmReply, error) {
+		prompts = append(prompts, prompt)
+		switch len(prompts) {
+		case 1:
+			return llmReply{Text: `{"summary":"Главная тема года — внутренняя опора и перемены.","highlights":[{"date":"2027-01-03","fact":"1","text":"Период важных договорённостей и перемен."},{"date":"2027-01-15","fact":"2","text":"Спокойное время для выводов и честных разговоров."},{"date":"2027-02-04","fact":"3","text":"Яркое событие, которое задаёт новый вектор."}]}`, FinishReason: "stop"}, nil
+		case 2:
+			return llmReply{Text: `{"spheres":{"career":"` + strings.ReplaceAll(validSphereText("Работа"), `"`, "") + `"},"advice":"Совет на год с опорой на длительные периоды."}`, FinishReason: "stop"}, nil
+		default:
+			return llmReply{Text: `{"resonance_note":"Внешние транзиты поддерживают внутренние тенденции года.","semantic":{"score":65,"support":["карьера"],"conflict":[],"note":"Публичный прогноз знака в целом поддерживает личные темы."}}`, FinishReason: "stop"}, nil
+		}
+	}
+	if _, _, err := forecastCallPersonalUnitStructured(context.Background(), req, &forecastUsage{}); err != nil {
+		t.Fatalf("взрослый structured вызов: %v", err)
+	}
+	for i, p := range prompts {
+		if strings.Contains(p, "АУДИТОРИЯ:") {
+			t.Errorf("часть %d взрослого промпта получила правило аудитории", i+1)
+		}
+	}
+}

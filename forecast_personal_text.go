@@ -419,7 +419,14 @@ func forecastPersonalYearPromptBaseEx(f *PersonalForecastFacts, opts ForecastPro
 		"field_resonance": f.Annual.FieldResonance,
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз в поле знака Солнца по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
+	out := forecastFillPrompt(tmpl, fmt.Sprintf("%d год", f.Year), "персональный прогноз в поле знака Солнца по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
+	// В structured-режиме (shortIDs) правило аудитории дописывает
+	// forecastCallPersonalUnitStructured уже после своего appendix, чтобы оно
+	// было последним в каждом вызове и не дублировалось.
+	if !shortIDs {
+		out += forecastAudiencePromptRule(f.Profile)
+	}
+	return out
 }
 
 func forecastPersonalMonthPromptEx(f *PersonalForecastFacts, m int, opts ForecastPromptOptions) string {
@@ -445,7 +452,11 @@ func forecastPersonalMonthPromptBaseEx(f *PersonalForecastFacts, m int, opts For
 		"field_resonance":  mu.FieldResonance,
 	}
 	b, _ := json.Marshal(payload)
-	return forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз в поле знака Солнца по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
+	out := forecastFillPrompt(tmpl, fmt.Sprintf("%s %d", forecastMonthNames[m-1], f.Year), "персональный прогноз в поле знака Солнца по транзитам к натальной карте", string(b)) + forecastChronologyPromptRule + opts.extraPrompt()
+	if !shortIDs {
+		out += forecastAudiencePromptRule(f.Profile)
+	}
+	return out
 }
 
 func forecastPersonalPromptConfigs(cs []astro.Configuration) []map[string]any {
@@ -619,7 +630,7 @@ func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []For
 				return u, model, nil
 			}
 			lastErr = fmt.Errorf("%s: невалидный JSON персонального прогноза: %s", model, forecastExtractError(text))
-			q = prompt + "\n\nВерни строго корректный JSON по схеме из задания, без markdown и пояснений. Предыдущий ответ не разобрался."
+			q = forecastPromptWithCorrection(prompt, "Верни строго корректный JSON по схеме из задания, без markdown и пояснений. Предыдущий ответ не разобрался.")
 			if limit < forecastLLMMaxTokens {
 				limit = forecastLLMMaxTokens
 			}
@@ -733,6 +744,7 @@ func forecastRunPersonalUnit(ctx context.Context, f *PersonalForecastFacts, mont
 	req := forecastStructuredRequest{
 		Prompt: basePrompt, Facts: facts, Monthly: monthly,
 		Style: opts.Variant.Style, Label: label, Detail: opts.Variant.Detail, Personal: true,
+		Profile: f.Profile,
 	}
 	return forecastCallPersonalUnitStructured(ctx, req, usage)
 }

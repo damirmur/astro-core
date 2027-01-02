@@ -6,6 +6,7 @@ package main
 // прогноза; пол и аудиторию можно переопределить явно (sex/audience в запросе).
 
 import (
+	"fmt"
 	"strings"
 	"time"
 )
@@ -131,4 +132,69 @@ func forecastBuildProfile(birthDate string, year int, sexRaw, audienceRaw string
 		p.ChildEdition = true
 	}
 	return p
+}
+
+// forecastYearsWord — «год/года/лет» для возраста.
+func forecastYearsWord(n int) string {
+	if n < 0 {
+		n = -n
+	}
+	if n%100 >= 11 && n%100 <= 14 {
+		return "лет"
+	}
+	switch n % 10 {
+	case 1:
+		return "год"
+	case 2, 3, 4:
+		return "года"
+	default:
+		return "лет"
+	}
+}
+
+// forecastAudiencePromptRule — короткое жёсткое правило тона и сфер для личного
+// прогноза по профилю. Его добавляют в конец базового промпта и каждой части
+// structured-ответа: длинный промпт (10k+ токенов) с правилом в начале
+// локальная Gemma теряет, и детский прогноз получается взрослым.
+// Для adult правило пустое — взрослый тон не меняем.
+func forecastAudiencePromptRule(p *ForecastPersonProfile) string {
+	if p == nil {
+		return ""
+	}
+	switch p.Audience {
+	case "child":
+		who, parent := "ребёнка", "его"
+		switch p.Address {
+		case "girl":
+			who, parent = "девочки", "её"
+		case "boy":
+			who, parent = "мальчика", "его"
+		}
+		whoAge := who
+		// Возраст печатаем только для детского диапазона: при явном override
+		// child на взрослой карте «ребёнка 37 лет» звучит бессмысленно.
+		if p.Age > 0 && p.Age <= 12 {
+			whoAge = fmt.Sprintf("%s %d %s", who, p.Age, forecastYearsWord(p.Age))
+		}
+		return fmt.Sprintf("\n\n=== АУДИТОРИЯ: РЕБЁНОК (ДЕТСКИЙ ПРОГНОЗ) ===\n"+
+			"Это детский прогноз. Пиши только в детском тоне — для %s и %s родителя; обращайся к ребёнку на «ты» (не на «вы»), простыми тёплыми словами, без астрологических и взрослых терминов. "+
+			"ЗАПРЕЩЕНЫ взрослые темы и слова: работа, карьера, бизнес, зарплата, профессиональные дела и достижения, авторитет, статус, брак, партнёрство, отношения в паре, беременность, кредиты, ипотека, имущество, юридические и медицинские рекомендации. "+
+			"В сферах (поля JSON career/love/money/health/home/growth) пиши только так: career — учёба, школа, любимые занятия и увлечения; love — дружба, симпатии и общение со сверстниками; money — карманные деньги, копилка, обязанности и покупки; health — режим дня, сон, игры, спорт и самочувствие; home — семья, дом, своя комната и близкие; growth — интересы, кружки, новые навыки и учёба. "+
+			"В advice — только рекомендация родителям (что делать и на что обратить внимание). "+
+			"Правило действует во всех частях ответа: summary, highlights, spheres, advice, resonance_note, semantic.\n",
+			whoAge, parent)
+	case "teen":
+		whoAge := "подростка"
+		if p.Age >= 12 && p.Age <= 17 {
+			whoAge = fmt.Sprintf("подростка %d %s", p.Age, forecastYearsWord(p.Age))
+		}
+		rule := fmt.Sprintf("\n\n=== АУДИТОРИЯ: ПОДРОСТОК ===\n"+
+			"Пиши в подростковом тоне — для %s; обращайся на «ты»; без взрослых тем (работа, карьера, брак, беременность, кредиты, юридические и медицинские рекомендации) и пугающих формулировок; career — учёба и будущее, love — дружба и симпатии. ",
+			whoAge)
+		if p.ParentAdvice {
+			rule += "В advice — рекомендация родителям. "
+		}
+		return rule + "Правило действует во всех частях ответа: summary, highlights, spheres, advice, resonance_note, semantic.\n"
+	}
+	return ""
 }
