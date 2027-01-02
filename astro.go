@@ -155,6 +155,7 @@ var cacheParams = map[string]map[string]bool{
 	"natal":          setOf("city", "date", "time", "hsys", "lat", "lon", "houses", "max_orb", "orbs", "house_orbs", "pattern_orbs", "planets", "aspects", "house_points", "utc_offset"),
 	"synastry":       setOf("city1", "date1", "time1", "city2", "date2", "time2", "lat", "lon", "hsys", "houses", "max_orb", "orbs", "house_orbs", "pattern_orbs", "planets", "aspects", "house_points", "utc_offset", "utc_offset2"),
 	"period":         setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
+	"period-series":  setOf("start", "end", "step", "flag", "city", "houses", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
 	"natal-period":   setOf("date", "time", "hsys", "city", "lat", "lon", "houses", "start", "end", "step", "max_orb", "orbs", "pattern_orbs", "planets", "aspects", "house_points", "utc_offset", "period_utc_offset"),
 	"returns":        setOf("city", "date", "time", "hsys", "lat", "lon", "ref_date", "ref_time", "ref_city", "ref_lat", "ref_lon", "utc_offset", "ref_utc_offset"),
 	"calendar":       setOf("year", "month", "city", "sign", "start", "end", "event_types", "max_orb", "orbs", "planets", "aspects", "utc_offset"),
@@ -1054,9 +1055,23 @@ func handlePeriodData(w http.ResponseWriter, r *http.Request, kind string, asSer
 			stepHours = val
 		}
 	}
-	if err := validatePeriodBounds(tStart, tEnd, stepHours); err != nil {
+	stepHours, err = clampPeriodStep(tStart, tEnd, stepHours)
+	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// Ключ кэша — по фактическому шагу: год с step=1 и step=2 после
+	// увеличения шага должны попадать в одну запись.
+	if q.Get("step") != strconv.Itoa(stepHours) {
+		q.Set("step", strconv.Itoa(stepHours))
+		cacheKey = generateCacheKey(kind, q)
+		if cachedData, found := cache.Get(cacheKey); found {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Cache", "HIT")
+			w.WriteHeader(http.StatusOK)
+			w.Write(cachedData)
+			return
+		}
 	}
 	release, ok := heavy.acquire(w)
 	if !ok {
@@ -1362,9 +1377,22 @@ func handleNatalPeriod(w http.ResponseWriter, r *http.Request) {
 			endUTC = startUTC.AddDate(0, 1, 0)
 		}
 	}
-	if err := validatePeriodBounds(startUTC, endUTC, step); err != nil {
+	step, err = clampPeriodStep(startUTC, endUTC, step)
+	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// Ключ кэша — по фактическому шагу (см. handlePeriodData).
+	if q.Get("step") != strconv.Itoa(step) {
+		q.Set("step", strconv.Itoa(step))
+		cacheKey = generateCacheKey("natal-period", q)
+		if cachedData, found := cache.Get(cacheKey); found {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Cache", "HIT")
+			w.WriteHeader(http.StatusOK)
+			w.Write(cachedData)
+			return
+		}
 	}
 
 	// --- Транзитные планеты ---
@@ -1682,23 +1710,49 @@ func parsePeriodRangeAt(startStr, endStr, city string, offset *float64) (time.Ti
 const (
 	maxPeriodYears  = 10
 	maxPeriodSlices = 5000
+	// maxPeriodHours — с запасом больше самого длинного допустимого периода
+	// (10 лет по 366 дней): шаг сверх этого всё равно даёт один срез, а
+	// ограничение не даёт time.Duration(step)*time.Hour переполниться.
+	maxPeriodHours = maxPeriodYears*366*24 + 1
 )
 
-func validatePeriodBounds(start, end time.Time, stepHours int) error {
+// safePeriodStep приводит шаг к допустимому целому числу часов (по умолчанию
+// 24 ч, не больше maxPeriodHours) — защита от переполнения Duration.
+func safePeriodStep(stepHours int) int {
 	if stepHours <= 0 {
-		stepHours = 24
+		return 24
 	}
+	if stepHours > maxPeriodHours {
+		return maxPeriodHours
+	}
+	return stepHours
+}
+
+// clampPeriodStep проверяет границы периода и при необходимости увеличивает
+// шаг до целых часов, чтобы срезов было не больше maxPeriodSlices.
+// Слишком мелкая сетка (например, год с шагом 1 ч) — не ошибка клиента:
+// отдаём тот же период с более редкими срезами, а не 400 «увеличьте step»
+// (иначе карточки ИИ в чате и редакторе оставались пустыми). Жёсткие границы
+// start < end и не больше maxPeriodYears по-прежнему дают ошибку.
+func clampPeriodStep(start, end time.Time, stepHours int) (int, error) {
+	stepHours = safePeriodStep(stepHours)
 	if !start.Before(end) {
-		return fmt.Errorf("'start' должен быть раньше 'end'")
+		return stepHours, fmt.Errorf("'start' должен быть раньше 'end'")
 	}
 	if end.After(start.AddDate(maxPeriodYears, 0, 0)) {
-		return fmt.Errorf("период больше %d лет не поддерживается", maxPeriodYears)
+		return stepHours, fmt.Errorf("период больше %d лет не поддерживается", maxPeriodYears)
 	}
-	slices := int(end.Sub(start)/(time.Duration(stepHours)*time.Hour)) + 1
-	if slices > maxPeriodSlices {
-		return fmt.Errorf("слишком много точек периода: %d (максимум %d); увеличьте step", slices, maxPeriodSlices)
+	if periodSlices(start, end, stepHours) > maxPeriodSlices {
+		// Нужно step > duration / maxPeriodSlices — берём минимальный целый шаг.
+		stepHours = int(end.Sub(start)/(time.Duration(maxPeriodSlices)*time.Hour)) + 1
 	}
-	return nil
+	return stepHours, nil
+}
+
+// periodSlices — число точек периода при шаге stepHours (как в ответе API).
+func periodSlices(start, end time.Time, stepHours int) int {
+	stepHours = safePeriodStep(stepHours)
+	return int(end.Sub(start)/(time.Duration(stepHours)*time.Hour)) + 1
 }
 
 func parseIDList(s string) []int {
