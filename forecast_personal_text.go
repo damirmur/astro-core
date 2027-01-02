@@ -1,9 +1,10 @@
 package main
 
-// forecast_personal_text.go — тексты личного годового прогноза (RU и EN).
+// forecast_personal_text.go — тексты личного годового прогноза (7 языков).
 //
 // Годовой юнит и 12 помесячных генерируются отдельными вызовами LLM по
-// фактам личной карты (транзиты, дома, окна резонанса). EN — переводом RU.
+// фактам личной карты (транзиты, дома, окна резонанса) на русском; остальные
+// языки (en/fr/de/es/pt-br/it) — переводом готовых RU-юнитов.
 
 import (
 	"context"
@@ -627,37 +628,61 @@ func forecastCallPersonalUnitLLM(ctx context.Context, prompt string, facts []For
 }
 
 func forecastTranslatePersonalUnit(u PersonalTextUnit, from, to string) (PersonalTextUnit, error) {
-	base, err := forecastTranslateUnit(u.ForecastTextUnit, from, to)
+	base, err := forecastTranslateUnitBatched(u.ForecastTextUnit, from, to)
 	if err != nil {
 		return PersonalTextUnit{}, err
 	}
 	out := PersonalTextUnit{ForecastTextUnit: base}
+	// Дополнительные поля (resonance_note и semantic) переводим одной-двумя
+	// пачками, чтобы не делать отдельный HTTP-запрос на каждую строку.
+	var texts []string
+	add := func(s string) int {
+		texts = append(texts, s)
+		return len(texts) - 1
+	}
+	resIdx := -1
 	if strings.TrimSpace(u.ResonanceNote) != "" {
-		out.ResonanceNote, err = forecastTranslateText(u.ResonanceNote, from, to)
-		if err != nil {
-			return out, err
+		resIdx = add(u.ResonanceNote)
+	}
+	semNoteIdx := -1
+	var supportIdx, conflictIdx []int
+	if u.Semantic != nil {
+		if strings.TrimSpace(u.Semantic.Note) != "" {
+			semNoteIdx = add(u.Semantic.Note)
 		}
+		for _, s := range u.Semantic.Support {
+			supportIdx = append(supportIdx, add(s))
+		}
+		for _, s := range u.Semantic.Conflict {
+			conflictIdx = append(conflictIdx, add(s))
+		}
+	}
+	tr := make([]string, len(texts))
+	if len(texts) > 0 {
+		tr, err = forecastTranslateTextsBatch(texts, from, to)
+		if err != nil {
+			tr = make([]string, len(texts))
+			for i, s := range texts {
+				tr[i], err = forecastTranslateText(s, from, to)
+				if err != nil {
+					return out, err
+				}
+			}
+		}
+	}
+	if resIdx >= 0 {
+		out.ResonanceNote = tr[resIdx]
 	}
 	if u.Semantic != nil {
 		sem := &ForecastSemanticResonance{Score: u.Semantic.Score, Band: u.Semantic.Band}
-		if strings.TrimSpace(u.Semantic.Note) != "" {
-			if sem.Note, err = forecastTranslateText(u.Semantic.Note, from, to); err != nil {
-				return out, err
-			}
+		if semNoteIdx >= 0 {
+			sem.Note = tr[semNoteIdx]
 		}
-		for _, s := range u.Semantic.Support {
-			tr, e := forecastTranslateText(s, from, to)
-			if e != nil {
-				return out, e
-			}
-			sem.Support = append(sem.Support, tr)
+		for _, idx := range supportIdx {
+			sem.Support = append(sem.Support, tr[idx])
 		}
-		for _, s := range u.Semantic.Conflict {
-			tr, e := forecastTranslateText(s, from, to)
-			if e != nil {
-				return out, e
-			}
-			sem.Conflict = append(sem.Conflict, tr)
+		for _, idx := range conflictIdx {
+			sem.Conflict = append(sem.Conflict, tr[idx])
 		}
 		out.Semantic = sem
 	}
@@ -715,12 +740,10 @@ func forecastGeneratePersonalTexts(ctx context.Context, f *PersonalForecastFacts
 }
 
 // forecastGeneratePersonalTextsEx — генерирует личные тексты года с учётом
-// стиля/школы. Сначала русские (год + 12 месяцев), затем при lang=en перевод.
+// стиля/школы. Сначала русские (год + 12 месяцев), затем для не-RU языков перевод.
 // Возвращает расход токенов LLM для списания с баланса ИИ.
 func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFacts, lang string, opts ForecastPromptOptions) (*PersonalTextFile, *forecastUsage, error) {
-	if lang != "en" {
-		lang = "ru"
-	}
+	lang = forecastPublicLang(lang)
 	opts.Variant = forecastNormalizeVariantDetail(opts.Variant.Style, opts.Variant.School, opts.Variant.Detail)
 	usage := &forecastUsage{}
 	ru := &PersonalTextFile{
@@ -841,36 +864,36 @@ func forecastGeneratePersonalTextsEx(ctx context.Context, f *PersonalForecastFac
 	if lang == "ru" {
 		return ru, usage, nil
 	}
-	en := &PersonalTextFile{
+	out := &PersonalTextFile{
 		Schema:     personalTextsSchema,
 		Version:    personalFactsVersion,
 		TargetYear: f.Year,
-		Lang:       "en",
+		Lang:       lang,
 		ChartHash:  f.ChartHash,
 		Months:     map[string]PersonalTextUnit{},
 		Model:      "translate",
 	}
 	var err error
-	if en.Year, err = forecastPersonalTrFn(ru.Year, "ru", "en"); err != nil {
+	if out.Year, err = forecastPersonalTrFn(ru.Year, "ru", lang); err != nil {
 		return nil, usage, err
 	}
-	forecastApplyFieldResonance(&en.Year, f.Annual.FieldResonance)
+	forecastApplyFieldResonance(&out.Year, f.Annual.FieldResonance)
 	for m := 1; m <= 12; m++ {
 		key := strconv.Itoa(m)
-		u, err := forecastPersonalTrFn(ru.Months[key], "ru", "en")
+		u, err := forecastPersonalTrFn(ru.Months[key], "ru", lang)
 		if err != nil {
 			return nil, usage, err
 		}
 		forecastApplyFieldResonance(&u, f.Months[key].FieldResonance)
-		en.Months[key] = u
+		out.Months[key] = u
 	}
 	if len(ru.NewMoon) > 0 {
-		if nm, _, nmErr := forecastTranslateNewMoon(ru.NewMoon, nil, "ru", "en"); nmErr != nil {
+		if nm, _, nmErr := forecastTranslateNewMoon(ru.NewMoon, nil, "ru", lang); nmErr != nil {
 			return nil, usage, nmErr
 		} else {
-			en.NewMoon = nm
+			out.NewMoon = nm
 		}
 	}
-	en.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
-	return en, usage, nil
+	out.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+	return out, usage, nil
 }

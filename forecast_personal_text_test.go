@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,7 +51,7 @@ func TestForecastPersonalTextsWithStubs(t *testing.T) {
 		return u, "stub", nil
 	}
 	forecastPersonalTrFn = func(u PersonalTextUnit, from, to string) (PersonalTextUnit, error) {
-		u.Summary = "EN: " + u.Summary
+		u.Summary = strings.ToUpper(to) + ": " + u.Summary
 		return u, nil
 	}
 	ru, err := forecastGeneratePersonalTexts(ctx, f, "ru")
@@ -86,6 +89,80 @@ func TestForecastPersonalTextsWithStubs(t *testing.T) {
 	}
 	if en.Lang != "en" || en.Year.Summary[:4] != "EN: " {
 		t.Fatalf("перевод не сработал: %+v", en.Year)
+	}
+	for _, lang := range []string{"de", "fr", "es", "pt-br", "it"} {
+		got, err := forecastGeneratePersonalTexts(ctx, f, lang)
+		if err != nil {
+			t.Fatalf("%s: %v", lang, err)
+		}
+		prefix := strings.ToUpper(lang) + ": "
+		if got.Lang != lang || !strings.HasPrefix(got.Year.Summary, prefix) || !strings.HasPrefix(got.Months["1"].Summary, prefix) {
+			t.Fatalf("%s: перевод не сработал: lang=%q year=%q month=%q", lang, got.Lang, got.Year.Summary, got.Months["1"].Summary)
+		}
+	}
+}
+
+func TestForecastPersonalLangNormalization(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"", "ru"}, {"RU", "ru"}, {"en", "en"}, {"de", "de"}, {"fr-FR", "fr"},
+		{"es", "es"}, {"pt", "pt-br"}, {"pt-BR", "pt-br"}, {"it_IT", "it"}, {"xx", "ru"},
+	} {
+		if got := forecastPublicLang(tc.in); got != tc.want {
+			t.Errorf("forecastPublicLang(%q) = %q, ожидалось %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestForecastPersonalUnitTranslateBatched(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			_ = r.ParseForm()
+			qs := r.Form["q"]
+			out := make([]string, len(qs))
+			for i, q := range qs {
+				out[i] = "DE:" + q
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		case http.MethodGet:
+			q := r.URL.Query().Get("q")
+			_ = json.NewEncoder(w).Encode([]string{"DE:" + q})
+		default:
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+	oldEP := forecastTranslateEndpoint
+	forecastTranslateEndpoint = srv.URL
+	defer func() { forecastTranslateEndpoint = oldEP }()
+
+	in := PersonalTextUnit{
+		ForecastTextUnit: ForecastTextUnit{
+			Summary:    "Тема",
+			Advice:     "Совет",
+			Spheres:    map[string]string{"career": "Работа"},
+			Highlights: []ForecastHighlight{{Date: "2027-01-01", Fact: "fact-1", Text: "Событие"}},
+		},
+		ResonanceNote: "Нота",
+		Semantic: &ForecastSemanticResonance{
+			Score: 70, Band: "support", Support: []string{"Плюс"}, Conflict: []string{"Минус"}, Note: "Заметка",
+		},
+	}
+	got, err := forecastTranslatePersonalUnit(in, "ru", "de")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Summary != "DE:Тема" || got.Advice != "DE:Совет" || got.Spheres["career"] != "DE:Работа" {
+		t.Fatalf("базовый юнит не переведён: %+v", got)
+	}
+	if len(got.Highlights) != 1 || got.Highlights[0].Text != "DE:Событие" || got.Highlights[0].Date != "2027-01-01" || got.Highlights[0].Fact != "fact-1" {
+		t.Fatalf("highlight потерял дату/fact или не переведён: %+v", got.Highlights)
+	}
+	if got.ResonanceNote != "DE:Нота" || got.Semantic == nil || got.Semantic.Note != "DE:Заметка" ||
+		got.Semantic.Score != 70 || got.Semantic.Band != "support" ||
+		len(got.Semantic.Support) != 1 || got.Semantic.Support[0] != "DE:Плюс" ||
+		len(got.Semantic.Conflict) != 1 || got.Semantic.Conflict[0] != "DE:Минус" {
+		t.Fatalf("semantic/resonance не переведены: %+v %+v", got.ResonanceNote, got.Semantic)
 	}
 }
 
