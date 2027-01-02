@@ -90,10 +90,9 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Неизвестная система домов: %q", hsys))
 		return
 	}
-	lang := strings.ToLower(strings.TrimSpace(q.Get("lang")))
-	if lang != "en" {
-		lang = "ru"
-	}
+	// Личный прогноз поддерживает все языки сайта: ru генерируется, остальные
+	// (en/fr/de/es/pt-br/it) получаются переводом готовых RU-юнитов.
+	lang := forecastPublicLang(q.Get("lang"))
 	variant := forecastNormalizeVariantDetail(q.Get("style"), q.Get("school"), q.Get("detail"))
 	promptOpts := ForecastPromptOptions{
 		Variant:       variant,
