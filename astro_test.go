@@ -264,8 +264,11 @@ func TestValidationHandlers(t *testing.T) {
 		{"period: мусорные даты", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=xxx&end=yyy"},
 		{"period-series: мусорные даты", handlePeriodSeries, "/api/v1/period-series?lat=55.75&lon=37.61&start=xxx&end=yyy"},
 		{"period: конец раньше начала", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-05%2000:00&end=2026-01-01%2000:00"},
+		{"period: начало равно концу", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-01-01%2000:00"},
+		{"period: больше 10 лет", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2037-01-01%2000:00"},
 		{"period: недопустимые биты flag", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-01-02%2000:00&flag=512"},
 		{"period: flag не число", handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-01-02%2000:00&flag=gelio"},
+		{"natal-period: больше 10 лет", handleNatalPeriod, "/api/v1/natal-period?lat=55.75&lon=37.61&date=1990-05-15&time=10:30&start=2026-01-01&end=2037-01-01"},
 		{"natal: дата мимо календаря", handleNatal, "/api/v1/natal?lat=55.75&lon=37.61&date=1990-13-45&time=14:30"},
 		{"natal: нет даты", handleNatal, "/api/v1/natal?lat=55.75&lon=37.61"},
 		{"natal: мусорные начала домов", handleNatal, "/api/v1/natal?lat=55.75&lon=37.61&date=1990-05-15&time=14:30&house_points=Asc"},
@@ -424,28 +427,121 @@ func TestMemoryCacheLimits(t *testing.T) {
 func TestPeriodBounds(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	cases := []struct {
-		name  string
-		start time.Time
-		end   time.Time
-		step  int
-		ok    bool
+		name     string
+		start    time.Time
+		end      time.Time
+		step     int
+		ok       bool
+		wantStep int
 	}{
-		{"год посуточно", start, start.AddDate(1, 0, 0), 24, true},
-		{"десять лет посуточно", start, start.AddDate(10, 0, 0), 24, true},
-		{"больше десяти лет", start, start.AddDate(11, 0, 0), 24, false},
-		{"год почасово", start, start.AddDate(1, 0, 0), 1, false},
-		{"конец раньше начала", start.AddDate(0, 0, 1), start, 24, false},
+		{"год посуточно", start, start.AddDate(1, 0, 0), 24, true, 24},
+		{"десять лет посуточно", start, start.AddDate(10, 0, 0), 24, true, 24},
+		{"больше десяти лет", start, start.AddDate(11, 0, 0), 24, false, 24},
+		{"год почасово", start, start.AddDate(1, 0, 0), 1, true, 2},
+		{"пять лет почасово", start, start.AddDate(5, 0, 0), 1, true, 9},
+		{"ровно 5000 срезов", start, start.Add(4999 * time.Hour), 1, true, 1},
+		{"5001 срез", start, start.Add(5000 * time.Hour), 1, true, 2},
+		{"нулевой шаг → сутки", start, start.AddDate(0, 0, 2), 0, true, 24},
+		{"огромный шаг не переполняет Duration", start, start.AddDate(5, 0, 0), 2562048, true, maxPeriodHours},
+		{"шаг 2^51 не даёт деления на ноль", start, start.AddDate(5, 0, 0), 1 << 51, true, maxPeriodHours},
+		{"конец раньше начала", start.AddDate(0, 0, 1), start, 24, false, 24},
+		{"начало равно концу", start, start, 24, false, 24},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := validatePeriodBounds(c.start, c.end, c.step)
+			step, err := clampPeriodStep(c.start, c.end, c.step)
 			if c.ok && err != nil {
 				t.Fatalf("ожидалось ok, получено %v", err)
 			}
-			if !c.ok && err == nil {
-				t.Fatal("ожидалась ошибка")
+			if !c.ok {
+				if err == nil {
+					t.Fatal("ожидалась ошибка")
+				}
+				return
+			}
+			if step != c.wantStep {
+				t.Fatalf("шаг=%d, ожидался %d", step, c.wantStep)
+			}
+			if n := periodSlices(c.start, c.end, step); n > maxPeriodSlices {
+				t.Fatalf("срезов=%d больше максимума %d", n, maxPeriodSlices)
 			}
 		})
+	}
+}
+
+// Слишком мелкий шаг периода не даёт 400: обработчик сам увеличивает его
+// до минимального целого, чтобы срезов было ≤5000, и кэширует по фактическому
+// шагу (повтор с уже увеличенным step попадает в тот же ключ).
+func TestPeriodAutoClampStep(t *testing.T) {
+	u := "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-08-01%2000:00&step=1"
+	w := httptest.NewRecorder()
+	handlePeriod(w, httptest.NewRequest(http.MethodGet, u, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("код %d: %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Data struct {
+			Date []time.Time `json:"date"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("тело не JSON: %v", err)
+	}
+	if len(out.Data.Date) < 2 || len(out.Data.Date) > maxPeriodSlices {
+		t.Fatalf("срезов %d, ожидалось 2..%d", len(out.Data.Date), maxPeriodSlices)
+	}
+	if gap := out.Data.Date[1].Sub(out.Data.Date[0]); gap != 2*time.Hour {
+		t.Fatalf("шаг %v, ожидался 2h", gap)
+	}
+	w2 := httptest.NewRecorder()
+	handlePeriod(w2, httptest.NewRequest(http.MethodGet,
+		"/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-08-01%2000:00&step=2", nil))
+	if w2.Code != http.StatusOK || w2.Header().Get("X-Cache") != "HIT" {
+		t.Fatalf("повтор с фактическим step: код %d, X-Cache=%q", w2.Code, w2.Header().Get("X-Cache"))
+	}
+	// Обратный порядок: первым считается step=2, затем step=1 после подъёма
+	// шага должен попасть в уже готовую запись (второй lookup после clamp).
+	base := "/api/v1/period?lat=55.75&lon=37.61&start=2025-01-01%2000:00&end=2025-08-01%2000:00&step="
+	w3 := httptest.NewRecorder()
+	handlePeriod(w3, httptest.NewRequest(http.MethodGet, base+"2", nil))
+	if w3.Code != http.StatusOK {
+		t.Fatalf("step=2: код %d: %s", w3.Code, w3.Body.String())
+	}
+	w4 := httptest.NewRecorder()
+	handlePeriod(w4, httptest.NewRequest(http.MethodGet, base+"1", nil))
+	if w4.Code != http.StatusOK || w4.Header().Get("X-Cache") != "HIT" {
+		t.Fatalf("step=1 после step=2: код %d, X-Cache=%q", w4.Code, w4.Header().Get("X-Cache"))
+	}
+}
+
+// Огромный step из query (переполнение time.Duration или деление на ноль)
+// не должен вешать/ронять расчёт: шаг ограничивается maxPeriodHours.
+func TestPeriodHugeStep(t *testing.T) {
+	call := func(h http.HandlerFunc, target string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h(w, httptest.NewRequest(http.MethodGet, target, nil))
+		return w
+	}
+	w := call(handlePeriod, "/api/v1/period?lat=55.75&lon=37.61&start=2026-01-01%2000:00&end=2026-01-02%2000:00&step=2251799813685248")
+	if w.Code != http.StatusOK {
+		t.Fatalf("period: код %d: %s", w.Code, w.Body.String())
+	}
+	wn := call(handleNatalPeriod, "/api/v1/natal-period?lat=55.75&lon=37.61&date=1990-05-15&time=10:30&start=2026-01-01&end=2026-01-02&step=2562048")
+	if wn.Code != http.StatusOK {
+		t.Fatalf("natal-period: код %d: %s", wn.Code, wn.Body.String())
+	}
+	var out struct {
+		Data struct {
+			Transits struct {
+				Date []time.Time `json:"date"`
+			} `json:"transits"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(wn.Body.Bytes(), &out); err != nil {
+		t.Fatalf("тело не JSON: %v", err)
+	}
+	if len(out.Data.Transits.Date) != 1 {
+		t.Fatalf("natal-period срезов %d, ожидался 1", len(out.Data.Transits.Date))
 	}
 }
 
