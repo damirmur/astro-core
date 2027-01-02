@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	personalFactsVersion = "forecast/personal/v1;se=2.10.03;rules=4"
+	personalFactsVersion = "forecast/personal/v1;se=2.10.03;rules=5"
 	personalFactsSchema  = 1
 )
 
@@ -146,6 +146,7 @@ type PersonalForecastFacts struct {
 	Points       []PersonalPoint              `json:"points"`
 	Clusters     []PersonalCluster            `json:"clusters"`
 	Patterns     PersonalPatterns             `json:"patterns"`
+	Profile      *ForecastPersonProfile       `json:"profile,omitempty"`
 	Field        *PersonalSignField           `json:"field,omitempty"`
 	Annual       PersonalUnitFacts            `json:"annual"`
 	Months       map[string]PersonalUnitFacts `json:"months"`
@@ -925,8 +926,13 @@ func forecastComputePersonalFacts(ctx context.Context, calc *astro.Calculator, n
 		}
 	}
 
+	profile := opts.Profile
+	if profile == nil {
+		profile = forecastBuildProfile(natalTime.Format("2006-01-02"), year, "", "")
+	}
 	return &PersonalForecastFacts{
 		Schema:       personalFactsSchema,
+		Profile:      profile,
 		Version:      personalFactsVersion,
 		Year:         year,
 		ComputedAt:   time.Now().UTC().Format(time.RFC3339),
