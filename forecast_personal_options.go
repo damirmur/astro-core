@@ -30,6 +30,7 @@ type forecastPersonalOptions struct {
 	CalendarOrbs map[float64]float64
 	MaxOrb       float64
 	MaxOrbSet    bool
+	Profile      *ForecastPersonProfile
 }
 
 // forecastDefaultPersonalOptions — значения, если клиент не передал настройки.

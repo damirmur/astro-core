@@ -113,6 +113,16 @@ func handleForecastPersonal(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, optsErr.Error())
 		return
 	}
+	// Профиль пола/возраста: дата рождения — birth_date (локальная дата
+	// карты, если фронт её передал), иначе date; пол и аудитория — из query
+	// (sex=M/W/-, audience=child/teen/adult).
+	profileDate := date
+	if bd := strings.TrimSpace(q.Get("birth_date")); bd != "" {
+		if _, perr := time.Parse("2006-01-02", bd); perr == nil {
+			profileDate = bd
+		}
+	}
+	personalOpts.Profile = forecastBuildProfile(profileDate, year, q.Get("sex"), q.Get("audience"))
 
 	latVal := strings.TrimSpace(q.Get("lat"))
 	lonVal := strings.TrimSpace(q.Get("lon"))
