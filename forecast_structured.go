@@ -700,6 +700,20 @@ func forecastValidationKinds(errs []string) []string {
 // переключаемся (смена модели на локальном сервере с --models-max 1 выгружает
 // 26B, а 12B слабее и чаще бракуется). Fallback на следующую модель — только
 // при ошибке вызова (сеть/таймаут/HTTP/OOM, пустой или обрезанный ответ).
+// forecastPromptWithCorrection — добавляет корректирующий текст ретрая, но
+// сохраняет правило аудитории (=== АУДИТОРИЯ: ...) последним в промпте.
+func forecastPromptWithCorrection(prompt, correction string) string {
+	correction = strings.TrimSpace(correction)
+	if correction == "" {
+		return prompt
+	}
+	const marker = "\n\n=== АУДИТОРИЯ:"
+	if idx := strings.LastIndex(prompt, marker); idx >= 0 {
+		return prompt[:idx] + "\n\n" + correction + prompt[idx:]
+	}
+	return prompt + "\n\n" + correction
+}
+
 // forecastStructuredPart — совместимая обёртка без метки юнита/этапа.
 func forecastStructuredPart(ctx context.Context, models []string, prompt string, schema map[string]any, temp float64, usage *forecastUsage, validate func(text string) []string) (string, string, error) {
 	return forecastStructuredPartEx(ctx, models, prompt, schema, temp, usage, "", "", validate)
@@ -766,7 +780,7 @@ func forecastStructuredPartEx(ctx context.Context, models []string, prompt strin
 				// ответ (редкие зацикливания модели на лимите).
 				truncRetried = true
 				limit = forecastLLMInitialTokens
-				q = prompt + "\n\nПредыдущий ответ обрезан по лимиту токенов. Сократи тексты полей, не повторяй фразы и уложись в требования схемы. Верни снова ТОЛЬКО корректный JSON по схеме, без markdown и пояснений."
+				q = forecastPromptWithCorrection(prompt, "Предыдущий ответ обрезан по лимиту токенов. Сократи тексты полей, не повторяй фразы и уложись в требования схемы. Верни снова ТОЛЬКО корректный JSON по схеме, без markdown и пояснений.")
 				continue
 			}
 			if text == "" {
@@ -797,8 +811,8 @@ func forecastStructuredPartEx(ctx context.Context, models []string, prompt strin
 				// Ошибка контента: не переключаемся на запасную модель.
 				return "", model, lastErr
 			}
-			q = prompt + "\n\nОшибки предыдущего ответа: " + strings.Join(errs, "; ") +
-				". Исправь их и верни снова ТОЛЬКО корректный JSON по схеме, без markdown и пояснений."
+			q = forecastPromptWithCorrection(prompt, "Ошибки предыдущего ответа: "+strings.Join(errs, "; ")+
+				". Исправь их и верни снова ТОЛЬКО корректный JSON по схеме, без markdown и пояснений.")
 			if limit < forecastLLMMaxTokens {
 				limit = forecastLLMMaxTokens
 			}
@@ -825,6 +839,9 @@ type forecastStructuredRequest struct {
 	// Personal=true — личный прогноз (дополнительная часть semantic и
 	// нумерация частей ответа).
 	Personal bool
+	// Profile — профиль пола/возраста личного прогноза: правило аудитории
+	// добавляется в конец промпта каждой части (main/spheres/semantic).
+	Profile *ForecastPersonProfile
 }
 
 func forecastParseMainPart(text string, facts []ForecastFact, monthly, personal bool) (ForecastTextUnit, []string) {
@@ -1039,7 +1056,8 @@ func forecastCallPersonalUnitStructured(ctx context.Context, req forecastStructu
 		return PersonalTextUnit{}, "", fmt.Errorf("нет доступных моделей: задайте ai.default.model или daily.llm.models в bl_site_defaults")
 	}
 	n := len(req.Facts)
-	mainPrompt := req.Prompt + forecastStructuredMainAppendix(req.Monthly, req.Personal, req.Style, n)
+	audRule := forecastAudiencePromptRule(req.Profile)
+	mainPrompt := req.Prompt + forecastStructuredMainAppendix(req.Monthly, req.Personal, req.Style, n) + audRule
 	mainSchema := forecastSchemaMain(req.Monthly, req.Personal, n)
 	validateMain := func(text string) []string {
 		_, errs := forecastParseMainPart(text, req.Facts, req.Monthly, req.Personal)
@@ -1058,7 +1076,7 @@ func forecastCallPersonalUnitStructured(ctx context.Context, req forecastStructu
 
 	// Часть 2: сферы (у года ещё совет) по готовому summary.
 	needAdvice := !req.Monthly
-	spPrompt := req.Prompt + forecastStructuredSpheresAppendixDetail(out.Summary, needAdvice, req.Detail)
+	spPrompt := req.Prompt + forecastStructuredSpheresAppendixDetail(out.Summary, needAdvice, req.Detail) + audRule
 	spSchema := forecastSchemaSpheresDetail(needAdvice, req.Detail)
 	unitYear, unitMonth := forecastFactsYearMonth(req.Facts)
 	validateSpheres := func(text string) []string {
@@ -1083,7 +1101,7 @@ func forecastCallPersonalUnitStructured(ctx context.Context, req forecastStructu
 	}
 
 	// Смысловой блок: resonance_note + semantic.
-	semPrompt := req.Prompt + forecastStructuredSemanticAppendix(out.Summary, req.Monthly)
+	semPrompt := req.Prompt + forecastStructuredSemanticAppendix(out.Summary, req.Monthly) + audRule
 	semSchema := forecastSchemaSemantic()
 	validateSem := func(text string) []string {
 		_, _, errs := forecastParseSemanticPart(text)
